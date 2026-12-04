@@ -9,14 +9,20 @@
 // facts: the Access note `locks`, and the login lifecycle's `paused`, `retried` and `skipped` notes
 // (lib/execute-auth.mjs).
 import { join } from "node:path";
-import { UsageError } from "./cli.mjs";
 import { newDispatch } from "./dispatch.mjs";
 import { readRunFile, writeJsonAtomic } from "./run-dir.mjs";
 
 /**
  * @import { DispatchState } from "./dispatch.mjs"
- * @import { ExecuteBlocked } from "./execute-plan.mjs"
  * @import { RunFileResult } from "./run-dir.mjs"
+ */
+
+/**
+ * Reason and explanation for an execution blocked before dispatch.
+ * @typedef {{
+ *   reason: string,
+ *   why: string,
+ * }} ExecuteBlocked
  */
 
 export const DISPATCH_FILE = "dispatch.json";
@@ -90,8 +96,30 @@ export function readState(runDir) {
   return /** @type {ExecuteDispatchState} */ (read.value);
 }
 
-// The Run's state, with the login-lifecycle notes an older write may leave out; a usage error when
-// there is none, naming the call that makes one.
+/**
+ * Error thrown when `<run>/dispatch.json` cannot be loaded by `loadState`.
+ * @typedef {Error & { code: "execute_state_error" }} ExecuteStateError
+ */
+
+/**
+ * @param {string} message
+ * @returns {ExecuteStateError}
+ */
+function executeStateError(message) {
+  return Object.assign(new Error(message), { code: /** @type {const} */ ("execute_state_error") });
+}
+
+/**
+ * Whether `err` is an `ExecuteStateError` thrown by `loadState`.
+ * @param {unknown} err
+ * @returns {err is ExecuteStateError}
+ */
+export function isExecuteStateError(err) {
+  return err instanceof Error && "code" in err && err.code === "execute_state_error";
+}
+
+// The Run's state, with the login-lifecycle notes an older write may leave out; an
+// `ExecuteStateError` when there is none, naming the call that makes one.
 /**
  * @param {string} runDir
  * @returns {ExecuteDispatchState}
@@ -99,7 +127,7 @@ export function readState(runDir) {
 export function loadState(runDir) {
   /** @type {RunFileResult<ExecuteDispatchState>} */
   const read = readRunFile(runDir, DISPATCH_FILE, { by: "execute confirm", restart: "execute plan", missing: `no ${DISPATCH_FILE} in ${runDir}: run \`execute confirm\` first` });
-  if (read.error) throw new UsageError(read.error);
+  if (read.error) throw executeStateError(read.error);
   const state = /** @type {ExecuteDispatchState} */ (read.value);
   for (const field of ["paused", "retried", "skipped"]) (/** @type {Record<string, unknown>} */ (state))[field] ??= [];
   return state;

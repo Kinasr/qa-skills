@@ -1,283 +1,122 @@
 ---
 name: qa-deep-dive
-description: Turn tracker issues, files and URLs into a Feature with Rules, settled by interviewing the engineer.
+description: Settle resolved audit findings or direct notes into normative Rule definitions in .qa/features/, previewing blast radius via qa.mjs.
 disable-model-invocation: true
 ---
 
 # /qa-deep-dive
 
-`/qa-deep-dive [<feature-key>] <ref>...`, or `/qa-deep-dive <feature-key> --dir <run-dir>` to resume a
-change `/qa-impact` handed off.
+`/qa-deep-dive <TASK-ID>` (Audit Mode) or `/qa-deep-dive <feature> <notes>` (Direct Mode).
 
-Turns References into one **Feature**: narrative prose plus addressable **Rules**, settled by
-grilling the engineer, who parks what they cannot answer yet. Only this command adds Rules to
-the knowledge layer.
+Turns resolved task audit findings or direct feature notes into normative `rule_<8>` definitions in
+`.qa/features/<f>.md`, keeping `.qa/features/` strictly normative and previewing downstream blast
+radius. Only `/qa-deep-dive` settles Rules into `.qa/features/`.
 
 ## Invariants
 
-A Practice that contradicts an Invariant is void.
+A Convention in .qa/conventions.md that contradicts an Invariant is void.
 
-- **On every path where the command's JSON carries `migration`**, read it first: if `pending`,
-  warn using `migrations` in order; continue the command.
-- **Run it yourself, in this conversation.** It is a multi-turn interview, so keep every step
-  (fetching included) here rather than handing it to a Delegate or background worker; the one
-  exception is the UI scout an `observe:` input sends.
-- **Write the Feature, plus any Observation this run made**: `.qa/features/<slug>/<slug>.md`.
-  Leave `project.md` untouched (project changes go through `/qa-init`).
+- **Never run git to stage or commit yourself.** Only write `.qa/features/` and `.qa/audits/`
+  through `qa.mjs`.
+- **Keep credentials with the engineer: never ask for a credential or secret.**
 - **The tracker is read-only except `/qa-publish`.**
-- **Keep credentials with the engineer: never ask for a credential.** Name the env var or
-  connector to fix; its value stays with the engineer.
-- **Answers are the engineer's: never answer your own questions.**
-- **Never run git to stage or commit yourself.** The commit follows the project's Commit mode through
-  `scan.mjs commit`, never retried with `--no-verify`.
-- **Settle an active Feature slug: never write a retired Feature key** (on unusable, report why and
-  settle another).
-- **A `mirror` comes only from a Group-level issue**; a Story, Task, Bug or Epic goes in `sources`.
+- **Answers are the engineer's: never answer open findings or invent requirements yourself.**
+- **Never retire or make breaking edits to an existing Rule without explicit engineer
+  confirmation.**
+- **Keep `.qa/features/` normative only.** Never write deferred `Q-xx` questions, defect notes, or
+  test hints into `.qa/features/<f>.md`; deferred questions live solely in `.qa/audits/<TASK-ID>.md`.
 
 ## The CLI
 
-Every deterministic step uses the shared CLI, relative to this skill's directory:
+Every deterministic operation runs from the repository root (`--root` defaults to `./.qa`) through
+`qa.mjs` as one plain `node` command per call—never pipe, heredoc, chain with `&&`/`;`, prefix
+variables, pass standard input, or use `cd`:
 
+```text
+node <this skill's directory>/../../scripts/qa.mjs <command> [--root <qa-dir>]
 ```
-node <this skill's directory>/../../scripts/scan.mjs deep-dive <action> ... [--root <qa-dir>]
-```
 
-Commands that read input take it from a file: write it outside the repository (the run dir or your scratch directory) and pass its absolute path as `--input <file>`. Run each command as one plain `node` line, with no pipe, heredoc, `&&` or `;` chain, variable prefix or `cd`.
+Commands that take `--input <file>` read JSON from a file you write in an OS temp or scratch
+directory (never inside `.qa/` or the repository); quote the path if it may contain spaces.
 
-`--root` defaults to `./.qa`, so run it from the repository root. Each call prints one JSON object:
-read it and use its fields directly rather than re-deriving results by grep or prose. Actions:
-
-| Action | What it answers |
+| Command | Purpose |
 |---|---|
-| `refs <ref>...` | each Reference in `sections`, its Access note (`access`) and `train` |
-| `feature <key>` | usability (`status`), `suite_key`, `file`, `path`, `next_step`, `train`, and knowledge `sections` |
-| `roles <name>...` | known and missing roles in `sections` with each add-role command |
-| `amend <key> <rule>...` | bounded amendment inventory in `sections` and `next_step` |
-| `reconcile <key> --input <file> [--dir <run-dir>]` | forecast vs. Rule edits in `sections`, `change_file`, `next_step` |
-| `resume --dir <run-dir>` | quick-path handoff (`dir`, `feature`, `next_step`) and state `sections` |
-| `check <key> --input <file> [--confirm <link>,...]` | validation and changes in `sections`, `coverage_digest`, plus `path`, `changeset`, `commit`, `next_step` when `ok` |
+| `audit check <task-id>` | Validate `.qa/audits/<TASK-ID>.md`, returning findings, open risk counts, and settled Rule checks |
+| `audit deferred [--feature <slug>]` | List active `[deferred]` `Q-xx` questions across `.qa/audits/` |
+| `audit settle <task-id> --input <file>` | Atomically validate and write `.qa/features/*.md` updates and stamp `[settled:rule_<8>]` in the audit |
+| `feature write --input <file>` | Atomically validate and write `.qa/features/*.md` updates in Direct Mode |
+| `mint rule [--count <n>]` | Mint unique `rule_<8>` IDs for new Rules |
+| `graph search <query...>` | Search existing `.qa/features/` Rules across domain synonyms |
+| `graph lookup <rule-or-case-id>` | Inspect a `rule_<8>` or `tc_<8>` node and its `depends_on` / Test Case edges |
+| `show <feature>` | Inspect a Feature summary, its Rules, Test Cases, and uncovered Rules |
+| `graph lint` | Run informational graph diagnostics across `.qa/features/` |
+| `impact run --base <ref> [--target <ref>]` | Preview downstream `tc_<8>` blast radius against a base ref (such as `HEAD`) |
 
-Word every reported section of `sections` in order, keeping exact commands and paths intact.
+**`ok: false`**: read each entry in `refusals`, explain in plain words what failed and how to proceed
+without citing internal refusal codes, and stop—except when `impact run --base HEAD` reports that
+`HEAD` has no v2 `.qa/` tree yet, which is surfaced as an informational note without failing
+settlement.
 
-**Training.** `train` is `train/deep-dive.md` (`exists`, `text`, `entries`). Read it from the first
-call that returns it (`feature` with a key, else `refs`), before fetching. Follow its Practices to
-the close.
+## Rule File Format
 
-## 1. Split the arguments
+- Each Feature lives at `.qa/features/<slug>.md` (kebab-case slug `^[a-z0-9]+(-[a-z0-9]+)*$`).
+- Each Rule starts with `### rule_<8> <Short Title>`, followed immediately by a fenced `yaml` block
+  (empty or containing a `depends_on:` block list of `- rule_<8>` items—never inline `[...]` arrays
+  or extra keys), followed by a single-paragraph normative **statement** carrying the whole claim,
+  and optional `#### Elaboration` prose below.
+- Never append trailing `##` non-normative sections (open questions, defects, or test hints) inside
+  `.qa/features/<slug>.md`.
+- If `.qa/conventions.md` exists, read `## General` and `## Requirements & Deep Dive` for phrasing
+  guidance that does not contradict these Invariants.
 
-The first argument is the Feature key if it is a kebab-case slug (`^[a-z0-9]+(-[a-z0-9]+)*$`)
-and not a file in the repository. Everything else is a Reference or an
-`observe:<url> "<what to look at>"` input, `observe:signed-out <url> "<what to look at>"` for a
-signed-out page, except `--dir <run-dir>` and repeatable `--focus "<verb phrase>"`.
-`--focus` names functionalities; apply [the Deferred reference](references/deferred.md) in §4.
-With no Reference, `observe:` input or
-`--dir`, ask for one and stop.
+## Audit Mode (`/qa-deep-dive <TASK-ID>`)
 
-**A key was given**: run `deep-dive feature <key>` now.
+Follow [the audit format contract](../references/audit-format.md) when `<TASK-ID>` is given or an
+active `.qa/audits/<TASK-ID>.md` exists:
 
-**`--dir <run-dir>`**: run `deep-dive resume --dir <run-dir>` first. Its sections supply the
-References to take in (§2), the Rules already edited and confirmed (opening the forecast as Changes
-without re-asking), the uncommitted files holding them in the working tree, and any open or design
-questions to seed the walk. The run dir is the change's: pass `--dir` to `reconcile` and name it in
-the close, for `/qa-design`.
+1. **Inspect audit state and active questions.** Run `audit check <TASK-ID>` and `audit deferred`,
+   plus `show <feature>` (or `graph search` + `graph lookup <rule-or-case-id>`) for existing Rules in touched Features.
+   - Skip findings already stamped `[settled:rule_<8>]` idempotently.
+   - Never promote `W-xx [resolved:defect]` or `W-xx [resolved:test-hint]` into Rules.
+   - Leave `[deferred]` `Q-xx` items solely inside `.qa/audits/<TASK-ID>.md`.
+   - Respect conflict blocking: any `[open]` `C-xx` blocks editing or settling its implicated Rules
+     and Features (and an `[open]` `C-xx` without `Implicates:` targets blocks all Feature writes
+     and settlements). Proceed with partial settlement for unblocked `[resolved]` findings (`C-xx`,
+     `G-xx`, `Q-xx`) and `W-xx [resolved:promote-to-rule]` items; if nothing can settle yet, stop
+     and direct the engineer to resolve blocking conflicts or run `/qa-audit <TASK-ID>`.
+2. **Draft Rules and confirm breaking changes.**
+   - Mint new IDs with `mint rule [--count <n>]` and verify every `depends_on` target with
+     `graph lookup <rule-or-case-id>`.
+   - Before retiring or making a breaking edit to an existing Rule, preview affected downstream Test
+     Cases with `impact run --base HEAD` (when `HEAD` already holds a v2 `.qa/` tree) and obtain
+     explicit engineer confirmation. Settlement never blocks on downstream `tc_<8>` updates.
+3. **Settle atomically.** Write the complete proposed `.qa/features/<slug>.md` file contents
+   (`writes` with `.qa/`-relative paths), `settlements` (`finding_id` and `rule_id` pairs), and
+   `decisions` notes to an OS temp JSON file, then run `audit settle <TASK-ID> --input "<file>"`.
+4. **Check graph and preview blast radius.** Run `graph lint` informationally and
+   `impact run --base HEAD`. If `HEAD` has no v2 `.qa/` tree yet, note that blast-radius diffing
+   starts after the first `.qa/` commit instead of failing settlement. Report settled Rules,
+   remaining open or deferred findings, informational graph diagnostics, downstream Test Cases to
+   update, and suggest `/qa-design` or `/qa-impact`.
 
-## 2. Take in every Reference, and halt on any failure
+## Direct Mode (`/qa-deep-dive <feature> <notes>`)
 
-A Reference is stored in the Feature's `sources` as one of these URIs:
+Use Direct Mode when no `<TASK-ID>` audit exists and the engineer supplies direct Feature notes:
 
-| Kind | URI | Fetched by |
-|---|---|---|
-| tracker | `tracker:DEMO-1` | the tracker's read-only tools |
-| file | `file:docs/import.md` (repo-relative, one file) | reading it |
-| code | `code:path/to/ImportTest.kt` (one source file, not a directory) | reading it |
-| url | `url:https://…` | fetching it |
-| conversation | `human:<name>` | this session: what the engineer settles while you grill |
-
-To cite a live application, record it with `observe:` as a `file:` Observation.
-
-0. **`observe:` inputs first.** Read [the observe reference](references/observe.md), and run each
-   input to the `file:` URI that replaces it.
-1. Run `deep-dive refs <every ref>`. Bare inputs are inferred (`DEMO-1` → `tracker:`, a URL →
-   `url:`, a path → `code:` under `module_paths`, else `file:`). Use the returned URI instead of
-   the raw input.
-2. Fetch each reference **to completion** before the next:
-   - `pending` (tracker, url): fetch it yourself. A tracker issue is complete with every field, the
-     description and every comment, including the `[qa-skills] Parked questions:` comment; note its
-     issue type. A linked issue is read only when passed as its own Reference. If its `access` is a
-     note, or a fetch fails on credentials, read [the access reference](references/access.md) first.
-   - `resolved` (file, code): read the whole file.
-   - `conversation` (human): nothing to fetch.
-   - `failed`: carry on, so the report is complete.
-3. Print **one report** wording `sections` in order (URI, status, untracked warning, failure reason).
-   A file git does not track carries an untracked warning: a fresh clone cannot re-read it. Say so
-   here and at the close (§10); it does not halt the intake.
-4. **Halt on any failed Reference or `observe:` input.** Write no Feature, start no grilling, and
-   never continue on a subset (an expired token must not shrink a Feature to half its sources).
-   Tell the engineer to fix it or re-run without it, and print the access reference's hand-off for
-   a failed tracker or url.
-
-## 3. Settle the Feature slug
-
-One Feature per run. **No key**: propose a kebab-case slug named for the behaviour, not for the
-tracker's structure. Run `deep-dive feature <slug>`; have the engineer confirm or replace it before
-continuing.
-
-Require schema 3 for Feature writes: relay a `feature` or `check` schema refusal and stop; run
-preflight `migrations` commands in order on the default branch before retrying.
-
-`status` decides the run:
-
-- `new`: a fresh Feature; mint a new Feature's Suite key with `mint su` now and keep its
-  `suite_key` on every re-run and rename (deleting a Feature keeps its slug and Suite key in
-  `project.md`'s `retired_features`).
-- `existing`: a re-run that updates the Feature in place (§4), keeping its `suite_key`.
-- `retired`, `succeeded` or `invalid`: unusable; report why and settle another slug.
-
-Reconcile against every section `deep-dive feature` returns.
-
-## 4. Inventory
-
-On an `existing` Feature, read [the re-run reference](references/re-run.md) before building: offer the
-pick-up choice for any Deferred functionality, then run the Impact forecast (the Impact forecast reads Rules only,
-never Test Cases; sort the Rules into Changes, May change and Unaffected before any edit, have the
-engineer confirm it, and never store it: the Rule edits are the record). Before editing an Upstream
-Rule, show every Rule that depends on it with its Feature and statement. When the confirmed forecast names
-only some Rules and nothing needs a full inventory, inventory those and their linked cases with
-`deep-dive amend`.
-
-For full inventories, read [the Deferred reference](references/deferred.md): leaving work for
-later, focused inventories, existing items' lifecycle, and stating Coverage with its deferred count.
-
-For an OpenAPI or Swagger Reference, read [the contract reference](references/openapi.md).
-
-Build the **functionality inventory** from References, Observations and, on re-runs, the
-whole existing Feature and its Case Index section. Read every case's summary and Expected-result
-paragraph, and the rest only to interpret its claims. List each **functionality** as a
-verb phrase, with its evidence (Reference URI and place, Observation fact, unseen part) and
-visibility (seen in the app, documented, unseen).
-
-**Reconcile.** Every source item stays accounted for: place every behaviour-bearing item, existing
-Rule, case, Parked question, kept Proposed Rule and previously named functionality, or set it
-aside with its reason. A duplicate or misreading disappears with a one-line reason; a genuine
-exclusion becomes a Boundary (`Owner: none` allowed). Dropping an inventory entry never retires a
-Rule.
-
-**Confirm** the inventory as scope: the engineer adds, renames, merges or drops entries.
-
-**Gate.** Every source item is placed or set aside with its reason, and the engineer confirms the
-inventory as scope.
-
-## 5. Plan
-
-Show a table of every functionality, including those needing no further input. For each unsettled
-behaviour — ambiguous, contradictory or silent, including a Parked question the new References may
-answer — name the existing evidence and either a concrete proposed input (a `file:`, `code:`, `url:`
-or `tracker:` Reference, or a bounded `observe:` target and request) or "ask the engineer". For
-**behaviour ambiguous, contradictory or silent that needs more evidence**, read
-[the investigation reference](references/investigation.md); it also gives the question round
-format.
-
-Fetch an approved input as §2 fetches any Reference, and re-enter intake under its rules. Approval
-covers that input alone. Afterwards show only material deltas: the engineer reconfirms any changed
-scope, and a material evidence delta reopens the pair outcomes it affects, whether or not the scope
-changed.
-
-An **active observation** is unavailable: settle intent with the engineer or park; it confers no
-execution capability.
-
-**Gate.** Every proposed acquisition has one decision — approved input, engineer interview, or
-evidence unavailable and settled — and the engineer confirms the plan.
-
-## 6. Walk
-
-Read [the Coverage categories](../references/coverage-categories.md), then walk the Coverage Categories section
-`deep-dive feature` returns in order. Walk functionality-major, then reconcile by category
-across functionalities, especially permissions, shared state, concurrency and side effects.
-
-Each functionality × category pair ends on one **aggregate disposition**: covered by Rules,
-awaiting an answer, or n/a. A pair with any unsettled behaviour is awaiting.
-
-Before a pair is `covered`, compare each clause of the category's meaning with the Rules it cites. A
-clause they leave out is a question to the engineer, and the pair stays awaiting until answered.
-Ask at intent level — is that behaviour claimed, and does a case need to check it? — never for exact
-wording. The engineer may answer that the Rule claims only what it states, settling the clause.
-
-Show a bulk table with the honest acceptance object the engineer reads: each Rule's key and
-statement, the evidence located (an Observation's fact number or a Reference place:
-`<reference uri>, <place>`), an n/a's reason naming the functionality and scope, and every open
-question. Propose a Dependency from the other Features' live Rules when a Rule rests on another Feature's behaviour,
-and settle it with the engineer. Only the engineer parks. Bulk acceptance covers only the proposals
-displayed; anything unaddressed or ambiguous stays open.
-
-Ask in rounds in the investigation reference's format. Drop any question a live Rule
-already answers; skip re-asking settled behaviour, even when two References still disagree about it.
-An Observation's facts are claims of current behaviour: one becomes a Rule only once the engineer
-confirms it. A parked question is tagged `[<category key>]` and enters `## Open questions`.
-
-Once the engineer settles something in conversation, add `human:<their name>` to `sources`. Use the
-name they already go by in `.qa/` (such as `human:librarian`). If there is none, ask for it once.
-
-**Gate.** Every pair is confirmed; every source item is still accounted for; nothing depends on a
-probe; and the draft passes `check`.
-
-## 7. Write the Rules
-
-Before drafting Rules, read the scope decisions reference and compare each behaviour with the
-Feature's Boundaries (see [scope-decisions.md](references/scope-decisions.md)). Write the Rules from
-the confirmed outcomes, and `## Coverage` from the walk: one line per effective category in walk
-order, aggregating `awaiting` > `covered` > `n/a`.
-
-- One Rule per settled behaviour, appended as the last item of `## Rules`: `<n>. **rule_<key>**: <statement>`.
-- A **Waiver** marks a Rule left without a Test Case: `Waived: <reason>` in the Rule's field block,
-  its contiguous lines directly under the statement.
-- **The statement carries the whole claim**: its item's first line stands alone for judges to quote.
-  Optional prose follows, indented under the item, clarifying the Rule without adding claims.
-- Mint every new Rule key with `mint rule --feature <slug> --count <n>`, keeping each Rule's key
-  fixed, and mint Boundary keys with `mint boundary --feature <slug>` (keep each key stable;
-  withdrawing its Boundary moves the key to the Feature's `retired:` list).
-- State behaviour at intent level by default. Name a button, selector, HTTP method, endpoint,
-  status, header or payload field only when the engineer confirms the Rule is about that UI detail or
-  the API contract itself.
-- Write a parked question as prose under `## Open questions` rather than a `rule_` item. It is not a
-  claim, so nothing can cover or contradict it.
-
-**Roles.** Run `deep-dive roles <name>...` on every role the Rules name. Keep writing the Feature
-even when a role is missing: the close (§10) reports it with its add-role command.
-
-## 8. The Feature file
-
-Read [the Feature file format](references/feature-file.md) before drafting: frontmatter, sections,
-Rule field blocks, Boundary owners, the `## Coverage` lines and `coverage_digest`.
-
-## 9. Check, then write
-
-Pass the complete draft, `## Coverage` included, to `deep-dive check <slug> --input <file>`. Write
-only a draft that passes.
-
-- **`ok: false`**: fix every reported error and check again.
-- **A `link_unrepaired` error**: a retired or merged-away Rule is still named by a `covers`, Reliance or
-  Dependency across Features. Show the engineer each link from that check error with its Feature,
-  owner and file. A `link_unrepaired` link is the engineer's to repair or confirm (never confirm for
-  them): repair it in the file that holds it (a Dependency in the drafted Feature is edited in the
-  draft), or pass its confirmed `id` to `--confirm`.
-- **`ok: true`**: add `coverage_digest` to frontmatter, check again, then write byte for byte to
-  `path`. Word any warnings section (`retired_feature_key` means §3 was skipped). On an existing
-  Feature, run `deep-dive reconcile` next and settle its sections, as the re-run reference says.
-
-## 10. Close
-
-Print in order:
-
-1. Word every section of `check`, `roles` and (on an existing Feature) `reconcile` in order (cases a
-   retired Rule leaves dangling, questions parked/cleared, missing roles with `/qa-init --add-role`
-   commands).
-2. The `changeset`: the Feature and this run's Observations.
-3. The commit of the `changeset`, made as [the commit reference](../references/commit.md) says
-   (a dirty working tree is fine; say nothing about it), plus any other untracked `file:` or `code:`
-   References for the engineer to add themselves.
-4. `next_step` (`/qa-design <slug>`): offer it once; run it on yes. After Rule edits reaching other
-   Features, word the next downstream Feature section and any `change_file`. Checkpoint 1 is a commit:
-   item 3's commit comes first, since stale obligations store only against a commit and
-   `impact persist` refuses uncommitted knowledge.
-5. If this session taught `/qa-deep-dive` something (a correction, or an answer it would otherwise
-   ask again), offer `/qa-train deep-dive` and, on yes, invoke it.
+1. **Mandatory graph pre-check.** Before proposing edits, run `graph search` across domain
+   synonyms, `show <feature>` on the target Feature, `graph lookup <rule-or-case-id>` on its
+   Rule and `depends_on` neighbors, and `audit deferred --feature <slug>`.
+2. **Soft escalation gate.** If the pre-check finds a conflict with an existing Rule, an active
+   deferred question, or multiple independent spec, code, or URL sources, pause before writing and
+   recommend running `/qa-audit <TASK-ID>` first. Proceed only if the engineer explicitly confirms
+   overriding the warning.
+3. **Draft, confirm breaking edits, and write atomically.** Mint new IDs with
+   `mint rule [--count <n>]` and verify `depends_on` targets with `graph lookup <rule-or-case-id>`. Require
+   explicit engineer confirmation before retiring or making a breaking edit to an existing Rule
+   (previewing with `impact run --base HEAD` when `HEAD` has a v2 `.qa/` tree). Write the proposed
+   `.qa/`-relative `writes` (and optional `deletes`) to an OS temp JSON file and run
+   `feature write --input "<file>"`.
+4. **Check graph and preview blast radius.** Run `graph lint` informationally and
+   `impact run --base HEAD` (noting gracefully if `HEAD` has no v2 `.qa/` tree yet), then report
+   the updated Feature, informational graph diagnostics, downstream Test Cases needing update, and
+   next steps (`/qa-design` or `/qa-impact`).

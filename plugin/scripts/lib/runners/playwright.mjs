@@ -24,7 +24,7 @@ import { defaultPlatformRunner, spawnNodeCli } from "../platform.mjs";
 import { PLAYWRIGHT_RUNNER_LAUNCHER } from "../platform-runner.mjs";
 /**
  * @import { AutomationAttempt, AutomationBlockedReason, AutomationSelection, RunnerResult } from "../test-runner.mjs"
- * @import { TestRunner } from "../knowledge-file.mjs"
+ * @import { TestRunner } from "./descriptors.mjs"
  * @import { PlatformContext, PlatformRefusal, PlatformRunner } from "../platform.mjs"
  */
 

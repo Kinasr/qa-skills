@@ -2,7 +2,7 @@
 // Windows (`win32`) PATH walk and `@playwright/cli` shim resolution.
 // POSIX callers bypass this module in `platform.mjs` and execute unchanged.
 import { accessSync, existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join as nativeJoin, win32 } from "node:path";
+import { join as nativeJoin, posix, win32 } from "node:path";
 import { isContained } from "./paths.mjs";
 
 /** @import { NodeCliRequest, PlatformContext, PlatformFs, PlatformRefusal, PlatformRunnerOptions, PlatformSpawnResult } from "./platform.mjs" */
@@ -108,7 +108,7 @@ export function systemRoot(env) {
  * @returns {string}
  */
 export function scratchJoin(root, ...parts) {
-  return (isRootedWin32(root) || root.includes("\\") ? win32.join : nativeJoin)(root, ...parts);
+  return (isRootedWin32(root) || root.includes("\\") ? win32.join : root.includes("/") ? posix.join : nativeJoin)(root, ...parts);
 }
 
 /**

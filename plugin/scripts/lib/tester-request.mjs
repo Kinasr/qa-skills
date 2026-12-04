@@ -1,14 +1,14 @@
 // @ts-check
 // The HTTP call of `tester request`: the words of the call in,
-// the fixed `run-code` that sends it out, and the response trimmed and redacted on its way back. Pure,
-// as tester-command.mjs is: the guard (cap, session, origin, `match`, the log) is tester.mjs's.
+// the fixed `run-code` that sends it out, and the response trimmed and scrubbed on its way back. Pure,
+// as tester-command.mjs is: the guard (cap, session, origin, the log) is tester.mjs's.
 //
 // The Tester's words are only ever data: they are validated here and then JSON-encoded into a fixed
 // function, never joined into code, so no word can change what runs. `run-code` echoes its own code and
 // a failing `page.request` prints the request's headers, cookies included, so only its `### Result` is
 // read and an error is cut to its first line.
-import { redactCredentials, redactQueryParams } from "./credentials.mjs";
-import { maskCredentialText, maskCredentialValue } from "./header-credential.mjs";
+/** @import { KnownSecretInput } from "./credentials.mjs" */
+import { scrubJsonValue, scrubPageText, scrubText, stripUrlQueries } from "./credentials.mjs";
 import { HEADER_TOKEN } from "./access-note.mjs";
 import { no } from "./tester-command.mjs";
 
@@ -72,10 +72,10 @@ export const CREDENTIAL_VARIANTS = ["absent", "invalid", "expired"];
 // and path only. `headers` has lower-case names; `data` is the parsed `--json`.
 /**
  * @param {readonly string[]} words
- * @param {{ origin: string, header?: string }} options
+ * @param {{ origin: string, allowedOrigins?: readonly string[], header?: string }} options
  * @returns {TesterRequestResult}
  */
-export function parseTesterRequest(words, { origin, header }) {
+export function parseTesterRequest(words, { origin, allowedOrigins = [], header }) {
   const [verb, target, ...flags] = words;
   if (typeof verb !== "string" || typeof target !== "string") return /** @type {TesterRequestRefusal} */ (no("bad_arguments", `usage: request <METHOD> <url> [--query k=v]… [--header Name:value]… [--json <body>] [--auth ${CREDENTIAL_VARIANTS.join("|")}]`));
   const method = verb.toUpperCase();
@@ -89,8 +89,10 @@ export function parseTesterRequest(words, { origin, header }) {
     return /** @type {TesterRequestRefusal} */ (no("bad_url", "`request` needs an http or https URL"));
   }
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) return /** @type {TesterRequestRefusal} */ (no("bad_url", "`request` needs an http or https URL without credentials in it"));
-  // What a refusal below may still log of the call: the method, and the URL cut to its path, or to its origin when off the target.
-  const seen = { method, url: url.origin === origin ? url.origin + url.pathname : url.origin };
+  // What a refusal below may still log of the call: the method, and the URL cut to its path on
+  // allowed origins, or to its origin when off allowed origins.
+  const allowed = [origin, ...allowedOrigins];
+  const seen = { method, url: allowed.includes(url.origin) ? url.origin + url.pathname : url.origin };
   const fail = (/** @type {string} */ code, /** @type {string} */ error) => (/** @type {TesterRequestRefusal} */ ({ ...no(code, error), ...seen }));
   /** @type {Array<[string, string]>} */
   const queries = [];
@@ -139,56 +141,40 @@ export function parseTesterRequest(words, { origin, header }) {
   return { ok: true, method, href: url.href, url: url.origin + url.pathname, headers, ...(body !== undefined && { data: body }), ...(auth && { auth }) };
 }
 
-/**
- * Mask decoded JSON strings and keys, or plain text, before the transport's body ceiling.
- * Injected into requestCode with the literal maskers; keep its dependencies limited to them.
- * @param {string} text
- * @param {readonly string[]} values
- * @returns {string}
- */
-export function maskResponseBody(text, values) {
-  try { return JSON.stringify(maskCredentialValue(JSON.parse(text), values)); }
-  catch { return maskCredentialText(text, values); }
-}
-
 // The function `playwright-cli run-code` runs, the input JSON-encoded on its one line (`const input = …;`).
 // Redirects are not followed and a 4xx or 5xx is data. Session cookies apply unless the
-// transport supplies the empty cookie header for a Credential variant.
-/** @typedef {{ method: string, href: string, headers: Record<string, string>, data?: unknown, values?: readonly string[] }} RequestCodeInput */
+// transport supplies the empty cookie header for a Credential variant. Scrubbing runs in Node.
+/** @typedef {{ method: string, href: string, headers: Record<string, string>, data?: unknown }} RequestCodeInput */
 /**
  * @param {{ method: string, href: string, headers: Record<string, string>, data?: unknown }} options
- * @param {readonly string[]} [values] Private literals, used only in filename-backed calls.
  * @returns {string}
  */
-export function requestCode({ method, href, headers, data }, values = []) {
+export function requestCode({ method, href, headers, data }) {
   /** @type {RequestCodeInput} */
-  const payload = { method, href, headers, ...(data !== undefined && { data }), ...(values.length && { values }) };
+  const payload = { method, href, headers, ...(data !== undefined && { data }) };
   const input = JSON.stringify(payload);
-  // Reuse the CLI's literal maskers in the sandbox, where neither imports nor env are available.
-  const maskers = values.length ? `const maskCredentialText = ${maskCredentialText.toString()};\nconst maskCredentialValue = ${maskCredentialValue.toString()};\nconst maskResponseBody = ${maskResponseBody.toString()};\n` : "";
-  const body = values.length ? "const body = maskResponseBody(text, input.values);" : "const body = text;";
-  const error = values.length ? "maskCredentialText(String((e && e.message) || e), input.values)" : "String((e && e.message) || e)";
   return `async (page) => {
 const input = ${input};
-${maskers}try {
+try {
   const r = await page.request.fetch(input.href, { method: input.method, headers: input.headers, data: input.data, maxRedirects: 0, failOnStatusCode: false, timeout: 30000 });
   const h = r.headers();
-  const text = await r.text();
-  ${body}
-  return { status: r.status(), headers: Object.fromEntries(${JSON.stringify(RESPONSE_HEADERS)}.map(name => [name, h[name]])), body: body.slice(0, ${MAX_FETCHED}), cut: body.length > ${MAX_FETCHED} };
+  const body = await r.text();
+  return { status: r.status(), headers: Object.fromEntries(${JSON.stringify(RESPONSE_HEADERS)}.map(name => [name, h[name]])), body: body.slice(0, ${MAX_FETCHED + 4096}), cut: body.length > ${MAX_FETCHED} };
 } catch (e) {
-  return { error: ${error}.split("\\n")[0] };
+  return { error: String((e && e.message) || e).split("\\n")[0] };
 }
 }`;
 }
 
-// A transport error as the Tester may see it: its first line, URLs cut to origin and path, redacted.
+// A transport error as the Tester may see it: scrubbed in Node, cut to its first line, URL queries stripped.
 /**
  * @param {unknown} text
- * @param {readonly string[]} [values]
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {string}
  */
-export const errorLine = (text, values = []) => redactCredentials(maskCredentialText(String(text), values).split("\n")[0].replace(/(https?:\/\/[^\s?#]*)[?#]\S*/gi, "$1")).slice(0, MAX_ERROR);
+export const errorLine = (text, knownSecrets = [], headerNames = []) =>
+  scrubPageText(String(text).split("\n")[0], knownSecrets, headerNames).slice(0, MAX_ERROR);
 
 /**
  * Result of parsing a response.
@@ -209,15 +195,15 @@ export const errorLine = (text, values = []) => redactCredentials(maskCredential
  * }} TesterResponseResult
  */
 
-// What `run-code` printed (`### Result` only) as `{status, headers, body, cut}` or `{error}`; the
-// response's `location` is resolved against `href` and cut to its origin when it is off `origin`, and
-// the body is parsed when it is JSON. Never throws: a result in no known shape is an `{error}`.
+// What `run-code` or `fetch` printed (`### Result` only) as `{status, headers, body, cut}` or `{error}`;
+// `location` is resolved against `href`, query-stripped on allowed origins and cut to `to.origin` off allowed origins;
+// JSON bodies and headers are scrubbed via `scrubJsonValue`/`scrubText`. Never throws.
 /**
  * @param {string} result
- * @param {{ href: string, origin: string, values?: readonly string[] }} options
+ * @param {{ href: string, origin: string, allowedOrigins?: readonly string[], knownSecrets?: readonly KnownSecretInput[], headerNames?: readonly string[] }} options
  * @returns {TesterResponseResult}
  */
-export function responseOf(result, { href, origin, values = [] }) {
+export function responseOf(result, { href, origin, allowedOrigins = [], knownSecrets = [], headerNames = [] }) {
   let r;
   try {
     r = JSON.parse(result);
@@ -225,26 +211,28 @@ export function responseOf(result, { href, origin, values = [] }) {
     return { error: "the request returned no result" };
   }
   if (r === null || typeof r !== "object") return { error: "the request returned no result" };
-  if (typeof r.error === "string") return { error: errorLine(r.error, values) };
+  if (typeof r.error === "string") return { error: errorLine(r.error, knownSecrets, headerNames) };
   if (!Number.isInteger(r.status)) return { error: "the request returned no status" };
   /** @type {Record<string, string>} */
   const headers = {};
-  for (const name of RESPONSE_HEADERS) if (typeof r.headers?.[name] === "string") headers[name] = maskCredentialText(r.headers[name], values);
+  for (const name of RESPONSE_HEADERS) if (typeof r.headers?.[name] === "string") headers[name] = scrubText(r.headers[name], knownSecrets, headerNames);
   if (headers.location !== undefined) {
+    const allowed = [origin, ...allowedOrigins];
     try {
       const to = new URL(headers.location, href);
-      headers.location = to.origin === origin ? redactQueryParams(to.href) : to.origin;
+      headers.location = allowed.includes(to.origin) ? stripUrlQueries(to.href) : to.origin;
     } catch {
       headers.location = "<unparseable>";
     }
   }
+  const scrubbedHeaders = /** @type {Record<string, string>} */ (scrubJsonValue(headers, knownSecrets, headerNames));
   const text = typeof r.body === "string" ? r.body : "";
-  let body = text;
   try {
-    body = JSON.parse(text);
-    return { status: r.status, headers: maskCredentialValue(headers, values), body: maskCredentialValue(body, values), cut: r.cut === true, parsed: true };
+    const body = JSON.parse(text);
+    return { status: r.status, headers: scrubbedHeaders, body: scrubJsonValue(body, knownSecrets, headerNames), cut: r.cut === true, parsed: true };
   } catch {
-    return { status: r.status, headers: maskCredentialValue(headers, values), body: maskCredentialValue(body, values), cut: r.cut === true, parsed: false };
+    const scrubbedBody = scrubText(text, knownSecrets, headerNames);
+    return { status: r.status, headers: scrubbedHeaders, body: scrubbedBody.slice(0, MAX_FETCHED), cut: r.cut === true || scrubbedBody.length > MAX_FETCHED, parsed: false };
   }
 }
 

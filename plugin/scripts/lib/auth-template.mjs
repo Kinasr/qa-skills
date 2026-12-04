@@ -37,9 +37,10 @@ const oneLine = (text) => String(text).replace(/\s+/g, " ").trim();
 /**
  * The template's text, or null when no note names an `auth:` key.
  * @param {readonly AuthNote[]} notes
+ * @param {{ accessPath?: string }} [options]
  * @returns {string | null}
  */
-export function authTemplate(notes) {
+export function authTemplate(notes, { accessPath = "train/access.md" } = {}) {
   const keys = authKeysNeeded(notes);
   if (!keys.length) return null;
   const blocks = keys.map((key) => {
@@ -54,7 +55,7 @@ export function authTemplate(notes) {
     return [...uses, `${key}=`].join("\n");
   });
   return `${[
-    "# Auth template: written by the CLI from train/access.md. Do not edit it by hand.",
+    `# Auth template: written by the CLI from ${accessPath}. Do not edit it by hand.`,
     "# Copy this file to `.qa/auth` in the main checkout and fill in each value. `.qa/auth` is git-ignored.",
     "# Lines are KEY=value, read literally: no quotes, and an empty value counts as missing.",
     "",

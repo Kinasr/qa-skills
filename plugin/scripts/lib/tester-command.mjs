@@ -11,6 +11,14 @@ import { isFixtureName } from "./keys.mjs";
  */
 
 /**
+ * @typedef {"goto" | "go-back" | "go-forward" | "reload" | "snapshot" | "click" | "dblclick" | "fill" | "check" | "uncheck" | "select" | "hover" | "press" | "mousewheel" | "resize" | "tab-list" | "tab-select" | "dialog-accept" | "dialog-dismiss" | "console" | "close"} ScoutInteractiveAllowedCommand
+ */
+
+/**
+ * @typedef {"goto" | "go-back" | "reload" | "snapshot" | "screenshot" | "click" | "hover" | "press" | "mousewheel" | "resize" | "tab-list" | "tab-select" | "dialog-dismiss" | "console"} ProbeReadOnlyCommand
+ */
+
+/**
  * A successful tester command parse result.
  * @typedef {{
  *   ok: true,
@@ -52,6 +60,21 @@ import { isFixtureName } from "./keys.mjs";
 /** @type {readonly TesterAllowedCommand[]} */
 export const TESTER_ALLOWED = ["goto", "go-back", "reload", "snapshot", "screenshot", "click", "dblclick", "fill", "fill-password", "check", "uncheck", "select", "hover", "press", "tab-list", "tab-select", "dialog-accept", "dialog-dismiss", "upload", "console", "route", "unroute"];
 
+/** @type {readonly ScoutInteractiveAllowedCommand[]} */
+export const SCOUT_INTERACTIVE_ALLOWED = [
+  "goto", "go-back", "go-forward", "reload", "snapshot",
+  "click", "dblclick", "fill", "check", "uncheck", "select", "hover",
+  "press", "mousewheel", "resize",
+  "tab-list", "tab-select", "dialog-accept", "dialog-dismiss", "console", "close",
+];
+
+/** @type {readonly ProbeReadOnlyCommand[]} */
+export const PROBE_READ_ONLY_COMMANDS = [
+  "goto", "go-back", "reload", "snapshot", "screenshot",
+  "click", "hover", "press", "mousewheel", "resize",
+  "tab-list", "tab-select", "dialog-dismiss", "console",
+];
+
 /**
  * The commands whose first positional word is a snapshot ref, so an admitted one gets element
  * evidence. The wrapper reads this set; it is the one place a newly allowed ref command is named.
@@ -91,52 +114,19 @@ export const no = (code, error) => ({ ok: false, code, error });
 const yes = (command, argv, extra = {}) => ({ ok: true, command, argv, tabs: TABS_AFTER.has(command), ...extra });
 
 /**
- * Compare URL text with one spelling for UTF-8, percent escapes and unreserved characters.
- * Keep encoded separators encoded (a single star can match %2F, but cannot match /), and
- * preserve only the pattern's raw glob syntax; encoded braces remain literal URL text.
- * @param {string} value
- * @param {boolean} [glob]
- * @returns {string}
- */
-function canonicalRouteUrl(value, glob = false) {
-  let encoded = encodeURI(value.replace(/[\t\r\n]/g, "").trim().toWellFormed());
-  if (glob) encoded = encoded.replace(/%7B/g, "{").replace(/%7D/g, "}").replace(/%5C/g, "\\");
-  return encoded.replace(/%25([0-9a-f]{2})/gi, "%$1").replace(/%[0-9a-f]{2}/gi, escape => {
-    const char = String.fromCharCode(parseInt(escape.slice(1), 16));
-    return /^[A-Za-z0-9._~-]$/.test(char) ? char : escape.toUpperCase();
-  });
-}
-
-// Playwright's URL globs: * stays within a path component, ** crosses /, **/ can match
-// zero directories, {a,b} is an alternative, and backslash quotes a character. ? is literal.
-// Keep this matcher local to command admission; it never runs code supplied by the Tester.
-/**
+ * Check whether Playwright URL glob `{a,b}` braces in `glob` are non-nested and balanced.
  * @param {string} glob
- * @returns {RegExp | null}
+ * @returns {boolean}
  */
-function routeGlob(glob) {
-  const tokens = ["^"];
+function hasBalancedRouteBraces(glob) {
   let group = false;
-  const literal = (/** @type {string} */ c) => c.replace(/[|\\{}()[\]^$+*?.]/g, "\\$&");
   for (let i = 0; i < glob.length; i++) {
     const c = glob[i];
-    if (c === "\\" && i + 1 < glob.length) tokens.push(literal(glob[++i]));
-    else if (c === "*") {
-      let stars = 1;
-      while (glob[i + 1] === "*") { stars++; i++; }
-      if (stars > 1 && glob[i + 1] === "/") { tokens.push("(?:.*/)?"); i++; }
-      else tokens.push(stars > 1 ? ".*" : "[^/]*");
-    } else if (c === "{") {
-      if (group) return null;
-      group = true;
-      tokens.push("(?:");
-    } else if (c === "}") {
-      if (!group) return null;
-      group = false;
-      tokens.push(")");
-    } else tokens.push(c === "," && group ? "|" : literal(c));
+    if (c === "\\") { i++; continue; }
+    if (c === "{") { if (group) return false; group = true; }
+    else if (c === "}") { if (!group) return false; group = false; }
   }
-  return group ? null : new RegExp(tokens.join("") + "$");
+  return !group;
 }
 
 /**
@@ -146,25 +136,24 @@ function routeGlob(glob) {
  * query, no malformed URL or dot segments, and only the origin when off target.
  * @param {string | undefined} raw
  * @param {string} origin
- * @param {readonly string[]} [routeOrigins] the origins of the project's other configured targets, which a
- *   full URL may also name
+ * @param {readonly string[]} [allowedOrigins] sibling configured target origins that a full URL may also name
  * @returns {{ pattern: string, origin: string, ok: true } | TesterCommandRefusal}
  */
-export function routePattern(raw, origin, routeOrigins = []) {
+export function routePattern(raw, origin, allowedOrigins = []) {
   if (!raw) return no("route_bad_pattern", "A route needs a non-empty URL pattern");
   const full = /^(?:[A-Za-z][A-Za-z0-9+.-]*:)?\/\/([^/?#]*)([\s\S]*)$/.exec(raw);
   if (full && /[*{}\\]/.test(full[1])) return no("route_host_glob", "The route host must be literal");
+  if (!full && /^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw)) return no("route_bad_pattern", "A full route URL needs // before the host");
+  if (!full && !raw.startsWith("/") && /[*{}\\]/.test(raw)) return no("route_host_glob", "Cross-origin route wildcards are not allowed; use a target /path or explicit origin");
   let url;
   try { url = new URL(raw, `${origin}/`); }
   catch { return no("route_bad_pattern", "The route pattern is not a valid URL or target path"); }
-  if (!full && /^[A-Za-z][A-Za-z0-9+.-]*:/.test(raw)) return no("route_bad_pattern", "A full route URL needs // before the host");
   const path = full ? full[2] : raw;
   // URL removes literal and percent-encoded dot segments before Playwright matches the glob.
-  // Refuse them rather than checking a prefix or login URL the browser will never use. Include
-  // backslash separators and URL-ignored whitespace so they cannot disguise a dot segment.
+  // Include backslash separators and URL-ignored whitespace so they cannot disguise a dot segment.
   const segments = path.split(/[?#]/)[0].replace(/[\t\r\n]/g, "").trim().split(/[/\\]/);
   const dotSegment = segments.some(segment => /^(?:\.|%2e){1,2}$/i.test(segment));
-  const base = full && routeOrigins.includes(url.origin) ? url.origin : origin;
+  const base = full && allowedOrigins.includes(url.origin) ? url.origin : origin;
   const pattern = base + (path.startsWith("/") ? "" : "/") + path;
   const cut = dotSegment ? undefined : url.origin === base ? pattern.split(/[?#]/)[0] : url.origin;
   /** @param {string} code @param {string} error @returns {TesterCommandRefusal} */
@@ -176,16 +165,173 @@ export function routePattern(raw, origin, routeOrigins = []) {
   return { ok: true, pattern, origin: base };
 }
 
+/**
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @param {number} min
+ * @param {number} max
+ * @param {string} usage
+ * @returns {TesterCommandRefusal | null}
+ */
+function countArgs(command, args, min, max, usage) {
+  return args.length < min || args.length > max ? no("bad_arguments", `usage: ${command} ${usage}`) : null;
+}
+
+/**
+ * @param {string} command
+ * @param {string} value
+ * @returns {TesterCommandRefusal | null}
+ */
+function checkRef(command, value) {
+  return value === "" || value.startsWith("-") ? no("bad_ref", `\`${command}\` needs a <ref> from the snapshot, which never starts with \`-\``) : null;
+}
+
+/**
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateZeroArg(command, args) {
+  return countArgs(command, args, 0, 0, "(no arguments)") ?? yes(command, []);
+}
+
+/**
+ * @param {readonly string[]} args
+ * @param {string} origin
+ * @param {{ allowRelative: boolean }} options
+ * @returns {TesterCommandResult}
+ */
+function validateGoto(args, origin, { allowRelative }) {
+  const bad = countArgs("goto", args, 1, 1, "<url>");
+  if (bad) return bad;
+  let url;
+  try {
+    url = allowRelative ? new URL(args[0], `${origin}/`) : new URL(args[0]);
+  } catch {
+    return no("bad_url", "`goto` needs an http or https URL");
+  }
+  // What the trace may keep of a URL with credentials in it: its origin and path, its origin when off the target.
+  if (url.username || url.password) return { ...no("bad_url", "`goto` needs an http or https URL without credentials in it"), url: url.origin === origin ? url.origin + url.pathname : url.origin };
+  if (!["http:", "https:"].includes(url.protocol)) return no("bad_url", "`goto` needs an http or https URL");
+  return yes("goto", [url.href], { href: url.href });
+}
+
+/**
+ * @param {string} command `click` or `dblclick`
+ * @param {readonly string[]} args
+ * @param {string} [expectUsage]
+ * @returns {TesterCommandResult}
+ */
+function validateClick(command, args, expectUsage = "") {
+  const suffix = expectUsage ? ` ${expectUsage}` : "";
+  const bad = countArgs(command, args, 1, 2, `<ref> [left|right|middle]${suffix}`) ?? checkRef(command, args[0]);
+  if (bad) return bad;
+  if (args[1] !== undefined && !BUTTON.test(args[1])) return no("bad_arguments", `usage: ${command} <ref> [left|right|middle]${suffix}`);
+  return yes(command, [...args]);
+}
+
+/**
+ * @param {string} command `check` or `uncheck`
+ * @param {readonly string[]} args
+ * @param {string} [expectUsage]
+ * @returns {TesterCommandResult}
+ */
+function validateToggle(command, args, expectUsage = "") {
+  const suffix = expectUsage ? ` ${expectUsage}` : "";
+  return countArgs(command, args, 1, 1, `<ref>${suffix}`) ?? checkRef(command, args[0]) ?? yes(command, [...args]);
+}
+
+/**
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateHover(args) {
+  return countArgs("hover", args, 1, 1, "<ref>") ?? checkRef("hover", args[0]) ?? yes("hover", [...args]);
+}
+
+/**
+ * @param {readonly string[]} args
+ * @param {string} [expectUsage]
+ * @returns {TesterCommandResult}
+ */
+function validateFill(args, expectUsage = "") {
+  const suffix = expectUsage ? ` ${expectUsage}` : "";
+  const bad = countArgs("fill", args, 2, 3, `<ref> <text> [--submit]${suffix}`) ?? checkRef("fill", args[0]);
+  if (bad) return bad;
+  const submit = args.length === 3;
+  if (submit && args[2] !== "--submit") return no("bad_arguments", `usage: fill <ref> <text> [--submit]${suffix}`);
+  return yes("fill", [args[0], ...(submit ? ["--submit"] : []), "--", args[1]], { typed: args[1], tabs: submit });
+}
+
+/**
+ * @param {readonly string[]} args
+ * @param {string} [expectUsage]
+ * @returns {TesterCommandResult}
+ */
+function validateSelect(args, expectUsage = "") {
+  const suffix = expectUsage ? ` ${expectUsage}` : "";
+  return countArgs("select", args, 2, 2, `<ref> <value>${suffix}`) ?? checkRef("select", args[0]) ?? yes("select", [args[0], "--", args[1]]);
+}
+
+/**
+ * @param {readonly string[]} args
+ * @param {string} [expectUsage]
+ * @returns {TesterCommandResult}
+ */
+function validatePress(args, expectUsage = "") {
+  const suffix = expectUsage ? ` ${expectUsage}` : "";
+  return countArgs("press", args, 1, 1, `<key>${suffix}`) ?? (KEY.test(args[0]) ? yes("press", [...args]) : no("bad_arguments", "`press` takes one key, such as Enter or Control+a"));
+}
+
+/**
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateTabSelect(args) {
+  return countArgs("tab-select", args, 1, 1, "<n>") ?? (/^[0-9]+$/.test(args[0]) ? yes("tab-select", [...args]) : no("bad_arguments", "`tab-select` takes a tab number from `tab-list`"));
+}
+
+/**
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateDialogAccept(args) {
+  const bad = countArgs("dialog-accept", args, 0, 1, "[<text>]");
+  return bad ?? yes("dialog-accept", args.length ? ["--", args[0]] : [], args.length ? { typed: args[0] } : {});
+}
+
+/**
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateMousewheel(args) {
+  const bad = countArgs("mousewheel", args, 2, 2, "<dx> <dy>");
+  if (bad) return bad;
+  if (!/^-?\d+$/.test(args[0]) || !/^-?\d+$/.test(args[1])) return no("bad_arguments", "`mousewheel` takes two integer deltas: <dx> <dy>");
+  return yes("mousewheel", ["--", args[0], args[1]]);
+}
+
+/**
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateResize(args) {
+  const bad = countArgs("resize", args, 2, 2, "<width> <height>");
+  if (bad) return bad;
+  if (!/^[1-9]\d*$/.test(args[0]) || !/^[1-9]\d*$/.test(args[1])) return no("bad_arguments", "`resize` takes positive integer dimensions: <width> <height>");
+  return yes("resize", [args[0], args[1]]);
+}
+
 // `words` is `[<command>, <arg>…]`; `{origin, uploads}` is the Execution's target origin and its
 // `guard.uploads`. `{ok: true, command, argv, tabs, typed?, href?}` or `{ok: false, code, error}`:
 // `argv` follows the command name, `tabs` says every tab is checked afterwards, `typed` is the text
 // the guard masks, `href` the resolved URL of a `goto`.
 /**
  * @param {readonly string[]} words
- * @param {{ origin: string, uploads: Record<string, string>, loginUrls?: readonly string[], routeOrigins?: readonly string[], signInUrls?: readonly string[] }} options
+ * @param {{ origin: string, uploads: Record<string, string>, allowedOrigins?: readonly string[] }} options
  * @returns {TesterCommandResult}
  */
-export function parseTesterCommand(words, { origin, uploads, loginUrls = [], routeOrigins = [], signInUrls = [] }) {
+export function parseTesterCommand(words, { origin, uploads, allowedOrigins = [] }) {
   const [command, ...rawArgs] = words;
   if (typeof command !== "string" || !TESTER_ALLOWED.includes(/** @type {TesterAllowedCommand} */ (command))) return no("unknown_command", `\`${command ?? ""}\` is not a tester command; the commands are ${TESTER_ALLOWED.join(", ")}`);
   if (rawArgs.some((a) => typeof a !== "string" || a.includes("\0"))) return no("bad_arguments", `${command} takes plain text arguments`);
@@ -198,33 +344,23 @@ export function parseTesterCommand(words, { origin, uploads, loginUrls = [], rou
     expect = value;
     args = args.slice(0, -1);
   }
-  const withExpect = (/** @type {{ typed?: string, href?: string, tabs?: boolean, route?: ExecutionRoute, logged?: string[], secret?: true }} */ extra = {}) => ({ ...extra, ...(expect !== undefined && { expect }) });
-  const count = (/** @type {number} */ min, /** @type {number} */ max, /** @type {string} */ usage) => (args.length < min || args.length > max ? no("bad_arguments", `usage: ${command} ${usage}`) : null);
-  const ref = () => (args[0] === "" || args[0].startsWith("-") ? no("bad_ref", `\`${command}\` needs a <ref> from the snapshot, which never starts with \`-\``) : null);
+  /** @param {TesterCommandResult} result @returns {TesterCommandResult} */
+  const applyExpect = (result) => (result.ok && expect !== undefined ? { ...result, expect } : result);
 
   switch (/** @type {TesterAllowedCommand} */ (command)) {
     case "go-back": case "reload": case "snapshot": case "screenshot": case "tab-list": case "dialog-dismiss": case "console":
-      return count(0, 0, "(no arguments)") ?? yes(command, []);
+      return validateZeroArg(command, args);
     case "route": case "unroute": {
       if (command === "unroute") {
-        const bad = count(0, 1, "['<pattern>']");
+        const bad = countArgs(command, args, 0, 1, "['<pattern>']");
         if (bad) return bad;
         if (!args.length) return yes(command, [], { route: { unroute: true }, logged: [] });
       }
-      const resolved = routePattern(args[0], origin, routeOrigins);
+      const resolved = routePattern(args[0], origin, allowedOrigins);
       if (!resolved.ok) return resolved;
       const { pattern } = resolved;
-      // Removing a route cannot intercept login traffic or widen the account's access.
       if (command === "unroute") return yes(command, ["--", pattern], { route: { unroute: true, pattern }, logged: [pattern] });
-      // Login classification ignores query parameters. Compare the pattern's path to that URL,
-      // so a query-specific route cannot evade the sign-in boundary.
-      const glob = routeGlob(canonicalRouteUrl(pattern.replaceAll("\\?", "?").split("?")[0], true));
-      if (!glob) return no("route_bad_pattern", "The route glob has unbalanced or nested braces");
-      // On another configured origin, the sign-in URLs Training names there stand in for the
-      // session's; with none known, nothing says which of its requests sign in, so refuse.
-      const known = [...(resolved.origin === origin ? loginUrls : []), ...signInUrls.filter((url) => new URL(url).origin === resolved.origin)];
-      if (resolved.origin !== origin && !known.length) return no("route_sign_in_unknown", `No sign-in URL is known on ${resolved.origin}: name it in an Access note's \`identifiers.sign_in_urls\` in \`.qa/train/access.md\``);
-      if (known.some(url => glob.test(canonicalRouteUrl(url.split(/[?#]/)[0])))) return no("route_login_url", "A route cannot match a sign-in URL: the session's login URL, or one an Access note names");
+      if (!hasBalancedRouteBraces(pattern)) return no("route_bad_pattern", "The route glob has unbalanced or nested braces");
       /** @type {Record<string, string>} */
       const options = {};
       for (const arg of args.slice(1)) {
@@ -257,55 +393,112 @@ export function parseTesterCommand(words, { origin, uploads, loginUrls = [], rou
         logged: [pattern, ...answers.map((answer) => answer.logged)],
       });
     }
-    case "goto": {
-      const bad = count(1, 1, "<url>");
-      if (bad) return bad;
-      let url;
-      try {
-        url = new URL(args[0], `${origin}/`);
-      } catch {
-        return no("bad_url", "`goto` needs an http or https URL");
-      }
-      // What the trace may keep of a URL with credentials in it: its origin and path, its origin when off the target.
-      if (url.username || url.password) return { ...no("bad_url", "`goto` needs an http or https URL without credentials in it"), url: url.origin === origin ? url.origin + url.pathname : url.origin };
-      if (!["http:", "https:"].includes(url.protocol)) return no("bad_url", "`goto` needs an http or https URL");
-      return yes(command, [url.href], { href: url.href });
-    }
-    case "click": case "dblclick": {
-      const bad = count(1, 2, `<ref> [left|right|middle] ${EXPECT_USAGE}`) ?? ref();
-      if (bad) return bad;
-      if (args[1] !== undefined && !BUTTON.test(args[1])) return no("bad_arguments", `usage: ${command} <ref> [left|right|middle] ${EXPECT_USAGE}`);
-      return yes(command, args, withExpect());
-    }
+    case "goto":
+      return validateGoto(args, origin, { allowRelative: true });
+    case "click": case "dblclick":
+      return applyExpect(validateClick(command, args, EXPECT_USAGE));
     case "check": case "uncheck":
-      return count(1, 1, `<ref> ${EXPECT_USAGE}`) ?? ref() ?? yes(command, args, withExpect());
+      return applyExpect(validateToggle(command, args, EXPECT_USAGE));
     case "hover":
-      return count(1, 1, "<ref>") ?? ref() ?? yes(command, args);
-    case "fill": {
-      const bad = count(2, 3, `<ref> <text> [--submit] ${EXPECT_USAGE}`) ?? ref();
-      if (bad) return bad;
-      const submit = args.length === 3;
-      if (submit && args[2] !== "--submit") return no("bad_arguments", `usage: fill <ref> <text> [--submit] ${EXPECT_USAGE}`);
-      return yes(command, [args[0], ...(submit ? ["--submit"] : []), "--", args[1]], withExpect({ typed: args[1], tabs: submit }));
-    }
+      return validateHover(args);
+    case "fill":
+      return applyExpect(validateFill(args, EXPECT_USAGE));
     // The wrapper types the Role's password itself: argv holds only the ref, and `secret` tells it to.
     case "fill-password":
-      return count(1, 1, "<ref>") ?? ref() ?? yes(command, [args[0]], { secret: true });
+      return countArgs(command, args, 1, 1, "<ref>") ?? checkRef(command, args[0]) ?? yes(command, [args[0]], { secret: true });
     case "select":
-      return count(2, 2, `<ref> <value> ${EXPECT_USAGE}`) ?? ref() ?? yes(command, [args[0], "--", args[1]], withExpect());
+      return applyExpect(validateSelect(args, EXPECT_USAGE));
     case "press":
-      return count(1, 1, `<key> ${EXPECT_USAGE}`) ?? (KEY.test(args[0]) ? yes(command, args, withExpect()) : no("bad_arguments", "`press` takes one key, such as Enter or Control+a"));
+      return applyExpect(validatePress(args, EXPECT_USAGE));
     case "tab-select":
-      return count(1, 1, "<n>") ?? (/^[0-9]+$/.test(args[0]) ? yes(command, args) : no("bad_arguments", "`tab-select` takes a tab number from `tab-list`"));
-    case "dialog-accept": {
-      const bad = count(0, 1, "[<text>]");
-      return bad ?? yes(command, args.length ? ["--", args[0]] : [], args.length ? { typed: args[0] } : {});
-    }
+      return validateTabSelect(args);
+    case "dialog-accept":
+      return validateDialogAccept(args);
     case "upload": {
-      const bad = count(1, 1, "<fixture-name>");
+      const bad = countArgs(command, args, 1, 1, "<fixture-name>");
       if (bad) return bad;
       if (!isFixtureName(args[0]) || !Object.hasOwn(uploads, args[0])) return no("bad_upload", "`upload` takes the bare name of a fixture the brief lists");
       return yes(command, [uploads[args[0]]]);
     }
+  }
+}
+
+/**
+ * Parse a `scout-do do` command against `SCOUT_INTERACTIVE_ALLOWED` (no `--expect=` support,
+ * explicit `http:`/`https:` URLs only for `goto`, and `--` barriers including `mousewheel`).
+ * @param {readonly string[]} words
+ * @param {{ origin: string }} options
+ * @returns {TesterCommandResult}
+ */
+export function parseScoutCommand(words, { origin }) {
+  const [command, ...args] = words;
+  if (typeof command !== "string" || !SCOUT_INTERACTIVE_ALLOWED.includes(/** @type {ScoutInteractiveAllowedCommand} */ (command))) {
+    return no("unknown_command", `\`${command ?? ""}\` is not a scout command; the commands are ${SCOUT_INTERACTIVE_ALLOWED.join(", ")}`);
+  }
+  if (args.some((a) => typeof a !== "string" || a.includes("\0"))) return no("bad_arguments", `${command} takes plain text arguments`);
+
+  switch (/** @type {ScoutInteractiveAllowedCommand} */ (command)) {
+    case "go-back": case "go-forward": case "reload": case "tab-list": case "snapshot": case "console": case "close": case "dialog-dismiss":
+      return validateZeroArg(command, args);
+    case "goto":
+      return validateGoto(args, origin, { allowRelative: false });
+    case "tab-select":
+      return validateTabSelect(args);
+    case "hover":
+      return validateHover(args);
+    case "mousewheel":
+      return validateMousewheel(args);
+    case "resize":
+      return validateResize(args);
+    case "click": case "dblclick":
+      return validateClick(command, args);
+    case "fill":
+      return validateFill(args);
+    case "select":
+      return validateSelect(args);
+    case "check": case "uncheck":
+      return validateToggle(command, args);
+    case "press":
+      return validatePress(args);
+    case "dialog-accept":
+      return validateDialogAccept(args);
+  }
+}
+
+/**
+ * Parse a `probe do` command against `PROBE_READ_ONLY_COMMANDS`, refusing all mutating browser
+ * commands (`fill`, `fill-password`, `check`, `uncheck`, `select`, `upload`, `route`, `unroute`,
+ * `dialog-accept`, etc.) with `command_not_read_only`.
+ * @param {readonly string[]} words
+ * @param {{ origin: string, allowedOrigins?: readonly string[] }} options
+ * @returns {TesterCommandResult}
+ */
+export function parseProbeCommand(words, { origin, allowedOrigins = [] }) {
+  void allowedOrigins;
+  const [command, ...args] = words;
+  if (typeof command !== "string" || !PROBE_READ_ONLY_COMMANDS.includes(/** @type {ProbeReadOnlyCommand} */ (command))) {
+    return no("command_not_read_only", `\`${command ?? ""}\` is not a read-only probe command; the allowed commands are ${PROBE_READ_ONLY_COMMANDS.join(", ")}`);
+  }
+  if (args.some((a) => typeof a !== "string" || a.includes("\0"))) {
+    return no("bad_arguments", `${command} takes plain text arguments`);
+  }
+
+  switch (/** @type {ProbeReadOnlyCommand} */ (command)) {
+    case "go-back": case "reload": case "snapshot": case "screenshot": case "tab-list": case "dialog-dismiss": case "console":
+      return validateZeroArg(command, args);
+    case "goto":
+      return validateGoto(args, origin, { allowRelative: true });
+    case "click":
+      return validateClick(command, args);
+    case "hover":
+      return validateHover(args);
+    case "press":
+      return validatePress(args);
+    case "mousewheel":
+      return validateMousewheel(args);
+    case "resize":
+      return validateResize(args);
+    case "tab-select":
+      return validateTabSelect(args);
   }
 }

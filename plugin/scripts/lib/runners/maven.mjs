@@ -12,7 +12,7 @@ import {
 } from "./junit.mjs";
 /** @import { PlatformContext } from "../platform.mjs" */
 /** @import { AutomationSelection, RunnerResult } from "../test-runner.mjs" */
-/** @import { TestRunner } from "../knowledge-file.mjs" */
+/** @import { TestRunner } from "./descriptors.mjs" */
 
 /**
  * One invocation's options, the same shape every adapter takes.

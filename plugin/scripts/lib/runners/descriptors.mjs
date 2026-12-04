@@ -18,6 +18,24 @@
  */
 
 /**
+ * Built-in runner parameters. Launcher defaults depend on wrappers on disk and are resolved by
+ * the runner, not the text parser. Optional arrays remain absent when not declared.
+ * @typedef {{ tool: RunnerTool, dir: string, launcher?: string[], task?: string, args?: string[], target_env: string[] }} TestRunner
+ */
+
+/**
+ * The most characters one Automation diagnostic keeps, after redaction.
+ * @type {number}
+ */
+export const AUTOMATION_DIAGNOSTIC_CAP = 600;
+
+/**
+ * The most diagnostics one Automation entry keeps.
+ * @type {number}
+ */
+export const AUTOMATION_DIAGNOSTICS_MAX = 5;
+
+/**
  * The Gradle task run when `test_runner.task` is absent.
  * @type {string}
  */

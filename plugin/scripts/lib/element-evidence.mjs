@@ -8,11 +8,12 @@
 // (never a control's value or any other page text). It is dropped when a command navigates or
 // changes tab without returning a new snapshot.
 /**
+ * @import { KnownSecretInput } from "./credentials.mjs"
  * @import { ExecutionEvidence, ExecutionExcerpt, ExecutionExcerptNode } from "./execution-guard.mjs"
  */
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { credentialNamed, redactPageText, redactQueryParams, scrubPageText } from "./credentials.mjs";
+import { scrubPageText, scrubText, stripUrlQueries } from "./credentials.mjs";
 import { maskTyped, sectionsOf } from "./execution-guard.mjs";
 import { isContained } from "./paths.mjs";
 import { writeJsonAtomic } from "./run-dir.mjs";
@@ -84,10 +85,12 @@ const EXCERPT_ATTRIBUTES = new Set(["id", "name", "type", "role", "placeholder",
 // redacts a line that still carries a credential shape. Evidence gets both.
 /**
  * @param {string} text
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {string}
  */
-export function scrubEvidence(text) {
-  return scrubPageText(text);
+export function scrubEvidence(text, knownSecrets = [], headerNames = []) {
+  return scrubPageText(text, knownSecrets, headerNames);
 }
 
 /**
@@ -120,9 +123,11 @@ export function snapshotFromOutput(text, execDir) {
  * A snapshot's lines as nodes: the role, the quoted accessible name and the ref, at the depth its
  * indentation gives. Values and every other attribute are left out.
  * @param {string} text
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {SnapshotNode[]}
  */
-export function parseSnapshot(text) {
+export function parseSnapshot(text, knownSecrets = [], headerNames = []) {
   /** @type {SnapshotNode[]} */
   const nodes = [];
   for (const line of text.split(/\r?\n/)) {
@@ -140,7 +145,7 @@ export function parseSnapshot(text) {
       } catch {
         name = nameMatch[1];
       }
-      name = redactPageText(name);
+      name = scrubText(name, knownSecrets, headerNames);
     }
     const ref = /\[ref=([^\]\s]+)\]/.exec(item[2])?.[1];
     nodes.push({ depth: item[1].replaceAll("\t", "  ").length, role, name, ...(ref ? { ref } : {}) });
@@ -192,16 +197,18 @@ export function snapshotNodes(execDir, session) {
  *   text: string,
  *   url?: string,
  *   tab?: number,
+ *   knownSecrets?: readonly KnownSecretInput[],
+ *   headerNames?: readonly string[],
  * }} input
  * @returns {void}
  */
-export function cacheAfterCommand({ execDir, session, command, text, url, tab }) {
+export function cacheAfterCommand({ execDir, session, command, text, url, tab, knownSecrets = [], headerNames = [] }) {
   const snapshot = snapshotFromOutput(text, execDir);
   const cache = readCache(execDir);
   const previous = cache.sessions[session];
-  const safeUrl = url === undefined ? undefined : redactQueryParams(url);
+  const safeUrl = url === undefined ? undefined : stripUrlQueries(url);
   if (snapshot !== null) {
-    const nodes = parseSnapshot(snapshot);
+    const nodes = parseSnapshot(snapshot, knownSecrets, headerNames);
     if (nodes.length) {
       cache.sessions[session] = { url: safeUrl ?? previous?.url ?? "", ...(tab !== undefined && { tab }), nodes };
     } else {
@@ -228,13 +235,15 @@ export function cacheAfterCommand({ execDir, session, command, text, url, tab })
  *   text: string,
  *   typed: string | undefined,
  *   probe: { ok: true, value: unknown } | { ok: false },
+ *   knownSecrets?: readonly KnownSecretInput[],
+ *   headerNames?: readonly string[],
  * }} input
  * @returns {ExecutionEvidence}
  */
-export function elementEvidence({ nodes, ref, text, typed, probe }) {
-  const aria = ariaText(nodes ? ariaPathOf(nodes, ref) : null, typed);
-  const locator = locatorExpression(text, typed) ?? { text: "unavailable", truncated: false };
-  const excerpt = probe.ok ? excerptOf(probe.value, typed) : { value: /** @type {const} */ ("unavailable"), truncated: false };
+export function elementEvidence({ nodes, ref, text, typed, probe, knownSecrets = [], headerNames = [] }) {
+  const aria = ariaText(nodes ? ariaPathOf(nodes, ref) : null, typed, knownSecrets, headerNames);
+  const locator = locatorExpression(text, typed, knownSecrets, headerNames) ?? { text: "unavailable", truncated: false };
+  const excerpt = probe.ok ? excerptOf(probe.value, typed, knownSecrets, headerNames) : { value: /** @type {const} */ ("unavailable"), truncated: false };
   /** @type {ExecutionEvidence} */
   const evidence = { aria: aria.text, locator: locator.text, excerpt: excerpt.value };
   /** @type {NonNullable<ExecutionEvidence["truncated"]>} */
@@ -251,16 +260,18 @@ export function elementEvidence({ nodes, ref, text, typed, probe }) {
  * An unknown or unbalanced form is unavailable, never guessed by splitting strings.
  * @param {string} text
  * @param {string | undefined} typed
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {BoundedText | null}
  */
-export function locatorExpression(text, typed) {
+export function locatorExpression(text, typed, knownSecrets = [], headerNames = []) {
   const section = sectionsOf(text).find((part) => part.name === "Ran Playwright code");
   if (!section) return null;
   const statement = statementOf(section.body);
   if (!statement) return null;
   const chain = chainOf(statement.replace(/^await\s+page\./, ""));
   if (!chain) return null;
-  const locator = scrubEvidence(maskTyped(chain, typed));
+  const locator = scrubEvidence(maskTyped(chain, typed), knownSecrets, headerNames);
   if (locator.length > MAX_LOCATOR_CHARS) return { text: `${locator.slice(0, MAX_LOCATOR_CHARS - 1)}…`, truncated: true };
   return { text: locator, truncated: false };
 }
@@ -369,14 +380,16 @@ function callEnd(text, at) {
  * path is bounded by nodes and characters, and keeps the end nearest the target.
  * @param {readonly SnapshotNode[] | null} path
  * @param {string | undefined} typed
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {BoundedText}
  */
-function ariaText(path, typed) {
+function ariaText(path, typed, knownSecrets = [], headerNames = []) {
   if (!path) return { text: "unavailable", truncated: false };
   const kept = path.filter((node, at) => at === path.length - 1 || node.name !== "" || !["generic", "none"].includes(node.role));
   const shown = kept.length > MAX_ARIA_NODES ? kept.slice(-MAX_ARIA_NODES) : kept;
   let truncated = shown.length < kept.length;
-  const parts = shown.map((node) => (node.name ? `${node.role} ${JSON.stringify(scrubEvidence(maskTyped(node.name, typed)))}` : node.role));
+  const parts = shown.map((node) => (node.name ? `${node.role} ${JSON.stringify(scrubEvidence(maskTyped(node.name, typed), knownSecrets, headerNames))}` : node.role));
   let text = parts.join(" > ");
   if (truncated) text = `… > ${text}`;
   if (text.length > MAX_ARIA_CHARS) {
@@ -390,15 +403,17 @@ function ariaText(path, typed) {
  * The bounded, scrubbed excerpt, or unavailable when the probe's value is not an element.
  * @param {unknown} value
  * @param {string | undefined} typed
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {{ value: ExecutionExcerpt | "unavailable", truncated: boolean }}
  */
-function excerptOf(value, typed) {
+function excerptOf(value, typed, knownSecrets = [], headerNames = []) {
   if (!value || typeof value !== "object") return { value: "unavailable", truncated: false };
   const raw = /** @type {Record<string, unknown>} */ (value);
-  const element = excerptNode(raw.element, typed);
+  const element = excerptNode(raw.element, typed, knownSecrets, headerNames);
   if (!element) return { value: "unavailable", truncated: false };
   const rawAncestors = Array.isArray(raw.ancestors) ? raw.ancestors : [];
-  const ancestors = rawAncestors.slice(0, MAX_ANCESTORS).map((ancestor) => excerptNode(ancestor, typed)).filter((node) => node !== null);
+  const ancestors = rawAncestors.slice(0, MAX_ANCESTORS).map((ancestor) => excerptNode(ancestor, typed, knownSecrets, headerNames)).filter((node) => node !== null);
   /** @type {ExcerptFlags} */
   const flags = { ...element.flags };
   if (rawAncestors.length > MAX_ANCESTORS) flags.ancestors = true;
@@ -411,13 +426,14 @@ function excerptOf(value, typed) {
 
 /**
  * One element of a probe result with the allow-listed attributes, scrubbed and bounded: 20 sorted
- * by name, 10 classes, 120 characters each. A credential-named attribute, a value, a handler or a
- * hidden input is never kept.
+ * by name, 10 classes, 120 characters each. A value, a handler or a hidden input is never kept.
  * @param {unknown} value
  * @param {string | undefined} typed
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
  * @returns {{ node: ExecutionExcerptNode, flags: ExcerptFlags } | null}
  */
-function excerptNode(value, typed) {
+function excerptNode(value, typed, knownSecrets = [], headerNames = []) {
   if (!value || typeof value !== "object") return null;
   const raw = /** @type {Record<string, unknown>} */ (value);
   const tag = typeof raw.tag === "string" ? raw.tag.toLowerCase() : "";
@@ -431,7 +447,7 @@ function excerptNode(value, typed) {
     if (typeof rawValue !== "string") continue;
     if (name === "value" || name === "style" || name === "hidden" || name.startsWith("on")) continue;
     const allowed = EXCERPT_ATTRIBUTES.has(name) || name.startsWith("aria-") || name.startsWith("data-");
-    if (!allowed || credentialNamed(name)) continue;
+    if (!allowed) continue;
     entries.push([name, rawValue]);
   }
   entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
@@ -442,7 +458,7 @@ function excerptNode(value, typed) {
   /** @type {Record<string, string>} */
   const result = {};
   for (const [name, rawValue] of kept) {
-    let text = scrubEvidence(maskTyped(name === "href" ? hrefPath(rawValue) : rawValue, typed));
+    let text = scrubEvidence(maskTyped(name === "href" ? hrefPath(rawValue) : rawValue, typed), knownSecrets, headerNames);
     if (name === "class") {
       const classes = text.split(/\s+/).filter(Boolean);
       if (classes.length > MAX_CLASSES) {

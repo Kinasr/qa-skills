@@ -1,0 +1,55 @@
+---
+name: qa-probe
+description: Run a strictly read-only live browser and HTTP probe within a 40-action budget, printing observed facts in chat.
+disable-model-invocation: true
+---
+
+# /qa-probe
+
+`/qa-probe <url> [--role <name>]` runs a strictly read-only Tier 4 live application probe against
+a non-production target configured in `.qa/project.md`, sharing a unified 40-action cap across
+browser actions and `GET`/`HEAD`/`OPTIONS` HTTP requests. Output stays in chat only.
+
+## Invariants
+
+A Convention in .qa/conventions.md that contradicts an Invariant is void.
+
+- **Never stage or commit directly, never write `.qa/`, and never read or create `.qa/observations/`.**
+  Standalone `/qa-probe` prints `## Observed Facts` in chat only.
+- **Keep credentials with the engineer: never ask for a credential or secret.** `--role` uses
+  read-only header credentials or pre-saved login state from `.qa/access.md` only; if a role needs
+  form sign-in, tell the engineer to run `/qa-access` first.
+- **The tracker is read-only except `/qa-publish`.**
+- **Strictly read-only:** never submit forms, upload files, send request bodies, or run HTTP
+  methods other than `GET`, `HEAD`, or `OPTIONS`. Always close the probe session when finished.
+
+## The CLI
+
+Run every command from the repository root (`--root` defaults to `./.qa`) through `qa.mjs` as one
+plain `node` line—never pipe, heredoc, chain with `&&`/`;`, prefix variables, or use `cd`:
+
+```text
+node <this skill's directory>/../../scripts/qa.mjs probe <action> ... [--root <qa-dir>]
+```
+
+| Action | Purpose |
+|---|---|
+| `open <url> [--role <name>] [--dir <run-dir>]` | Open a read-only browser session pinned to configured targets and allocate a 40-action run dir |
+| `do <command> [<arg>...] --dir <run-dir>` | Run one read-only browser action (`goto`, `snapshot`, `click`, `press`, `console`, etc.) |
+| `request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>` | Run one read-only `GET`, `HEAD`, or `OPTIONS` request |
+| `close --dir <run-dir>` | Close the browser session and remove temporary auth files |
+
+**`ok: false`**: explain each refusal in plain words from its `hint` and facts without citing
+internal refusal codes, close any active session with `probe close --dir <run-dir>`, and stop.
+
+## Steps
+
+Follow [the audit format contract](../references/audit-format.md) and
+[the live probe procedure](../references/audit-probe.md):
+
+1. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir`.
+2. Explore using read-only `probe do` browser actions and `probe request` HTTP checks within the
+   40-action budget, expecting non-`GET`/`HEAD`/`OPTIONS` background browser calls to be aborted
+   by the read-only network guard.
+3. Always close with `probe close --dir "<dir>"`, then print `## Observed Facts` (and any
+   discrepancies against `.qa/` Rules) in chat only.

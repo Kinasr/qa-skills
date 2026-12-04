@@ -1,0 +1,147 @@
+// @ts-check
+// The one v2 reader of `.qa/project.md` and the schema check (ADR-0077). v2 keeps v1's `---` front
+// matter, reads only `schema_version`, `automation_key_pattern` and `automation_key_mint`, and
+// ignores every other key. Pure: the caller reads the file.
+import { isMap, parseYaml } from "../dialect.mjs";
+import { automationKeyPattern, compileKeyPattern } from "../keys.mjs";
+import { SCHEMA_VERSION } from "./schema.mjs";
+import { diagnostic, normalizeText } from "./parse.mjs";
+
+/** @import { Diagnostic } from "./parse.mjs" */
+
+// The v1 line a v1 tree belongs to; the refusal names it so the user knows which release to use.
+/** @type {string} */
+export const LAST_V1_RELEASE = "0.15";
+
+/**
+ * A refusal of the tree as a whole: its code, facts and hint.
+ * @typedef {{ code: string, hint: string, [fact: string]: unknown }} SchemaRefusal
+ */
+
+/**
+ * What v2 reads from `project.md`. `automationKey` is `null` when `automation_key_pattern` is set
+ * but does not compile; the `automates` check is then skipped.
+ * @typedef {{
+ *   version: number,
+ *   automationKey: RegExp | null,
+ *   targets: Record<string, string>,
+ *   invalidTargets: Array<{ key: string, reason: string }>,
+ *   diagnostics: Diagnostic[],
+ * }} Project
+ */
+
+/**
+ * Reads `project.md` (`null` when the file does not exist).
+ * @param {string | null} projectText
+ * @returns {{ project: Project } | { refusal: SchemaRefusal }}
+ */
+export function readProject(projectText) {
+  if (projectText === null) {
+    return { refusal: { code: "qa_missing", hint: "Run inside a v2 `.qa/` folder, or pass `--root <dir>`; no project.md was found." } };
+  }
+  const lines = normalizeText(projectText).split("\n");
+  const close = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
+  if (close < 0) return { refusal: malformed(null, "project.md must start with a `---` front-matter block.") };
+  const { data, errors } = parseYaml(lines.slice(1, close).join("\n"), 2);
+  if (errors.length) return { refusal: malformed(null, "The project.md front matter is not valid yaml.") };
+  const declared = data.schema_version;
+  if (declared === undefined || declared === null) return { refusal: v1(null) };
+  if (typeof declared !== "number" || !Number.isInteger(declared) || declared < 1) {
+    return { refusal: malformed(declared, "`schema_version` must be a whole number.") };
+  }
+  if (declared < SCHEMA_VERSION) return { refusal: v1(declared) };
+  if (declared > SCHEMA_VERSION) {
+    return { refusal: { code: "schema_newer", declared, supported: SCHEMA_VERSION, hint: `This .qa/ needs a newer qa-skills; this one supports schema_version ${SCHEMA_VERSION}.` } };
+  }
+  /** @type {Diagnostic[]} */
+  const diagnostics = [];
+  /** @type {RegExp | null} */
+  let automationKey = automationKeyPattern(data.automation_key_pattern, data.automation_key_mint);
+  if (data.automation_key_pattern !== undefined && !compileKeyPattern(data.automation_key_pattern)) {
+    automationKey = null;
+    diagnostics.push(diagnostic("automation_key_pattern_invalid", "project.md", 1));
+  }
+  const { targets, invalidTargets } = parseTargets(data.targets);
+  return { project: { version: declared, automationKey, targets, invalidTargets, diagnostics } };
+}
+
+/**
+ * Parses optional `targets` map from `project.md` without emitting unregistered `LINT_CODES`.
+ * @param {unknown} raw
+ * @returns {{ targets: Record<string, string>, invalidTargets: Array<{ key: string, reason: string }> }}
+ */
+function parseTargets(raw) {
+  /** @type {Record<string, string>} */
+  const targets = {};
+  /** @type {Array<{ key: string, reason: string }>} */
+  const invalidTargets = [];
+  if (raw === undefined) return { targets, invalidTargets };
+  if (!isMap(raw)) {
+    invalidTargets.push({ key: "targets", reason: "`targets` must be a map of target names to HTTP(S) URLs." });
+    return { targets, invalidTargets };
+  }
+  for (const [key, value] of Object.entries(raw)) {
+    if (typeof value !== "string" || value.trim() === "" || /\s/.test(value)) {
+      invalidTargets.push({ key, reason: "Target URL must be a non-empty HTTP(S) URL string." });
+      continue;
+    }
+    /** @type {URL} */
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(value);
+    } catch {
+      invalidTargets.push({ key, reason: "Target URL is not a valid URL." });
+      continue;
+    }
+    if (parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") {
+      invalidTargets.push({ key, reason: "Target URL must use http: or https:." });
+      continue;
+    }
+    if (parsedUrl.username || parsedUrl.password) {
+      invalidTargets.push({ key, reason: "Target URL must not contain credentials." });
+      continue;
+    }
+    targets[key] = value;
+  }
+  return { targets, invalidTargets };
+}
+
+/**
+ * The `automates` check (layer `project`): every value must match the project's automation-key
+ * pattern. Skipped when the pattern did not compile (`automationKey: null`).
+ * @param {readonly import("./parse.mjs").GraphNode[]} nodes
+ * @param {Project} project
+ * @returns {Diagnostic[]}
+ */
+export function checkAutomationKeys(nodes, project) {
+  const pattern = project.automationKey;
+  if (!pattern) return [];
+  return nodes.flatMap((node) => (node.kind === "case" ? node.automates.filter((key) => !pattern.test(key)).map((key) => diagnostic("automation_key_malformed", node.path, node.line, [node.id, key])) : []));
+}
+
+/**
+ * The schema check alone: `null`, or the refusal `readProject` gives.
+ * @param {string | null} projectText
+ * @returns {SchemaRefusal | null}
+ */
+export function checkSchema(projectText) {
+  const read = readProject(projectText);
+  return "refusal" in read ? read.refusal : null;
+}
+
+/**
+ * @param {number | null} declared
+ * @returns {SchemaRefusal}
+ */
+function v1(declared) {
+  return { code: "schema_v1_unsupported", declared, hint: `This .qa/ uses the v1 schema. Use a v1 qa-skills release (${LAST_V1_RELEASE}.x) with it.` };
+}
+
+/**
+ * @param {unknown} declared
+ * @param {string} hint
+ * @returns {SchemaRefusal}
+ */
+function malformed(declared, hint) {
+  return { code: "schema_malformed", declared, hint };
+}

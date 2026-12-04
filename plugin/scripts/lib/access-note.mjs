@@ -7,6 +7,9 @@
 import { posix } from "node:path";
 import { isMap } from "./dialect.mjs";
 
+/** @type {string} */
+export const ACCESS_TRAIN_KEY = "access";
+
 /** @type {RegExp} */
 export const PASSWORD_VIA = /^(env:[A-Z_][A-Z0-9_]*|auth:[A-Z_][A-Z0-9_]*|file:\S+)$/;
 

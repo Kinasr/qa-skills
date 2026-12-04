@@ -121,6 +121,15 @@ export function gitReason(result, cmd = "git") {
  */
 
 /**
+ * The repository `.qa/` sits in: its top level, and `.qa/`'s path prefix inside it (`.qa/`, or `""`
+ * if it is the top level itself).
+ * @typedef {{
+ *   top: string,
+ *   prefix: string,
+ * }} Repository
+ */
+
+/**
  * Information about repository default and current branches.
  * @typedef {{
  *   default: string | null,
@@ -129,9 +138,37 @@ export function gitReason(result, cmd = "git") {
  * }} DefaultBranchResult
  */
 
+// Where `.qa/` sits in its repository: the top level and `.qa/`'s path prefix inside it (`.qa/`,
+// or `""` if it is the top level itself). Null when `root` is not inside a git repository.
+/**
+ * @param {string | undefined} root
+ * @returns {Repository | null}
+ */
+export function repositoryOf(root) {
+  if (!root) return null;
+  const r = runGitBuffer(root, ["rev-parse", "--show-toplevel", "--show-prefix"]);
+  if (r.status !== 0) return null;
+  const [top, prefix = ""] = r.stdout.toString("utf8").split("\n");
+  return { top, prefix };
+}
+
 // A pin names a commit by its hex id, full or abbreviated. Branch names and revision expressions
 // move, so they never count as naming a commit.
 const COMMIT_ID = /^[0-9a-f]{7,40}$/;
+
+// Resolves a single git ref to its full commit SHA, or null when unavailable or unsafe.
+/**
+ * @param {string} repoDir
+ * @param {string} ref
+ * @returns {string | null}
+ */
+export function resolveCommit(repoDir, ref) {
+  if (!ref || typeof ref !== "string" || ref.startsWith("-") || /[\u0000-\u001f\u007f]/.test(ref)) return null;
+  const r = runGit(repoDir, ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`]);
+  if (r.status !== 0) return null;
+  const sha = r.stdout.trim();
+  return sha || null;
+}
 
 // Resolves each id to the full id of an existing commit, or null. One `git` process for the whole
 // batch. `ok` is false when `dir` is not inside a git repository, and then nothing resolves; with
@@ -279,6 +316,8 @@ export function uncommittedUnder(dir, roots = []) {
 export const hasOrigin = (dir) => runGit(dir, ["remote"]).stdout?.split("\n").includes("origin") ?? false;
 
 // Branch identity, rather than commit equality: a detached HEAD is off the default branch.
+// In detached checkouts when `refs/remotes/origin/HEAD` is absent, falls back to
+// `refs/remotes/origin/main|master`, then local `refs/heads/main|master`.
 /**
  * @param {string} dir
  * @returns {DefaultBranchResult}
@@ -289,10 +328,23 @@ export function defaultBranch(dir) {
     const r = runGit(dir, ["symbolic-ref", "--quiet", ref]);
     return r.status === 0 ? r.stdout.trim() : null;
   };
+  /** @param {string} ref */
+  const isCommit = (ref) => runGit(dir, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).status === 0;
   const remote = symbolic("refs/remotes/origin/HEAD");
-  const resolved = remote && runGit(dir, ["rev-parse", "--verify", "--quiet", "refs/remotes/origin/HEAD^{commit}"]).status === 0;
-  const name = resolved && remote.startsWith("refs/remotes/origin/") ? remote.slice("refs/remotes/origin/".length) : null;
+  const resolved = remote && isCommit("refs/remotes/origin/HEAD");
+  let name = resolved && remote.startsWith("refs/remotes/origin/") ? remote.slice("refs/remotes/origin/".length) : null;
   const head = symbolic("HEAD");
   const current = head?.startsWith("refs/heads/") ? head.slice("refs/heads/".length) : null;
+  if (name === null && current === null) {
+    for (const refPrefix of ["refs/remotes/origin", "refs/heads"]) {
+      for (const candidate of ["main", "master"]) {
+        if (isCommit(`${refPrefix}/${candidate}`)) {
+          name = candidate;
+          break;
+        }
+      }
+      if (name !== null) break;
+    }
+  }
   return { default: name, current, onDefault: name !== null && name === current };
 }

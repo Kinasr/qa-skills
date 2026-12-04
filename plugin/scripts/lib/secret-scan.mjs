@@ -1,9 +1,10 @@
 // @ts-check
-// The credential and sensitive-literal scan shared by code gen and code fix (ADR-0057, Enforced):
+// The credential scan shared by code gen and code fix (ADR-0057, Enforced):
 // nothing the CLI commits or pushes may add a credential, so both callers scan the same added
-// lines with the same two checks.
+// lines with the same check against the 7-pattern floor and optional known secrets.
 import { credentialIn } from "./credentials.mjs";
-import { hasSensitiveLiteralValue } from "./sensitive-literals.mjs";
+
+/** @import { KnownSecretInput } from "./credentials.mjs" */
 
 /**
  * One edited path as the scan sees it: its content before the item (`null` when new) and after it
@@ -67,17 +68,18 @@ function addedLines(before, after) {
 }
 
 /**
- * The first line an edit added that looks like a credential or a sensitive literal, or null.
+ * The first line an edit added that looks like a credential or matches `knownSecrets`, or null.
  * @param {readonly ScannedEdit[]} edits
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
  * @returns {{ path: string, at_line: number } | null}
  */
-export function addedCredential(edits) {
+export function addedCredential(edits, knownSecrets = []) {
   for (const edit of edits) {
     if (edit.after === null) continue;
     const lines = edit.after.split("\n");
     for (const line of addedLines(edit.before, edit.after)) {
       const text = lines[line - 1] ?? "";
-      if (credentialIn(text) || hasSensitiveLiteralValue(text)) return { path: edit.path, at_line: line };
+      if (credentialIn(text, knownSecrets)) return { path: edit.path, at_line: line };
     }
   }
   return null;

@@ -1,15 +1,21 @@
 // @ts-check
-// Private CLI credential resolution. Only metadata and safe refusals may leave this module's callers.
-import { credentialSource, headerCredential, isHeaderCredentialSource } from "./access-note.mjs";
-import { accessNotes } from "./access.mjs";
+// Private CLI credential resolution and `loadKnownSecrets` loader. Only metadata, safe refusals,
+// and scrubber inputs stay inside CLI callers; never emit resolved values.
+import { ACCESS_TRAIN_KEY, credentialSource, headerCredential, isHeaderCredentialSource } from "./access-note.mjs";
+import { readAccessNotes } from "./access-read.mjs";
 import { authKeyOf } from "./auth-template.mjs";
-import { authFiles, resolveAuthKey, resolveCredential } from "./credential-source.mjs";
-import { ACCESS_TRAIN_KEY } from "./schema.mjs";
-import { trainFile } from "./training.mjs";
+import { scrubJsonValue, scrubText } from "./credentials.mjs";
+import { authFiles, checkoutRoots, isGitRepoDir, readAuthEntries, readSecret, resolveAuthKey, resolveCredential } from "./credential-source.mjs";
+import { isMap } from "./dialect.mjs";
+import { dirname, resolve } from "node:path";
 
 /** @import { AccessNote } from "./access-note.mjs" */
+/** @import { AccessEntry, AccessFile, ParsedAccessNote } from "./access-read.mjs" */
+/** @import { KnownSecretInput } from "./credentials.mjs" */
 /** @import { CredentialSourceRefusal } from "./credential-source.mjs" */
+
 /** @typedef {{ header: string, scheme?: string, value: string }} ResolvedHeaderCredential */
+
 /**
  * @typedef {{
  *   code: string,
@@ -27,7 +33,16 @@ import { trainFile } from "./training.mjs";
  *   access?: string,
  * }} HeaderRefusal
  */
+
 /** @typedef {{ credential: ResolvedHeaderCredential | null, refusal?: never } | { credential?: never, refusal: HeaderRefusal }} HeaderResolution */
+
+/**
+ * Known secrets and configured `header_via` HTTP header names loaded from `.qa/auth` and Access notes.
+ * @typedef {{
+ *   entries: KnownSecretInput[],
+ *   headerNames: string[],
+ * }} KnownSecretsBundle
+ */
 
 /**
  * Strip prose from a header or credential-source refusal, leaving structured fact fields only.
@@ -56,21 +71,24 @@ const fromCredentialRefusal = (refusal) => ({
 /**
  * @param {string} root
  * @param {{ name: string, source: "env" | "auth" }} from
+ * @param {{ verifyIgnored?: boolean }} [options]
  * @returns {import("./credential-source.mjs").CredentialResolution}
  */
-const resolveSource = (root, { name, source }) => (source === "auth" ? resolveAuthKey(root, name) : resolveCredential(root, name));
+const resolveSource = (root, { name, source }, { verifyIgnored = true } = {}) =>
+  source === "auth" ? resolveAuthKey(root, name, { verifyIgnored }) : resolveCredential(root, name, { verifyIgnored });
 
 /**
  * Resolve the session's own note against the Run's pinned .qa root, never the Tester's --root.
  * @param {string} root
  * @param {AccessNote | null | undefined} note
+ * @param {{ verifyIgnored?: boolean }} [options]
  * @returns {HeaderResolution}
  */
-export function readHeaderCredential(root, note) {
+export function readHeaderCredential(root, note, options = {}) {
   if (note?.header_via === undefined) return { credential: null };
   const metadata = headerCredential(note);
   if (!metadata) return { refusal: { code: "header_credential_invalid", field: "header_via", header_via: note.header_via } };
-  const resolved = resolveSource(root, metadata);
+  const resolved = resolveSource(root, metadata, options);
   if (resolved.refusal) return { refusal: fromCredentialRefusal(resolved.refusal) };
   if (resolved.value === null) {
     if (metadata.source === "auth") {
@@ -88,17 +106,133 @@ export function readHeaderCredential(root, note) {
  * Missing values remain optional until a request asks for the expired variant.
  * @param {string} root
  * @param {AccessNote | null | undefined} note
+ * @param {{ verifyIgnored?: boolean }} [options]
  * @returns {HeaderResolution}
  */
-export function readExpiredHeaderCredential(root, note) {
+export function readExpiredHeaderCredential(root, note, options = {}) {
   if (note?.expired_via === undefined) return { credential: null };
   const metadata = headerCredential(note);
   if (!metadata || !isHeaderCredentialSource(note.expired_via)) {
     return { refusal: { code: "expired_credential_invalid", field: metadata ? "expired_via" : "header_via", ...(metadata ? { expired_via: note.expired_via } : { header_via: note.header_via }) } };
   }
-  const resolved = resolveSource(root, credentialSource(note.expired_via));
+  const resolved = resolveSource(root, credentialSource(note.expired_via), options);
   if (resolved.refusal) return { refusal: fromCredentialRefusal(resolved.refusal) };
   return { credential: resolved.value === null ? null : { header: metadata.header, ...(metadata.scheme && { scheme: metadata.scheme }), value: resolved.value } };
+}
+
+/**
+ * Resolve Access notes from a `.qa/` root string (index-free) or a pre-built `KeyIndex`.
+ * @param {string | Record<string, unknown> | null | undefined} source
+ * @returns {ParsedAccessNote[]}
+ */
+function notesFrom(source) {
+  if (!source) return [];
+  if (typeof source === "string") return readAccessNotes(source);
+  const index = /** @type {{ access?: AccessFile | null, train?: Map<string, readonly { file: AccessFile }[]> }} */ (source);
+  /** @type {AccessFile | null | undefined} */
+  let file = index.access;
+  if (!file && index.train instanceof Map) {
+    const declared = index.train.get(ACCESS_TRAIN_KEY) ?? [];
+    file = (declared.find(({ file: candidate }) => candidate.data?.key === ACCESS_TRAIN_KEY) ?? declared[0])?.file;
+  }
+  return (/** @type {readonly AccessEntry[]} */ (file?.access_notes ?? [])).map((e) => ({ ...e.data, key: e.key, line: e.line }));
+}
+
+/**
+ * Load all `.qa/auth` secrets and Access-note-referenced secrets (`via` including `file:` and
+ * `env:NAME` paired with `identifiers.user`, `header_via` with `header`/`scheme`, and
+ * `expired_via`), returning `{ entries, headerNames }`. Unrelated `.env` variables are never read.
+ * Pass `{ verifyIgnored: false }` on hot runtime steps to avoid spawning `git ls-files`/`check-ignore`.
+ * @param {string} root The `.qa` directory.
+ * @param {readonly (ParsedAccessNote | AccessNote | string)[]} [notesOrKeys]
+ * @param {{ verifyIgnored?: boolean }} [options]
+ * @returns {KnownSecretsBundle}
+ */
+export function loadKnownSecrets(root, notesOrKeys = undefined, { verifyIgnored = false } = {}) {
+  if (!root) return { entries: [], headerNames: [] };
+  const roots = checkoutRoots(root);
+  const inGit = verifyIgnored && isGitRepoDir(dirname(resolve(root)));
+  const authPairs = readAuthEntries(root, { verifyIgnored, roots });
+  /** @type {Map<string, string>} */
+  const authByKey = new Map();
+  /** @type {KnownSecretInput[]} */
+  const entries = [];
+  for (const [k, v] of authPairs) {
+    if (!authByKey.has(k)) authByKey.set(k, v);
+    entries.push(v);
+  }
+
+  /** @type {readonly (ParsedAccessNote | AccessNote)[]} */
+  let notes;
+  if (notesOrKeys === undefined) {
+    notes = notesFrom(root);
+  } else {
+    const needLookup = notesOrKeys.some((item) => typeof item === "string");
+    const allNotes = needLookup ? notesFrom(root) : [];
+    const byKey = new Map(allNotes.map((n) => [n.key, n]));
+    /** @type {Array<ParsedAccessNote | AccessNote>} */
+    const selected = [];
+    for (const item of notesOrKeys) {
+      if (typeof item === "string") {
+        const found = byKey.get(item);
+        if (found) selected.push(found);
+      } else if (item && typeof item === "object") {
+        selected.push(item);
+      }
+    }
+    notes = selected;
+  }
+
+  /** @type {Set<string>} */
+  const headerNamesSet = new Set();
+
+  /**
+   * @param {string} source
+   * @returns {string | null}
+   */
+  const resolveRef = (source) => {
+    if (source.startsWith("auth:")) {
+      return authByKey.get(source.slice("auth:".length)) ?? null;
+    }
+    if (source.startsWith("env:")) {
+      const name = source.slice("env:".length);
+      const { value } = resolveCredential(root, name, { verifyIgnored: inGit });
+      return value ?? null;
+    }
+    return null;
+  };
+
+  for (const note of notes) {
+    const ids = isMap(note.identifiers) ? note.identifiers : {};
+    const user = typeof ids.user === "string" && ids.user ? ids.user : undefined;
+    const headerName = typeof ids.header === "string" && ids.header.trim() ? ids.header.trim().toLowerCase() : undefined;
+    const scheme = typeof ids.scheme === "string" && ids.scheme.trim() ? ids.scheme : undefined;
+
+    if (headerName && (note.header_via !== undefined || note.expired_via !== undefined)) {
+      headerNamesSet.add(headerName);
+    }
+
+    if (typeof note.via === "string") {
+      if (note.via.startsWith("file:")) {
+        const secret = readSecret(root, { via: note.via }, { verifyIgnored });
+        if (secret.value) entries.push(user ? { value: secret.value, user } : secret.value);
+      } else if (note.via.startsWith("env:") || note.via.startsWith("auth:")) {
+        const value = resolveRef(note.via);
+        if (value) entries.push(user ? { value, user } : value);
+      }
+    }
+
+    for (const field of ["header_via", "expired_via"]) {
+      const src = note[field];
+      if (typeof src !== "string") continue;
+      if (src.startsWith("env:") || src.startsWith("auth:")) {
+        const value = resolveRef(src);
+        if (value) entries.push(scheme ? { value, scheme } : value);
+      }
+    }
+  }
+
+  return { entries, headerNames: [...headerNamesSet] };
 }
 
 /**
@@ -109,33 +243,6 @@ export function readExpiredHeaderCredential(root, note) {
 export const headerCredentialValues = (credential) => credential
   ? [...new Set([credential.value, credential.value.trim(), ...(credential.scheme ? [`${credential.scheme} ${credential.value}`, `${credential.scheme} ${credential.value}`.trim()] : [])])].filter(Boolean)
   : [];
-
-/**
- * Injected into requestCode via toString(); keep this function closure- and import-free.
- * Longer literals win, so the scheme plus value is masked as one credential.
- * @param {string} text
- * @param {readonly string[]} values
- * @returns {string}
- */
-export function maskCredentialText(text, values) {
-  for (const value of [...new Set(values)].filter(Boolean).sort((a, b) => b.length - a.length)) text = text.split(value).join("<credential>");
-  return text;
-}
-
-/**
- * Injected into requestCode via toString() alongside maskCredentialText; keep both closure- and import-free.
- * Mask decoded strings, including map keys, before any preview or size limit is applied.
- * @template T
- * @param {T} value
- * @param {readonly string[]} values
- * @returns {T}
- */
-export function maskCredentialValue(value, values) {
-  if (typeof value === "string") return /** @type {T} */ (maskCredentialText(value, values));
-  if (Array.isArray(value)) return /** @type {T} */ (value.map((v) => maskCredentialValue(v, values)));
-  if (value !== null && typeof value === "object") return /** @type {T} */ (Object.fromEntries(Object.entries(value).map(([k, v]) => [maskCredentialText(k, values), maskCredentialValue(v, values)])));
-  return value;
-}
 
 /**
  * Called only after the target origin and the session's match have been admitted.
@@ -157,12 +264,11 @@ export function injectHeader(headers, credential) {
  * @returns {{ env: Record<string, string | undefined>, refusal: CredentialSourceRefusal | null }}
  */
 export function resolveAuthHeaderEnv(root, origin, env) {
-  const file = trainFile(root, ACCESS_TRAIN_KEY);
   const sameOrigin = (/** @type {unknown} */ m) => {
     if (typeof m !== "string" || !m.startsWith("url:")) return false;
     try { return new URL(m.slice(4)).origin === origin; } catch { return false; }
   };
-  const keys = accessNotes(file).filter((note) => Array.isArray(note.match) && note.match.some(sameOrigin))
+  const keys = notesFrom(root).filter((note) => Array.isArray(note.match) && note.match.some(sameOrigin))
     .flatMap((note) => [authKeyOf(note.header_via), authKeyOf(note.expired_via)]);
   /** @type {Record<string, string | undefined>} */
   const out = { ...env };

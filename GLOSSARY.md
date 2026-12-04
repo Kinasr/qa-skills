@@ -93,15 +93,16 @@ never stored, except as a Deferred functionality.
 _Avoid_: feature, use case, user story
 
 **Coverage**:
-The Feature's per-category record of what the deep dive considered, held as its `## Coverage`
+_v1 only (retired in v2)._ The Feature's per-category record of what the deep dive considered, held as its `## Coverage`
 section. It claims no behaviour.
 _Avoid_: coverage matrix, coverage report, test plan
 
 **Coverage category**:
-A kind of behaviour every Feature is checked for, such as the happy path, permissions or input
+_v1 only (retired in v2)._ A kind of behaviour every Feature is checked for, such as the happy path, permissions or input
 validation. A checklist both the deep dive and design walk, never a way to store or split work:
 every category ends covered, n/a with a reason, or awaiting a Rule, and the same floor list serves
-every project, which a team may extend but never shorten.
+every project, which a team may extend in `.qa/project.md` (`categories`, with retired keys kept
+in `retired_categories`) but never shorten.
 _Avoid_: test type, technique, checklist item
 
 **Mirrored value**:
@@ -150,21 +151,21 @@ it can be cited later.
 _Avoid_: input, link, attachment, context
 
 **Parked question**:
-A question raised while a Feature was being grilled that the person could not answer yet. Held in
+_v1 only (retired in v2; replaced by `Q-xx` in `.qa/audits/`)._ A question raised while a Feature was being grilled that the person could not answer yet. Held in
 the Feature as prose, never as a Rule, so it is never something a Test Case can cover or contradict.
 Cleared by the run that answers it. A Feature's Parked questions may be Published to its tracker
 References, where answers are gathered; they still come back only through a run that answers them.
 _Avoid_: todo, open issue, backlog, open question (the heading of the section that holds them)
 
 **Proposed Rule**:
-A behaviour that designing a Feature's Test Cases showed no Rule states, which the engineer chose to
+_v1 only (retired in v2; replaced by `W-xx` audit findings)._ A behaviour that designing a Feature's Test Cases showed no Rule states, which the engineer chose to
 keep in the Feature for a deep dive to settle. Held as prose, never as a Rule, so no Test Case can
 cover or contradict it. Unlike a Parked question, nobody has been asked it yet. Cleared by the deep
 dive that makes it a Rule, finds a Rule already states it, rejects it or parks it.
 _Avoid_: design gap, missing Rule, suggested Rule
 
 **Deferred functionality**:
-A whole Functionality that belongs to a Feature but that the engineer chose to leave out of the
+_v1 only (retired in v2; replaced by `audit deferred`)._ A whole Functionality that belongs to a Feature but that the engineer chose to leave out of the
 deep dive for now, recorded with its reason and the Reference it came from. Held in the Feature as
 prose, never as a Rule or a Boundary: it claims no behaviour, so no Test Case can cover or
 contradict it, and ownership stays with the Feature. The Feature's Coverage speaks only for what
@@ -173,7 +174,7 @@ or replaces it with a Boundary.
 _Avoid_: backlog, todo, out of scope, pending, non-goal
 
 **Boundary**:
-One addressable statement in a Feature that a named piece of behaviour is not this Feature's, naming
+_v1 only (retired in v2)._ One addressable statement in a Feature that a named piece of behaviour is not this Feature's, naming
 the Feature it belongs to when one exists. Never a Rule: it claims nothing about how the system
 behaves, only where knowledge about it lives. Makes explicit an edge the reach of the Feature's
 Rules would otherwise leave implied.
@@ -181,7 +182,7 @@ Rules would otherwise leave implied.
 _Avoid_: out of scope, exclusion, non-goal
 
 **Waiver**:
-A Rule's recorded statement that it is deliberately left without a Test Case, and why. The Rule
+_v1 only (retired in v2)._ A Rule's recorded statement that it is deliberately left without a Test Case, and why. The Rule
 still states required behaviour and can still be quoted or contradicted; only its coverage is
 given up. A Waived Rule without a case is not a gap; one with a case is an Overreach.
 _Avoid_: out of scope, skip, untested, exemption
@@ -191,6 +192,8 @@ A Rule's recorded statement that the behaviour it requires rests on a Rule of an
 Upstream Rule. Owned by the dependent Rule and part of its knowledge. It claims no behaviour of its
 own, so it never makes two Rules incompatible: a Conflict still needs incompatible quoted claims.
 A change to an Upstream Rule reaches every Feature downstream of it, however many Dependencies away.
+In v2 it is declared as `depends_on` on the dependent Rule, listing the Rules it depends on, and may
+name a Rule of any Feature, its own included.
 _Avoid_: link, relation, shared rule, reference
 
 **Upstream Rule**:
@@ -199,7 +202,7 @@ Upstream Rule itself does not record its dependents.
 _Avoid_: parent rule, source rule, master rule
 
 **Reliance**:
-A Test Case's recorded statement that its setup rests on a Rule it does not cover, such as a case
+_v1 only (retired in v2; replaced by `requires` edges)._ A Test Case's recorded statement that its setup rests on a Rule it does not cover, such as a case
 that prepares a 700-unit shipment under a maximum-shipment Rule; the Rule may sit in another
 Feature. Optional and empty unless the
 setup rests on one. Claims no behaviour of its own; a change to that Rule makes the case Stale.
@@ -212,38 +215,19 @@ retrieval, never a verdict. One the knowledge does not answer shows a gap, never
 from the code or the tracker.
 _Avoid_: open question, query, free-form question
 
-**Training**:
-What the engineer has taught the agent about working on this project, held as one file per command
-that takes training, plus the shared Access notes and the shared Coverage categories in
-`train/categories.md`. It holds Conventions, Practices, Access notes, Coverage category entries, and
-for execution Data recipes, API actions and Upload fixtures, and never a Rule. Only the training
-command writes it; the other commands read it before they start.
-_Avoid_: config, settings, memory, instructions
-
 **Convention**:
-One addressable statement about the *form* of what the agent writes — a Test Case for design, test
-code for code gen: its phrasing, its granularity, the permutations worth proposing, or the shape of
-the generated code. Never a claim about the system under test: that is a Rule. Held project-wide,
-and nothing in the knowledge layer ever references one.
+Plain-Markdown guidance in `.qa/conventions.md` under canonical `##` topic headings (`## General`,
+`## Test Design`, `## Test Code`, `## Test Data & Execution`, `## Bug Reports`,
+`## Requirements & Deep Dive`) that steers the *form* and *workflow* of what the agent writes and
+how it prepares data or reports: case phrasing, test-code idioms, setup recipes, or bug-draft
+templates. Never a claim about how the system under test behaves (that is a Rule), never overrides
+a Feature Rule or Framework Invariant, and never enters `/qa-impact` judge briefs. Held
+project-wide, human-editable without frontmatter, and nothing in `.qa/features/` ever references
+one.
 _Avoid_: rule, style guide, template, pattern
 
-**Statability Test**:
-The test that keeps a Convention on the form side of the line: it must be statable without naming
-any part of the system under test. Schema field names are allowed, system values are not, and the
-examples a Convention carries are exempt. What fails it is not a Convention but a proposed Rule,
-unless it is a selector, URL or value literal for the system: that is refused with "page facts live
-in the test code" and belongs in the test code, not in Training. Applies to Conventions only.
-_Avoid_: claim filter, validation
-
-**Practice**:
-One addressable statement about how the agent should *work* while running one command: which tool
-to fetch with, what to read, what to always ask. It may name where to look or what to ask about, but
-never state a fact or a default about how the system behaves: that is a Rule. Never overrides a
-command's own Invariants.
-_Avoid_: rule, instruction, preference, setting
-
 **Invariant**:
-A statement a command makes about its own work that no Training can change, such as writing the
+A statement a command makes about its own work that no Convention can change, such as writing the
 tracker only through Publish. Every Invariant is either Enforced or Instructed.
 _Avoid_: rule, guardrail, constraint
 
@@ -257,34 +241,12 @@ An Invariant stated as one line in a command's skill and followed by the model a
 because a human reviews what a breach would produce.
 _Avoid_: soft rule, guideline, prompt rule
 
-**Facet**:
-One part of the shape of generated test code that a Convention settles for a stack, such as its
-placement, its waits or its assertions. The list is closed: a stack is trained for code gen only
-once every facet has a Convention.
-_Avoid_: dimension, category, aspect
-
-**Data recipe**:
-How a Tester brings a Test Case's setup data into being in the application under test: the path
-that creates it, the existing data it may use instead, or both. Held in execution Training and given
-only to the Testers of the Features it is scoped to. Says how to prepare data, never how the system
-should behave, so it is never a Rule.
-_Avoid_: fixture, seed, test data
-
-**API action**:
-A mapping, held in execution Training, from wording a Test Case's steps use to the request a Tester
-sends for it. Says how to act on the system, never what it should answer.
-_Avoid_: endpoint, call
-
-**Upload fixture**:
-A file a Tester may upload during a Test Case's steps, named in execution Training: either generated
-in a stated format or a file committed beside the knowledge.
-_Avoid_: attachment, sample file
-
 **Access note**:
-How to reach one kind of Reference that sits behind a login — its host, its auth method, which
-Auth file key, environment variable, git-ignored file or connector carries the credential, non-secret identifiers,
-and where a person gets the credential. Never the credential itself. Matched to the tracker and URL
-References a run fetches, and to the page an Observation is taken from, never pointed at by hand.
+How to reach one Application target that sits behind a login, held in
+`.qa/access.md` (managed by `/qa-access`, or legacy `train/access.md` prior to Schema 7) — its
+host, its auth method, which Auth file key, environment variable, or git-ignored file carries the
+credential, non-secret identifiers, and where a person gets the credential. Never the credential
+itself; matched to URL prefixes declared in `.qa/project.md` `targets`.
 For the application under test, a saved login state or a user and password the CLI logs in with
 (ADR-0019), a Header credential (ADR-0058), a login together with a Header credential, or, tagged
 with a Role, `via: none` to log in as nobody: a Test Case carrying that Role opens with no login
@@ -320,13 +282,13 @@ _Avoid_: negative auth (alone), bad token, auth mode
 ### Change impact
 
 **Verdict**:
-The judge's answer for one selected Test Case in one run: Conflict or Current. Only the cases the
+_v1 only (retired in v2)._ The judge's answer for one selected Test Case in one run: Conflict or Current. Only the cases the
 judge was given to judge get one, never a Context case; a Stale is raised by the Scan, never by a
 Verdict.
 _Avoid_: result, score, classification
 
 **Finding**:
-A problem raised about a Test Case, or about its Feature when there is no case yet, for a person to
+_v1 only (retired in v2 judge workflow; see Audit Report / White-box QA Risks for v2)._ A problem raised about a Test Case, or about its Feature when there is no case yet, for a person to
 settle: a Conflict, a Stale, an Outcome gap, a Divergence or an Overreach. Settled by changing the
 knowledge, by a Dismissal, or for a Stale by a person's statement that the case still holds; the
 agent never clears one on its own. A judge's Current Verdict on a later run does clear a judged
@@ -334,20 +296,20 @@ Conflict on that case (ADR-0020).
 _Avoid_: issue, alert, error
 
 **Scan**:
-The mechanical, judgement-free pass over the knowledge layer and the code that finds Integrity
+_v1 only (retired in v2; replaced by `graph lint`)._ The mechanical, judgement-free pass over the knowledge layer and the code that finds Integrity
 errors, Divergences, Outcome gaps, Review overdue cases, and the Stale cases the Affected Rules
 raise. Never blocks, and never asks a judge.
 _Avoid_: validation, lint, check
 
 **Conflict**:
-A Test Case whose claim cannot hold alongside a current Rule or another Test Case. Established
+_v1 only (retired in v2)._ A Test Case whose claim cannot hold alongside a current Rule or another Test Case. Established
 only by quoting both sides, and the quoted words themselves must be incompatible: an implication
 read into them is not a Conflict. A Mirrored value is never a side; disagreeing with one is a
 Divergence.
 _Avoid_: breaks, contradiction, failure
 
 **Stale**:
-A Test Case that covers or relies on an Affected Rule, with no Conflict established. The case may
+_v1 only (retired in v2)._ A Test Case that covers or relies on an Affected Rule, with no Conflict established. The case may
 still be right. Raised mechanically and stored with its cause, since once the Watermark passes the
 change only the stored finding remembers it. Stays open until a person states the case still holds,
 dismisses it, or the case itself is edited; a later change adds a cause of its own rather than
@@ -368,7 +330,7 @@ or Custom field) is never one.
 _Avoid_: conflict, drift, mismatch
 
 **Overreach**:
-Knowledge that lands where its Feature said it would not go: a Rule or Test Case about behaviour a
+_v1 only (retired in v2)._ Knowledge that lands where its Feature said it would not go: a Rule or Test Case about behaviour a
 Boundary hands elsewhere, or a Test Case covering a Waived Rule. Not a Conflict: a Boundary or a
 Waiver claims nothing about the system, so there is no incompatible claim to quote. Settled by
 moving the knowledge, withdrawing the Boundary or Waiver, or a Dismissal.
@@ -397,7 +359,7 @@ case Stale.
 _Avoid_: stale, expired
 
 **Watermark**:
-The commit at which a Feature's changes were last assessed. The sole baseline for change impact:
+_v1 only (retired in v2)._ The commit at which a Feature's changes were last assessed. The sole baseline for change impact:
 any change since it in the Feature's impact projection — its stripped knowledge without `## Coverage`
 and without `coverage_digest` — is a candidate, so a Coverage-only change makes none; Bookkeeping
 never counts. It advances only once every Stale the Affected Rules raise is stored and every
@@ -410,32 +372,32 @@ compares, so after a squash or rebase merge it re-anchors to the commit whose kn
 _Avoid_: revision, version, timestamp, last-run
 
 **Impact forecast**:
-A proposed sort of the Rules a change may reach into Changes, May change and Unaffected, put to a
+_v1 only (retired in v2; replaced by deterministic `qa.mjs impact`)._ A proposed sort of the Rules a change may reach into Changes, May change and Unaffected, put to a
 person to confirm before any Rule is edited. A conversation-time proposal: the Rule edits it leads
 to are the record. Only the person's confirmed answer for each Rule whose statement was edited, and
 whether they widened it, is kept in the change's run dir, and a Settlement is refused without it.
 _Avoid_: impact analysis, rule triage, prediction
 
 **Quick path**:
-Taking a small change to an existing Feature from its References to settled, written Test Cases in
+_v1 only (retired in v2)._ Taking a small change to an existing Feature from its References to settled, written Test Cases in
 one conversation, rather than through a deep dive and design. Chosen by the change's size: once the
 confirmed scope grows past the project's threshold, the change is handed to a deep dive.
 _Avoid_: fast track, shortcut, light dive
 
 **Settlement**:
-Walking a Feature's open Findings and due Reviews with the engineer until each has an answer, then
+_v1 only (retired in v2; replaced by `qa.mjs audit settle`)._ Walking a Feature's open Findings and due Reviews with the engineer until each has an answer, then
 recording the answers: Dismissals, Reviews, edits and retirements. It judges before it records, so
 no Test Case is certified unjudged, and it never writes a Rule.
 _Avoid_: resolution, cleanup, triage (one step of the walk)
 
 **Checkpoint**:
-A commit at a fixed point in a change's run, made as the Commit mode says, which the run waits for:
+_v1 only (retired in v2)._ A commit at a fixed point in a change's run, made as the Commit mode says, which the run waits for:
 the first after the Rule edits, so the Stale cases they raise are stored against a commit; the
 second once settlement is done and the cases are written, which advances the Watermark.
 _Avoid_: save point, snapshot
 
 **Commit mode**:
-How a command treats the commit of the files it wrote, chosen once for the whole project. `print`
+_v1 only (retired in v2 under universal `noGitCommit`)._ How a command treats the commit of the files it wrote, chosen once for the whole project. `print`
 gives the engineer the commit to make themselves, and is what a project that never chose has. `ask`
 asks at that point and makes the commit on a yes. `auto` makes it without asking, except on the
 default branch, with no branch checked out, or where the default branch cannot be told, where it
@@ -448,17 +410,17 @@ Feature's Rules can make it Stale. Reported so its links can be filled in; not a
 _Avoid_: unlinked case, orphan case, untraced case
 
 **Uncovered Rule**:
-A Rule that no Test Case covers. A Waived Rule is never uncovered.
+A Rule that no Test Case `verifies` (reported by `qa.mjs graph lint`).
 _Avoid_: coverage gap, rule gap, missing case
 
 **Affected Rule**:
-A Rule changed since a Feature's Watermark, or one downstream of a changed Rule through
+_v1 only (retired in v2)._ A Rule changed since a Feature's Watermark, or one downstream of a changed Rule through
 Dependencies, however many away. Any edit to a Rule counts: its statement, elaboration, Waiver or
 Dependency. The Test Cases that cover or rely on one are Stale.
 _Avoid_: changed rule, impacted rule, touched rule
 
 **Change bundle**:
-What a judge is given about a change, alongside the selected Test Cases it is judging: every Rule
+_v1 only (retired in v2)._ What a judge is given about a change, alongside the selected Test Cases it is judging: every Rule
 that governs them in full, the other Rules as their statement; the diff since the Watermark; and
 the full text of any Test Case the diff touched, and the **Context cases** of the unit's selected
 cases. On a first assessment, a Boundary change, or a new or widened Rule, the selection is the
@@ -466,7 +428,7 @@ whole Feature. Assembled so both sides of a Conflict can be quoted.
 _Avoid_: context, payload, prompt
 
 **Context case**:
-A Test Case of another scenario file of the same Feature that shares a governing Rule with a case a
+_v1 only (retired in v2)._ A Test Case of another scenario file of the same Feature that shares a governing Rule with a case a
 judge unit is judging, so the selection chose it too. The unit's brief carries it read-only, with its
 Key and text and no Verdict asked: a Conflict may name it as its other side, and the Conflict is
 recorded on the judged case alone. Its own Verdict comes from its own unit, which in turn sees the
@@ -474,13 +436,13 @@ judged case as context. Under the brief's size cap it is the first thing left ou
 _Avoid_: sibling case, neighbouring case
 
 **Dismissal**:
-A person's recorded statement that a finding needs no action, pinned to the commit it was made at.
+_v1 only (retired in v2)._ A person's recorded statement that a finding needs no action, pinned to the commit it was made at.
 The finding becomes actionable again only once the Test Case or the Rule it rests on has changed
 since. Distinct from resolving a finding, which changes the knowledge.
 _Avoid_: ignore, mute, close, wontfix
 
 **Bookkeeping**:
-What the framework records *about* the knowledge rather than stating it: the Watermark, every
+_v1 only (retired in v2; replaced by lean `.qa/tracker/<feature>.json` sidecars and `audits/`)._ What the framework records *about* the knowledge rather than stating it: the Watermark, every
 finding and its Dismissal, the Review stamp, the Review overdue date, the Tracker key and former Tracker keys, the former Keys
 kept by the key migration, the Suite key, the Coverage digest (`coverage_digest`), and the Mirrored
 values.
@@ -488,6 +450,176 @@ Invisible to every question of whether the knowledge changed — the Watermark d
 freshness, a Dismissal re-arming — because a pin is always committed after the commit it names.
 Everything that is not Bookkeeping is knowledge, including fields the schema does not yet know.
 _Avoid_: metadata, framework fields, state
+
+### The v2 knowledge graph
+
+These terms belong to the v2 `.qa/` layout. v1 terms marked "v1 only" keep their meaning for v1
+trees.
+
+**Verifies**:
+A v2 Test Case's edge to a Rule whose behaviour the case checks. Every v2 case verifies at least one
+Rule. A change that reaches the Rule makes the case a Logic Regression candidate.
+_Avoid_: covers, tests, links to
+
+**Requires**:
+A v2 Test Case's edge to a Rule that must hold for the case's setup, without the case checking it.
+The v2 successor of a Reliance. A change that reaches the Rule makes the case a Setup Update
+candidate.
+_Avoid_: precondition, relies on, setup dependency
+
+**Observed via**:
+A v2 Test Case's edge to the Rule whose surface the case reads its result through, typically a
+Rule about what a page, report or message shows. A change that reaches the Rule makes the case an
+Assertion Re-point candidate.
+_Avoid_: verified via, asserts on, checked through
+
+Which edge a case gets:
+
+| The case… | Edge | Example |
+| --- | --- | --- |
+| checks the Rule's behaviour | `verifies` | a case that checks a loan lasts 14 days verifies the loan-length Rule |
+| needs the Rule to hold as setup | `requires` | a renewal case needs a book on loan, so it requires the borrowing Rule |
+| reads its result through the Rule's surface | `observed_via` | a case that checks the due date on the account page is observed via the account-page Rule |
+
+**Impact Action**:
+The kind of follow-up a v2 impact candidate needs, from the edge that reached it:
+`logic_regression` (Logic Regression, through `verifies`), `setup_review` (Setup Update, through
+`requires`) and `assertion_review` (Assertion Re-point, through `observed_via`). The machine IDs are
+fixed; the display names belong to the skills.
+_Avoid_: tier, priority, verdict
+
+**Candidate**:
+A v2 Test Case that impact lists because a changed Rule reaches it, with its primary Impact Action,
+its lowest Hop and every reason. Impact drops none; the skill gives each one a Candidate verdict.
+_Avoid_: hit, match, affected case
+
+**Candidate verdict**:
+The skill's recorded answer for a Candidate: `confirmed` or `dismissed` with a reason, given per
+trigger Rule or per case, the case verdict winning. Distinct from a v1 Dismissal, which is pinned
+to a commit.
+_Avoid_: dismissal, triage result, ruling
+
+**Hop**:
+How far a Rule is from the changed Rule that reached it, counting `depends_on` steps: the changed
+Rule is hop 0, a Rule that depends on it hop 1, and so on. A case takes the hop of the Rule it is
+linked to.
+_Avoid_: depth, distance, level
+
+**Graph lint**:
+The v2 command (`qa.mjs graph lint`) that reports relational problems across the whole graph, such
+as a reference to a Rule that does not exist or a dependency cycle. It never blocks a write. The
+avoid list of Scan applies to v1 prose; this is the v2 command's name.
+_Avoid_: validation, scan
+
+**Check**:
+The v2 command (`qa.mjs check`) that runs the local checks on one file's proposed content before a
+skill writes it, and refuses on any error. The avoid list of Scan applies to v1 prose; this is the v2
+command's name.
+_Avoid_: validate, lint
+
+### v2 modular audits and security
+
+**Audit Report**:
+The persistent task audit document at `.qa/audits/<TASK-ID>.md` (`status: "open" | "archived"`,
+`input_digests`, `Implicates:` links) recording contradictions (`C-xx`), gaps (`G-xx`), white-box
+QA risks (`W-xx`), open questions (`Q-xx`), scrubbed `## Observed Facts`, and `## Decisions`,
+managed by `/qa-audit` and consumed by `/qa-deep-dive` and `/qa-plan`.
+_Avoid_: scan report, judge brief, observation file
+
+**Audit Authority Ladder**:
+The 4-tier evidence precedence used by `/qa-audit` and `/qa-audit-spec` when resolving conflicts
+and ambiguities: `User Prompt > Feature Spec/Tracker > Source Code/Diff > Live App Probe`.
+_Avoid_: priority order, truth table
+
+**White-box QA Risk**:
+A code-derived edge-case, concurrency, state, or failure-mode risk (`W-xx`) surfaced by
+`/qa-audit-code` against diffed implementation files, resolved as `[resolved:defect]` (feeding
+`qa.mjs bug draft --audit`), `[resolved:test-hint]` (feeding scrubbed tester briefs in
+`/qa-execute`), or `[resolved:defect-fixed]`.
+_Avoid_: proposed rule, static warning, code review comment
+
+**Delta Re-audit**:
+Recomputing rebase-resilient SHA-256 `input_digests` via `qa.mjs audit digest` and reconciling
+only newly modified sources or findings via `qa.mjs audit reconcile`, preserving already settled or
+resolved entries.
+_Avoid_: full rescan, checkpoint walk
+
+**Execution Guard**:
+The simplified cooperative CLI wrapper guardrail (`execution-guard.mjs`) enforcing `guard.json`
+origin pinning, read-only `/qa-probe` route blocking (`GET`/`HEAD`/`OPTIONS`), universal
+`noGitCommit`, and `<redacted>` scrubbing across all hosts without host-specific hooks or ACL parsers.
+_Avoid_: hook guard, host admission, sandbox
+
+### v2 release planning and archive
+
+**Release Plan**:
+An open release manifest at `.qa/plans/<release-id>.md` holding authoritative release inputs
+(`release_id`, `status: "open"`, `base_ref`, active task IDs, baseline case/feature inclusions,
+and `## Notes`) with zero derived case tables while open, managed by `/qa-plan`.
+_Avoid_: test plan, sprint board, release checklist
+
+**Risk Tier**:
+The severity (`P0` or `P1`) assigned to a Test Case in a Release Plan before proof gating: `P0` for
+direct `verifies` hits (hop 0) or any **Graph Collision**, and `P1` for indirect (`hop > 0`),
+`requires`, `observed_via`, unscoped Feature risks, or explicit baseline inclusions. Distinct from
+delegation **Tier** (`deep`, `standard`, `light` model weights) and **Impact Action**
+(`logic_regression`, `setup_review`, `assertion_review`).
+_Avoid_: Tier, Impact Action, severity level
+
+**Disposition**:
+How a Release Plan resolves a Test Case: `manual_required` (must be tested manually; retains `P0`
+or `P1` priority), `automated_conditional` (has bound Automations with no Graph Collision and zero
+open regressions, but lacks a valid Execution Proof; priority `P2`), or `verified_skip` (passed all
+fail-closed Execution Proof and regression checks; priority `P2`).
+_Avoid_: Verdict, Case outcome, Execution result
+
+**Execution Proof**:
+A commit-pinned JSON evidence file (`--proof <file>`) naming a full `commit_sha` plus passing
+`automations` and/or `cases` results, verified fail-closed against a clean non-`.qa/` working tree
+(relative to that target commit and head), unchanged raw case blocks, unchanged transitive
+`depends_on` Rule neighborhoods, zero open audit regressions, and passing sibling cases before
+granting `verified_skip`.
+_Avoid_: Execution record, test report, coverage proof
+
+**Graph Collision**:
+A cross-task integration risk in a Release Plan that escalates impacted Test Cases to `P0`
+`manual_required` across three conditions: two or more tasks reach the same Rule directly or via
+`depends_on` forward closure, impact the same multi-rule Test Case, or touch the same Feature while
+at least one task is unscoped on that Feature. Exact-file `code_touched` overlaps are reported
+separately as advisory file overlaps without escalating unrelated cases.
+_Avoid_: Conflict, file overlap, merge conflict
+
+**Audit Archive**:
+The immutable directory `.qa/audits/archive/<release-id>/` created atomically when a Release Plan
+closes, holding the materialized `plan.md` (`status: "archived"`) and every shipped task audit
+(`<TASK-ID>.md`, `status: "archived"`). Active task audits stay at `.qa/audits/<TASK-ID>.md` while
+open or rolled over; entries inside an Audit Archive cannot be overwritten or deleted, and a
+reopened task requires a new revision identifier such as `<TASK-ID>-r2`.
+_Avoid_: archive folder, historical log, closed sprint
+
+### v2 execution, defects, and sharded tracker
+
+**Tracker sidecar**:
+The per-feature JSON file `.qa/tracker/<feature>.json` (`schema_version: 1`, `feature`, `suite_key`,
+`cases`, `retired_keys`, with keys sorted canonically via `byCodeUnit`) that stores external tracker
+mappings (`tracker_key`, `former_keys`, `published_digest`) outside `.qa/features/` and `inGraph()`.
+Updated only by `/qa-publish` (`qa.mjs publish apply`) and `/qa-sync` (`qa.mjs sync apply`), so
+parallel feature branches avoid single-file merge conflicts.
+_Avoid_: feature mirror, inline tracker metadata, tracker-state.json
+
+**Published digest**:
+The canonical SHA-256 hex digest (`published_digest`) stored per `tc_<8>` entry in
+`.qa/tracker/<feature>.json`. Computed from the raw `### tc_<8>` block after stripping block or flow
+`automates:` lines and collapsing consecutive blank lines inside its YAML fence, so `/qa-codegen` and
+`/qa-sync` `automates:` edits never trigger false `/qa-publish` diffs.
+_Avoid_: case digest, review digest, watermark digest
+
+**Bug**:
+A scrubbed v2 defect draft stored at `.qa/bugs/<bg_8>.md` (`status: "draft" | "published"`,
+`provenance`, `case: string | null`, `features`, `commit_sha`, `tracker_key`), drafted via
+`qa.mjs bug draft` from a failed execution, `/qa-codefix` handoff, or active
+`W-xx [resolved:defect]` audit finding (`## Observed Facts`), and immutable once `status: "published"`.
+_Avoid_: ticket, defect report, bug item
 
 ### Identity
 
@@ -620,12 +752,15 @@ Using it is announced, never written back.
 _Avoid_: default delegate, backup model, Fallback Delegate
 
 **Scout**:
-An in-session subagent that does a command's noisy fetching outside the orchestrator's context and
+_v1 only (retired in v2; replaced by `/qa-probe` and read-only subagent gathering)._ An in-session subagent that does a command's noisy fetching outside the orchestrator's context and
 leaves what it found in one output file of the Run, never in the repository. A UI scout observes
 the live application for an `observe:` input to `/qa-deep-dive`, navigating and reading only; a
-tracker scout fetches `/qa-sync`'s tracker payload. A Scout is not a Delegate: it fetches rather
-than judges, though it too runs on its Tier's model. Its failure is handled as the command already
-handles a failed fetch (ADR-0017, ADR-0018, ADR-0021).
+tracker scout fetches `/qa-sync`'s tracker payload. An interactive UI scout, offered only on the
+`/qa-deep-dive` Plan Card for an origin the project lists as a Target, may also operate the
+controls the engineer approved there, each step through a CLI guard with a fixed action budget; its
+Observation records those approved interactions. A Scout is not a Delegate: it fetches rather than
+judges, though it too runs on its Tier's model. Its failure is handled as the command already
+handles a failed fetch (ADR-0017, ADR-0018, ADR-0021, ADR-0076).
 _Avoid_: agent, researcher, gatherer, crawler
 
 **Publisher**:
@@ -635,7 +770,7 @@ tracker. Not a Scout, which never writes, and not a Delegate, since it judges no
 _Avoid_: writer, pusher, sync agent
 
 **Observation**:
-A dated, committed record of what a UI scout saw in the live application, written at the
+_v1 only (retired in v2; `/qa-probe` writes no persistent observations)._ A dated, committed record of what a UI scout saw in the live application, written at the
 engineer's `observe:` request and never edited afterwards. Evidence of current behaviour, never of
 required behaviour: it enters a Feature as a `file:` Reference, and what it shows becomes a Rule
 only once the engineer confirms it. It never carries a secret. The live application itself is
@@ -664,15 +799,17 @@ Executions and Automation runs are pointed at. Never a commit.
 _Avoid_: environment, host
 
 **Execution**:
-One Tester's pass over one Test Case at one Test level in the live application, invoked through
-`/qa-execute`; a case run at several levels has one Execution per level. Never the running of an
-Automation, which is the test code's own job.
+One Tester's pass over one Test Case in the live application, invoked through `/qa-execute`
+(`qa.mjs execute` + `qa.mjs tester`); in v1, a case run at several levels has one Execution per
+level, while in v2, Target and Mode (`browser` or `api`) are resolved per Access note and Role. Never
+the running of an Automation, which is the test code's own job.
 _Avoid_: run (a Run is one command invocation), test run, replay
 
 **Unguarded Run**:
-A `/qa-execute` Run on a host whose Tester guard cannot be verified, other than Claude Code below
-its supported floor. It starts only after the engineer explicitly acknowledges, on the pre-run Card,
-that the Run proceeds without a verified guard.
+_v1 only (retired in v2; superseded by cooperative CLI origin pinning and `tester report` validation)._ A `/qa-execute` Run, or an interactive UI scout's Run, on a host whose subagent guard cannot be
+verified, other than Claude Code below its supported floor. It starts only after the engineer
+explicitly acknowledges, on the pre-run Card (for the scout, the `/qa-deep-dive` Plan Card), that
+the Run proceeds without a verified guard (ADR-0076).
 _Avoid_: unsafe mode, guard bypass, no-guard run
 
 **Execution result**:
@@ -684,9 +821,11 @@ application meets the case; so it never raises a Finding.
 _Avoid_: verdict, status, pass/fail
 
 **Execution record**:
-A dated, committed record of one `/qa-execute` Run's Automation results and Execution results, never
-edited afterwards. Held beside the knowledge, never in it: no Feature cites it and no question of
-whether the knowledge changed ever sees it. It never carries a secret.
+A dated, committed, write-once record of one `/qa-execute` Run's Automation results and Execution
+results (in v2, `.qa/executions/<run-id>.md` written with `absent: true` by `qa.mjs execute ingest`
+and merged into `ProofPayload` JSON by `qa.mjs execute proof`), never edited afterwards. Held beside
+the knowledge, never in it: no Feature cites it and no question of whether the knowledge changed ever
+sees it. It never carries a secret.
 _Avoid_: report, log, test run
 
 **Case outcome**:
@@ -702,9 +841,11 @@ cause is the application's, which becomes a Bug draft and is never repaired in t
 _Avoid_: fix task, repair job, bug item
 
 **Bug draft**:
-A bug written from a failing Test Case's Execution or a code fix hand-off, held in `.qa/bugs/` until
-`/qa-publish` creates it in the tracker; afterwards it keeps the bug's Tracker key as the record of
-that link and is never edited again. Beside the knowledge, never in it. It never carries a secret.
+A scrubbed **Bug** written from a failing Test Case's Execution, a code fix hand-off, or (in v2) an
+active `W-xx [resolved:defect]` audit finding, held in `.qa/bugs/` until `/qa-publish` creates it in
+the tracker; afterwards it keeps the bug's Tracker key (`status: "published"`) as the immutable
+record of that link and is never edited or discarded again. Beside the knowledge, never in it. It
+never carries a secret.
 _Avoid_: bug report, defect, issue, ticket
 
 **Run**:
@@ -733,7 +874,7 @@ does not clearly address stays open; ambiguity is asked about, never inferred.
 _Avoid_: response, payload, approval (the confirmation a Reply may still need)
 
 **Card page**:
-A Card shown as an interactive page on the engineer's own machine, offered only when the engineer
+_v1 only (retired in v2)._ A Card shown as an interactive page on the engineer's own machine, offered only when the engineer
 opts in. Its submission is a Reply the engineer pastes back into the conversation, so it is mapped
 and validated like any other.
 _Avoid_: report, review page (a Review is something else), artifact, form
@@ -741,8 +882,11 @@ _Avoid_: report, review page (a Review is something else), artifact, form
 **Agent pointer**:
 A short note `/qa-init` reports for the engineer to paste into the repository's own agent guidance,
 never written by the framework. It tells any agent that `.qa/` is managed by qa-skills and changed
-only when the engineer or a `/qa-*` command asks, and which `/qa-*` command to name to the user for
-a request; the agent keeps doing the user's task and recommends the command, never runs it.
+only when the engineer or a `/qa-*` command asks (with `.qa/conventions.md` directly editable by
+humans), and which `/qa-*` command to recommend to the user for a request; the agent keeps doing
+the user's task and recommends the command, never starts it. `/qa-init` compares the existing
+pointer section's whitespace-normalized text against the current template and flags outdated
+pointers for replacement.
 _Avoid_: notice, guidance line, agent guidance entry
 
 **Next step**:
@@ -757,8 +901,5 @@ page: it proposes no change and takes no Reply.
 _Avoid_: report, dashboard, Card page
 
 **Knowledge page**:
-The knowledge layer as it stands, for one Feature or for all of them, shown as a read-only page on
-the engineer's own machine: Rules, Test Scenarios and Test Cases with their labels, Coverage,
-Parked questions, Proposed Rules, Deferred functionality, gaps and open Findings. A snapshot,
-never a Card page: it proposes no change and takes no Reply, and it holds no Next steps.
+A read-only HTML snapshot generated on the engineer's machine (under `$TMPDIR/qa-skills/` via `--html` / `qa.mjs show`, `qa.mjs audit view`, `qa.mjs plan view`, or `qa.mjs next summary --html`) showing Rules, Test Cases, Audit findings, Release Plans, and open gaps without executing JavaScript.
 _Avoid_: report, dashboard, coverage report, test plan, Card page, Next steps page

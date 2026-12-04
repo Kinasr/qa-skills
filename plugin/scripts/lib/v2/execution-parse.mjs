@@ -1,0 +1,892 @@
+// @ts-check
+// Pure `.qa/executions/<run-id>.md` Markdown/YAML parser and canonical serializer (Wave 4 PR 3).
+// Reuses `dialect.mjs:parseYaml`, `render.mjs:quote`, `markdown.mjs:splitFile`, and
+// `parse.mjs:normalizeText`. Escapes fence/heading injection inside `## Automations` and
+// `## Cases` blocks and validates every field fail-closed. Pure: no I/O.
+import { parseYaml } from "../dialect.mjs";
+import { splitFile } from "../markdown.mjs";
+import { quote } from "../render.mjs";
+import { byCodeUnit } from "./graph.mjs";
+import { normalizeText } from "./parse.mjs";
+import {
+  ALL_EXECUTION_FRONTMATTER_KEYS,
+  EXECUTION_SECTIONS,
+  REQUIRED_EXECUTION_FRONTMATTER_KEYS,
+  isFullCommitSha,
+  isValidAutomationExecutionStatus,
+  isValidCaseExecutionStatus,
+  isValidExecutionCaseId,
+  isValidExecutionMode,
+  isValidRunId,
+} from "./execution-schema.mjs";
+
+/**
+ * @import {
+ *   AutomationExecutionStatus,
+ *   CaseExecutionStatus,
+ *   ExecutionAutomationEntry,
+ *   ExecutionCaseEntry,
+ *   ExecutionDoc,
+ *   ExecutionMode,
+ *   ExecutionRefusal,
+ *   ExecutionSection,
+ * } from "./execution-schema.mjs"
+ */
+
+/**
+ * Input shape accepted by `renderExecution`.
+ * @typedef {{
+ *   run_id: string,
+ *   commit_sha: string,
+ *   finished_at: string,
+ *   target: string,
+ *   mode: ExecutionMode,
+ *   dirty: boolean,
+ *   plan_id?: string | null,
+ *   automations?: readonly {
+ *     key: string,
+ *     status: AutomationExecutionStatus,
+ *     finished_at: string,
+ *     diagnostics?: readonly string[],
+ *   }[],
+ *   cases?: readonly {
+ *     id: string,
+ *     status: CaseExecutionStatus,
+ *     finished_at: string,
+ *     note_key?: string | null,
+ *     seen?: string | null,
+ *     actual?: string | null,
+ *   }[],
+ * }} ExecutionDocInput
+ */
+
+/**
+ * Result of `parseExecution`.
+ * @typedef {{ ok: true, doc: ExecutionDoc } | { ok: false, refusal: ExecutionRefusal }} ParseExecutionResult
+ */
+
+/**
+ * Result of `renderExecution`.
+ * @typedef {{ ok: true, text: string } | { ok: false, refusal: ExecutionRefusal }} RenderExecutionResult
+ */
+
+const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const LINE_BREAKS = /[\r\n\u2028\u2029]+/g;
+
+/**
+ * Parses and validates an `.qa/executions/<run-id>.md` record.
+ * @param {string} text
+ * @returns {ParseExecutionResult}
+ */
+export function parseExecution(text) {
+  if (typeof text !== "string") {
+    return fail("execution_invalid_frontmatter", "Execution file contents must be a string.");
+  }
+  const normalized = normalizeText(text);
+  const lines = normalized.split("\n");
+  const split = splitFile(normalized);
+
+  if (split.errors.some((e) => e.code === "conflict_marker")) {
+    return fail("execution_invalid_frontmatter", "Resolve git conflict markers before reading the execution file.");
+  }
+  if (!split.frontmatter) {
+    return fail("execution_invalid_frontmatter", "Execution file must start with a closed `---` YAML frontmatter block.", { line: 1 });
+  }
+  if (split.errors.length > 0) {
+    const err = split.errors[0];
+    return fail("execution_invalid_body", `Invalid execution markdown: ${err.message}`, { line: err.line });
+  }
+
+  const parsedYaml = parseYaml(split.frontmatter.text, split.frontmatter.firstLine);
+  if (parsedYaml.errors.length > 0) {
+    const err = parsedYaml.errors[0];
+    return fail("execution_invalid_frontmatter", `Invalid execution frontmatter: ${err.message}`, { line: err.line });
+  }
+
+  const fm = validateFrontmatter(parsedYaml.data, parsedYaml.keyLines);
+  if ("refusal" in fm) return { ok: false, refusal: fm.refusal };
+
+  const bodyRes = parseBody(lines, split.frontmatter.endLine, split.elements);
+  if ("refusal" in bodyRes) return { ok: false, refusal: bodyRes.refusal };
+
+  return {
+    ok: true,
+    doc: {
+      ...fm.frontmatter,
+      automations: bodyRes.automations,
+      cases: bodyRes.cases,
+    },
+  };
+}
+
+/**
+ * Validates and renders an `.qa/executions/<run-id>.md` document into canonical YAML
+ * frontmatter, `## Automations`, and `## Cases` with escaped fence/heading blocks.
+ * @param {ExecutionDocInput} doc
+ * @returns {RenderExecutionResult}
+ */
+export function renderExecution(doc) {
+  if (!doc || typeof doc !== "object") {
+    return fail("execution_invalid_frontmatter", "Execution document must be an object.");
+  }
+  if (!isValidRunId(doc.run_id)) {
+    return fail("invalid_run_id", "Invalid `run_id`.", { run_id: doc.run_id });
+  }
+  if (!isFullCommitSha(doc.commit_sha)) {
+    return fail("execution_invalid_frontmatter", "`commit_sha` must be a full 40- or 64-character hex commit SHA.", {
+      field: "commit_sha",
+    });
+  }
+  const commitSha = doc.commit_sha.toLowerCase();
+
+  const finishedAtRes = validateIsoTimestamp(doc.finished_at, "finished_at", "execution_invalid_frontmatter");
+  if ("refusal" in finishedAtRes) return { ok: false, refusal: finishedAtRes.refusal };
+
+  if (typeof doc.target !== "string" || doc.target.trim().length === 0 || CONTROL_CHARS.test(doc.target)) {
+    return fail("execution_invalid_frontmatter", "`target` must be a non-empty single-line string.", { field: "target" });
+  }
+  const target = doc.target.trim();
+
+  if (!isValidExecutionMode(doc.mode)) {
+    return fail("execution_invalid_frontmatter", "`mode` must be `auto`, `browser`, or `api`.", { field: "mode", value: doc.mode });
+  }
+  if (typeof doc.dirty !== "boolean") {
+    return fail("execution_invalid_frontmatter", "`dirty` must be a boolean.", { field: "dirty", value: doc.dirty });
+  }
+
+  /** @type {string | null} */
+  let planId = null;
+  if (doc.plan_id !== undefined && doc.plan_id !== null) {
+    if (!isValidRunId(doc.plan_id)) {
+      return fail("execution_invalid_frontmatter", "`plan_id` must be a valid hardened ID or `null`.", {
+        field: "plan_id",
+        value: doc.plan_id,
+      });
+    }
+    planId = doc.plan_id;
+  }
+
+  /** @type {Record<string, unknown>} */
+  const expectedFm = {
+    run_id: doc.run_id,
+    commit_sha: commitSha,
+    finished_at: finishedAtRes.value,
+    target,
+    mode: doc.mode,
+    dirty: doc.dirty,
+    ...(planId !== null && { plan_id: planId }),
+  };
+
+  const fmLines = [
+    scalarYamlLine("run_id", doc.run_id),
+    scalarYamlLine("commit_sha", commitSha),
+    scalarYamlLine("finished_at", finishedAtRes.value),
+    scalarYamlLine("target", target),
+    scalarYamlLine("mode", doc.mode),
+    `dirty: ${doc.dirty}`,
+    ...(planId !== null ? [scalarYamlLine("plan_id", planId)] : []),
+  ];
+  const fmYaml = renderAndVerifyYaml(fmLines, expectedFm, "execution_invalid_frontmatter");
+  if ("refusal" in fmYaml) return { ok: false, refusal: fmYaml.refusal };
+
+  const automationsRes = normalizeAndRenderAutomations(doc.automations ?? []);
+  if ("refusal" in automationsRes) return { ok: false, refusal: automationsRes.refusal };
+
+  const casesRes = normalizeAndRenderCases(doc.cases ?? []);
+  if ("refusal" in casesRes) return { ok: false, refusal: casesRes.refusal };
+
+  /** @type {string[]} */
+  const parts = [fmYaml.text, "", "## Automations"];
+  for (const block of automationsRes.blocks) {
+    parts.push("", block);
+  }
+  parts.push("", "## Cases");
+  for (const block of casesRes.blocks) {
+    parts.push("", block);
+  }
+
+  return { ok: true, text: `${parts.join("\n")}\n` };
+}
+
+/**
+ * @param {readonly NonNullable<ExecutionDocInput["automations"]>[number][]} entries
+ * @returns {{ blocks: string[] } | { refusal: ExecutionRefusal }}
+ */
+function normalizeAndRenderAutomations(entries) {
+  if (!Array.isArray(entries)) {
+    return { refusal: makeRefusal("execution_invalid_entry", "`automations` must be an array.") };
+  }
+  /** @type {ExecutionAutomationEntry[]} */
+  const normalized = [];
+  /** @type {Set<string>} */
+  const seenKeys = new Set();
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i];
+    if (!raw || typeof raw !== "object") {
+      return { refusal: makeRefusal("execution_invalid_entry", `Automation entry at index ${i} must be an object.`) };
+    }
+    const key = typeof raw.key === "string" ? sanitizeSingleLine(raw.key).replace(/^@+/, "") : "";
+    if (!key) {
+      return { refusal: makeRefusal("execution_invalid_entry", `Automation entry at index ${i} must have a non-empty \`key\`.`) };
+    }
+    if (seenKeys.has(key)) {
+      return { refusal: makeRefusal("execution_invalid_entry", `Duplicate automation key \`${key}\` in execution record.`, { key }) };
+    }
+    seenKeys.add(key);
+
+    if (!isValidAutomationExecutionStatus(raw.status)) {
+      return {
+        refusal: makeRefusal("execution_invalid_entry", `Invalid status \`${String(raw.status)}\` on automation \`${key}\`.`, { key }),
+      };
+    }
+    const ts = validateIsoTimestamp(raw.finished_at, "finished_at", "execution_invalid_entry");
+    if ("refusal" in ts) return ts;
+
+    if (raw.diagnostics !== undefined && !Array.isArray(raw.diagnostics)) {
+      return { refusal: makeRefusal("execution_invalid_entry", `\`diagnostics\` on automation \`${key}\` must be an array.`, { key }) };
+    }
+    /** @type {string[]} */
+    const diagnostics = [];
+    for (const d of raw.diagnostics ?? []) {
+      if (typeof d !== "string") {
+        return { refusal: makeRefusal("execution_invalid_entry", `Diagnostics on automation \`${key}\` must be strings.`, { key }) };
+      }
+      const line = sanitizeSingleLine(d);
+      if (line.length > 0) diagnostics.push(line);
+    }
+    normalized.push({ key, status: raw.status, finished_at: ts.value, diagnostics });
+  }
+
+  normalized.sort((a, b) => byCodeUnit(a.key, b.key));
+  /** @type {string[]} */
+  const blocks = [];
+  for (const item of normalized) {
+    const expected = {
+      status: item.status,
+      finished_at: item.finished_at,
+      diagnostics: item.diagnostics,
+    };
+    const yamlRes = renderAndVerifyYaml(
+      [
+        scalarYamlLine("status", item.status),
+        scalarYamlLine("finished_at", item.finished_at),
+        ...listYamlLines("diagnostics", item.diagnostics),
+      ],
+      expected,
+      "execution_invalid_entry",
+    );
+    if ("refusal" in yamlRes) return yamlRes;
+    const fence = safeFence(yamlRes.inner);
+    blocks.push([`### @${item.key}`, `${fence}yaml`, yamlRes.inner, fence].join("\n"));
+  }
+  return { blocks };
+}
+
+/**
+ * @param {readonly NonNullable<ExecutionDocInput["cases"]>[number][]} entries
+ * @returns {{ blocks: string[] } | { refusal: ExecutionRefusal }}
+ */
+function normalizeAndRenderCases(entries) {
+  if (!Array.isArray(entries)) {
+    return { refusal: makeRefusal("execution_invalid_entry", "`cases` must be an array.") };
+  }
+  /** @type {ExecutionCaseEntry[]} */
+  const normalized = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  for (let i = 0; i < entries.length; i++) {
+    const raw = entries[i];
+    if (!raw || typeof raw !== "object") {
+      return { refusal: makeRefusal("execution_invalid_entry", `Case entry at index ${i} must be an object.`) };
+    }
+    if (!isValidExecutionCaseId(raw.id)) {
+      return { refusal: makeRefusal("execution_invalid_entry", `Case entry at index ${i} has invalid ID \`${String(raw.id)}\`.`) };
+    }
+    if (seenIds.has(raw.id)) {
+      return { refusal: makeRefusal("execution_invalid_entry", `Duplicate case ID \`${raw.id}\` in execution record.`, { id: raw.id }) };
+    }
+    seenIds.add(raw.id);
+
+    if (!isValidCaseExecutionStatus(raw.status)) {
+      return {
+        refusal: makeRefusal("execution_invalid_entry", `Invalid status \`${String(raw.status)}\` on case \`${raw.id}\`.`, { id: raw.id }),
+      };
+    }
+    const ts = validateIsoTimestamp(raw.finished_at, "finished_at", "execution_invalid_entry");
+    if ("refusal" in ts) return ts;
+
+    const noteKey = normalizeNullableSingleLine(raw.note_key, "note_key", raw.id);
+    if ("refusal" in noteKey) return noteKey;
+    const seen = normalizeNullableSingleLine(raw.seen, "seen", raw.id);
+    if ("refusal" in seen) return seen;
+    const actual = normalizeNullableSingleLine(raw.actual, "actual", raw.id);
+    if ("refusal" in actual) return actual;
+
+    normalized.push({
+      id: raw.id,
+      status: raw.status,
+      finished_at: ts.value,
+      note_key: noteKey.value,
+      seen: seen.value,
+      actual: actual.value,
+    });
+  }
+
+  normalized.sort((a, b) => byCodeUnit(a.id, b.id));
+  /** @type {string[]} */
+  const blocks = [];
+  for (const item of normalized) {
+    const expected = {
+      status: item.status,
+      finished_at: item.finished_at,
+      note_key: item.note_key,
+      seen: item.seen,
+      actual: item.actual,
+    };
+    const yamlRes = renderAndVerifyYaml(
+      [
+        scalarYamlLine("status", item.status),
+        scalarYamlLine("finished_at", item.finished_at),
+        scalarYamlLine("note_key", item.note_key),
+        scalarYamlLine("seen", item.seen),
+        scalarYamlLine("actual", item.actual),
+      ],
+      expected,
+      "execution_invalid_entry",
+    );
+    if ("refusal" in yamlRes) return yamlRes;
+    const fence = safeFence(yamlRes.inner);
+    blocks.push([`### ${item.id}`, `${fence}yaml`, yamlRes.inner, fence].join("\n"));
+  }
+  return { blocks };
+}
+
+/**
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, number>} keyLines
+ * @returns {{ frontmatter: Omit<ExecutionDoc, "automations" | "cases"> } | { refusal: ExecutionRefusal }}
+ */
+function validateFrontmatter(data, keyLines) {
+  for (const key of Object.keys(data)) {
+    if (!ALL_EXECUTION_FRONTMATTER_KEYS.includes(key)) {
+      return {
+        refusal: makeRefusal("execution_invalid_frontmatter", `Unexpected frontmatter key \`${key}\`.`, {
+          field: key,
+          line: keyLines[key] ?? 2,
+        }),
+      };
+    }
+  }
+  for (const key of REQUIRED_EXECUTION_FRONTMATTER_KEYS) {
+    if (!Object.hasOwn(data, key)) {
+      return {
+        refusal: makeRefusal("execution_invalid_frontmatter", `Missing required frontmatter key \`${key}\`.`, {
+          field: key,
+        }),
+      };
+    }
+  }
+
+  if (!isValidRunId(data.run_id)) {
+    return {
+      refusal: makeRefusal("invalid_run_id", "`run_id` must satisfy hardened ID rules.", {
+        field: "run_id",
+        value: data.run_id,
+        line: keyLines.run_id ?? 2,
+      }),
+    };
+  }
+  if (!isFullCommitSha(data.commit_sha)) {
+    return {
+      refusal: makeRefusal("execution_invalid_frontmatter", "`commit_sha` must be a full 40- or 64-character hex commit SHA.", {
+        field: "commit_sha",
+        line: keyLines.commit_sha ?? 2,
+      }),
+    };
+  }
+  const finishedAt = validateIsoTimestamp(data.finished_at, "finished_at", "execution_invalid_frontmatter", keyLines.finished_at);
+  if ("refusal" in finishedAt) return finishedAt;
+
+  if (typeof data.target !== "string" || data.target.trim().length === 0 || CONTROL_CHARS.test(data.target)) {
+    return {
+      refusal: makeRefusal("execution_invalid_frontmatter", "`target` must be a non-empty single-line string.", {
+        field: "target",
+        line: keyLines.target ?? 2,
+      }),
+    };
+  }
+  if (!isValidExecutionMode(data.mode)) {
+    return {
+      refusal: makeRefusal("execution_invalid_frontmatter", "`mode` must be `auto`, `browser`, or `api`.", {
+        field: "mode",
+        value: data.mode,
+        line: keyLines.mode ?? 2,
+      }),
+    };
+  }
+  if (typeof data.dirty !== "boolean") {
+    return {
+      refusal: makeRefusal("execution_invalid_frontmatter", "`dirty` must be a boolean.", {
+        field: "dirty",
+        value: data.dirty,
+        line: keyLines.dirty ?? 2,
+      }),
+    };
+  }
+
+  /** @type {string | null} */
+  let planId = null;
+  if (Object.hasOwn(data, "plan_id") && data.plan_id !== null) {
+    if (!isValidRunId(data.plan_id)) {
+      return {
+        refusal: makeRefusal("execution_invalid_frontmatter", "`plan_id` must be a valid hardened ID or `null`.", {
+          field: "plan_id",
+          value: data.plan_id,
+          line: keyLines.plan_id ?? 2,
+        }),
+      };
+    }
+    planId = data.plan_id;
+  }
+
+  return {
+    frontmatter: {
+      run_id: data.run_id,
+      commit_sha: data.commit_sha.toLowerCase(),
+      finished_at: finishedAt.value,
+      target: data.target.trim(),
+      mode: data.mode,
+      dirty: data.dirty,
+      plan_id: planId,
+    },
+  };
+}
+
+/**
+ * @param {readonly string[]} lines
+ * @param {number} bodyStartLine 1-based line of closing `---`
+ * @param {readonly import("../markdown.mjs").MarkdownElement[]} elements
+ * @returns {{ automations: ExecutionAutomationEntry[], cases: ExecutionCaseEntry[] } | { refusal: ExecutionRefusal }}
+ */
+function parseBody(lines, bodyStartLine, elements) {
+  /** @type {Set<ExecutionSection>} */
+  const seenSections = new Set();
+  /** @type {Array<{ section: ExecutionSection, headingLine: number, endLine: number }>} */
+  const sections = [];
+
+  for (const el of elements) {
+    if (el.kind === "heading") {
+      if (el.level === 1) {
+        return { refusal: makeRefusal("execution_invalid_body", "Level-1 `#` headings are not allowed in execution files.", { line: el.line }) };
+      }
+      if (el.level === 2) {
+        if (!/** @type {readonly string[]} */ (EXECUTION_SECTIONS).includes(el.text)) {
+          return {
+            refusal: makeRefusal("execution_invalid_body", `Section \`## ${el.text}\` is not allowed in execution files.`, { line: el.line }),
+          };
+        }
+        const section = /** @type {ExecutionSection} */ (el.text);
+        if (seenSections.has(section)) {
+          return { refusal: makeRefusal("execution_invalid_body", `Duplicate section \`## ${section}\`.`, { line: el.line }) };
+        }
+        seenSections.add(section);
+        sections.push({ section, headingLine: el.line, endLine: lines.length });
+      } else if (el.level !== 3) {
+        return {
+          refusal: makeRefusal("execution_invalid_body", `Heading level ${el.level} is not allowed in execution files.`, { line: el.line }),
+        };
+      }
+    }
+  }
+
+  for (const required of EXECUTION_SECTIONS) {
+    if (!seenSections.has(required)) {
+      return { refusal: makeRefusal("execution_invalid_body", `Missing required section \`## ${required}\`.`) };
+    }
+  }
+
+  for (let i = 0; i < sections.length - 1; i++) {
+    sections[i].endLine = sections[i + 1].headingLine - 1;
+  }
+
+  // Reject any non-blank lines before the first `##` section.
+  for (let i = bodyStartLine; i < sections[0].headingLine - 1; i++) {
+    if (lines[i].trim() !== "") {
+      return { refusal: makeRefusal("execution_invalid_body", "Content outside `## Automations` and `## Cases` is not allowed.", { line: i + 1 }) };
+    }
+  }
+
+  /** @type {ExecutionAutomationEntry[]} */
+  const automations = [];
+  /** @type {ExecutionCaseEntry[]} */
+  const cases = [];
+
+  for (const sec of sections) {
+    const subHeadings = elements.filter(
+      /** @returns {el is import("../markdown.mjs").MarkdownHeadingElement} */
+      (el) => el.kind === "heading" && el.level === 3 && el.line > sec.headingLine && el.line <= sec.endLine,
+    );
+    const firstSubLine = subHeadings.length > 0 ? subHeadings[0].line - 1 : sec.endLine;
+    for (let i = sec.headingLine; i < firstSubLine; i++) {
+      if (lines[i].trim() !== "") {
+        return {
+          refusal: makeRefusal("execution_invalid_body", `Unexpected content inside \`## ${sec.section}\` outside entry blocks.`, { line: i + 1 }),
+        };
+      }
+    }
+
+    for (let i = 0; i < subHeadings.length; i++) {
+      const h = subHeadings[i];
+      const blockEndLine = i + 1 < subHeadings.length ? subHeadings[i + 1].line - 1 : sec.endLine;
+      const blockFences = elements.filter(
+        /** @returns {el is import("../markdown.mjs").MarkdownFenceElement} */
+        (el) => el.kind === "fence" && el.line > h.line && el.endLine <= blockEndLine,
+      );
+      if (blockFences.length !== 1 || blockFences[0].lang !== "yaml") {
+        return {
+          refusal: makeRefusal("execution_invalid_entry", `Entry \`### ${h.text}\` must contain exactly one \`yaml\` fenced block.`, { line: h.line }),
+        };
+      }
+      const fence = blockFences[0];
+      for (let lineIdx = h.line; lineIdx < fence.line - 1; lineIdx++) {
+        if (lines[lineIdx].trim() !== "") {
+          return {
+            refusal: makeRefusal("execution_invalid_entry", `Unexpected text before YAML block in \`### ${h.text}\`.`, { line: lineIdx + 1 }),
+          };
+        }
+      }
+      for (let lineIdx = fence.endLine; lineIdx < blockEndLine; lineIdx++) {
+        if (lines[lineIdx].trim() !== "") {
+          return {
+            refusal: makeRefusal("execution_invalid_entry", `Unexpected text after YAML block in \`### ${h.text}\`.`, { line: lineIdx + 1 }),
+          };
+        }
+      }
+
+      const parsedBlock = parseYaml(fence.text, fence.firstLine);
+      if (parsedBlock.errors.length > 0) {
+        const err = parsedBlock.errors[0];
+        return {
+          refusal: makeRefusal("execution_invalid_entry", `Invalid YAML in \`### ${h.text}\`: ${err.message}`, { line: err.line }),
+        };
+      }
+
+      if (sec.section === "Automations") {
+        const parsedAuto = parseAutomationEntry(h.text, parsedBlock.data, parsedBlock.keyLines, h.line, automations);
+        if ("refusal" in parsedAuto) return parsedAuto;
+        automations.push(parsedAuto.entry);
+      } else {
+        const parsedCase = parseCaseEntry(h.text, parsedBlock.data, parsedBlock.keyLines, h.line, cases);
+        if ("refusal" in parsedCase) return parsedCase;
+        cases.push(parsedCase.entry);
+      }
+    }
+  }
+
+  return { automations, cases };
+}
+
+const AUTOMATION_ENTRY_KEYS = ["status", "finished_at", "diagnostics"];
+const CASE_ENTRY_KEYS = ["status", "finished_at", "note_key", "seen", "actual"];
+
+/**
+ * @param {string} headingText
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, number>} keyLines
+ * @param {number} line
+ * @param {readonly ExecutionAutomationEntry[]} existing
+ * @returns {{ entry: ExecutionAutomationEntry } | { refusal: ExecutionRefusal }}
+ */
+function parseAutomationEntry(headingText, data, keyLines, line, existing) {
+  if (!headingText.startsWith("@") || headingText.length < 2) {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `Automation heading \`### ${headingText}\` must match \`### @<AutomationKey>\`.`, { line }),
+    };
+  }
+  const key = headingText.slice(1).trim();
+  if (!key || CONTROL_CHARS.test(key)) {
+    return { refusal: makeRefusal("execution_invalid_entry", `Invalid automation key in heading \`### ${headingText}\`.`, { line }) };
+  }
+  if (existing.some((e) => e.key === key)) {
+    return { refusal: makeRefusal("execution_invalid_entry", `Duplicate automation key \`${key}\` in execution record.`, { key, line }) };
+  }
+  for (const field of Object.keys(data)) {
+    if (!AUTOMATION_ENTRY_KEYS.includes(field)) {
+      return {
+        refusal: makeRefusal("execution_invalid_entry", `Unexpected key \`${field}\` on automation \`${key}\`.`, {
+          key,
+          field,
+          line: keyLines[field] ?? line,
+        }),
+      };
+    }
+  }
+  if (!isValidAutomationExecutionStatus(data.status)) {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `Invalid \`status\` on automation \`${key}\`.`, {
+        key,
+        field: "status",
+        value: data.status,
+        line: keyLines.status ?? line,
+      }),
+    };
+  }
+  const ts = validateIsoTimestamp(data.finished_at, "finished_at", "execution_invalid_entry", keyLines.finished_at ?? line);
+  if ("refusal" in ts) return ts;
+
+  /** @type {string[]} */
+  let diagnostics = [];
+  if (Object.hasOwn(data, "diagnostics") && data.diagnostics !== null) {
+    if (!Array.isArray(data.diagnostics) || !data.diagnostics.every((d) => typeof d === "string")) {
+      return {
+        refusal: makeRefusal("execution_invalid_entry", `\`diagnostics\` on automation \`${key}\` must be a list of strings.`, {
+          key,
+          field: "diagnostics",
+          line: keyLines.diagnostics ?? line,
+        }),
+      };
+    }
+    diagnostics = [...data.diagnostics];
+  }
+
+  return {
+    entry: {
+      key,
+      status: data.status,
+      finished_at: ts.value,
+      diagnostics,
+    },
+  };
+}
+
+/**
+ * @param {string} headingText
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, number>} keyLines
+ * @param {number} line
+ * @param {readonly ExecutionCaseEntry[]} existing
+ * @returns {{ entry: ExecutionCaseEntry } | { refusal: ExecutionRefusal }}
+ */
+function parseCaseEntry(headingText, data, keyLines, line, existing) {
+  const id = headingText.trim();
+  if (!isValidExecutionCaseId(id)) {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `Case heading \`### ${headingText}\` must match \`### tc_<8>\`.`, { line }),
+    };
+  }
+  if (existing.some((e) => e.id === id)) {
+    return { refusal: makeRefusal("execution_invalid_entry", `Duplicate case ID \`${id}\` in execution record.`, { id, line }) };
+  }
+  for (const field of Object.keys(data)) {
+    if (!CASE_ENTRY_KEYS.includes(field)) {
+      return {
+        refusal: makeRefusal("execution_invalid_entry", `Unexpected key \`${field}\` on case \`${id}\`.`, {
+          id,
+          field,
+          line: keyLines[field] ?? line,
+        }),
+      };
+    }
+  }
+  if (!isValidCaseExecutionStatus(data.status)) {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `Invalid \`status\` on case \`${id}\`.`, {
+        id,
+        field: "status",
+        value: data.status,
+        line: keyLines.status ?? line,
+      }),
+    };
+  }
+  const ts = validateIsoTimestamp(data.finished_at, "finished_at", "execution_invalid_entry", keyLines.finished_at ?? line);
+  if ("refusal" in ts) return ts;
+
+  const noteKey = validateOptionalNullableString(data.note_key, "note_key", id, keyLines.note_key ?? line);
+  if ("refusal" in noteKey) return noteKey;
+  const seen = validateOptionalNullableString(data.seen, "seen", id, keyLines.seen ?? line);
+  if ("refusal" in seen) return seen;
+  const actual = validateOptionalNullableString(data.actual, "actual", id, keyLines.actual ?? line);
+  if ("refusal" in actual) return actual;
+
+  return {
+    entry: {
+      id,
+      status: data.status,
+      finished_at: ts.value,
+      note_key: noteKey.value,
+      seen: seen.value,
+      actual: actual.value,
+    },
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} field
+ * @param {string} id
+ * @param {number} line
+ * @returns {{ value: string | null } | { refusal: ExecutionRefusal }}
+ */
+function validateOptionalNullableString(value, field, id, line) {
+  if (value === undefined || value === null) return { value: null };
+  if (typeof value !== "string") {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `\`${field}\` on case \`${id}\` must be a string or \`null\`.`, {
+        id,
+        field,
+        line,
+      }),
+    };
+  }
+  return { value };
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} field
+ * @param {string} id
+ * @returns {{ value: string | null } | { refusal: ExecutionRefusal }}
+ */
+function normalizeNullableSingleLine(value, field, id) {
+  if (value === undefined || value === null) return { value: null };
+  if (typeof value !== "string") {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `\`${field}\` on case \`${id}\` must be a string or \`null\`.`, {
+        id,
+        field,
+      }),
+    };
+  }
+  const sanitized = sanitizeSingleLine(value);
+  return { value: sanitized.length > 0 ? sanitized : null };
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} field
+ * @param {string} code
+ * @param {number} [line]
+ * @returns {{ value: string } | { refusal: ExecutionRefusal }}
+ */
+function validateIsoTimestamp(value, field, code, line) {
+  if (
+    typeof value !== "string" ||
+    value.trim().length === 0 ||
+    CONTROL_CHARS.test(value) ||
+    Number.isNaN(Date.parse(value))
+  ) {
+    return {
+      refusal: makeRefusal(code, `\`${field}\` must be a non-empty ISO-8601 timestamp string.`, {
+        field,
+        ...(line !== undefined && { line }),
+      }),
+    };
+  }
+  return { value: value.trim() };
+}
+
+/**
+ * Sanitizes free-form text for single-line YAML dialect fields by replacing line breaks and
+ * control characters with single spaces.
+ * @param {string} text
+ * @returns {string}
+ */
+function sanitizeSingleLine(text) {
+  return normalizeText(text)
+    .replace(LINE_BREAKS, " ")
+    .replace(/[\u0000-\u001f\u007f]/g, " ")
+    .trim();
+}
+
+/**
+ * Computes a backtick fence strictly longer than any backtick run in `inner` (minimum 3).
+ * @param {string} inner
+ * @returns {string}
+ */
+function safeFence(inner) {
+  let max = 2;
+  for (const m of inner.matchAll(/`+/g)) {
+    if (m[0].length > max) max = m[0].length;
+  }
+  return "`".repeat(max + 1);
+}
+
+/**
+ * @param {string} key
+ * @param {string | null} value
+ * @returns {string}
+ */
+function scalarYamlLine(key, value) {
+  return value === null ? `${key}: null` : `${key}: ${quote(value)}`;
+}
+
+/**
+ * @param {string} key
+ * @param {readonly string[]} items
+ * @returns {string[]}
+ */
+function listYamlLines(key, items) {
+  if (items.length === 0) return [`${key}: []`];
+  return [`${key}:`, ...items.map((item) => `  - ${quote(item)}`)];
+}
+
+/**
+ * Pure equality check for flat dialect YAML maps (scalars and string arrays).
+ * @param {unknown} a
+ * @param {unknown} b
+ * @returns {boolean}
+ */
+function yamlValuesEqual(a, b) {
+  if (a === b) return true;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    return Array.isArray(a) && Array.isArray(b) && a.length === b.length && a.every((v, i) => yamlValuesEqual(v, b[i]));
+  }
+  if (a !== null && b !== null && typeof a === "object" && typeof b === "object") {
+    const keysA = Object.keys(a);
+    const keysB = Object.keys(b);
+    if (keysA.length !== keysB.length) return false;
+    const recA = /** @type {Record<string, unknown>} */ (a);
+    const recB = /** @type {Record<string, unknown>} */ (b);
+    return keysA.every((k) => Object.hasOwn(recB, k) && yamlValuesEqual(recA[k], recB[k]));
+  }
+  return false;
+}
+
+/**
+ * @param {readonly string[]} yamlLines
+ * @param {Record<string, unknown>} expected
+ * @param {string} code
+ * @returns {{ text: string, inner: string } | { refusal: ExecutionRefusal }}
+ */
+function renderAndVerifyYaml(yamlLines, expected, code) {
+  const inner = yamlLines.join("\n");
+  const back = parseYaml(inner, 1);
+  if (back.errors.length > 0 || !yamlValuesEqual(back.data, expected)) {
+    return {
+      refusal: makeRefusal(code, "Rendered execution YAML failed dialect round-trip verification.", {
+        errors: back.errors.map((e) => e.message),
+      }),
+    };
+  }
+  return { text: `---\n${inner}\n---`, inner };
+}
+
+/**
+ * @param {string} code
+ * @param {string} hint
+ * @param {Record<string, unknown>} [extra]
+ * @returns {ExecutionRefusal}
+ */
+function makeRefusal(code, hint, extra = {}) {
+  return { code, ...extra, hint };
+}
+
+/**
+ * @param {string} code
+ * @param {string} hint
+ * @param {Record<string, unknown>} [extra]
+ * @returns {{ ok: false, refusal: ExecutionRefusal }}
+ */
+function fail(code, hint, extra = {}) {
+  return { ok: false, refusal: makeRefusal(code, hint, extra) };
+}

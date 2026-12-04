@@ -1,169 +1,55 @@
 ---
 name: qa-execute
-description: Execute Test Cases against an application target and record the observed results.
+description: Execute prioritized Release Plan or scoped Test Cases against an application target, record immutable execution records, and export commit-pinned proof JSON.
 disable-model-invocation: true
 ---
 
 # /qa-execute
 
-`/qa-execute [<scope>...] [tag:<name>...] [level:<name>...] [target:<slug>]`
+`/qa-execute [--plan <release-id> | <scope...>] [--priority <P0|P1|P2>...] [--feature <slug>...] [--target <name>] [--mode <auto|browser|api>] [--role <name> | --default-role <name> | --unauthenticated]`
 
-The CLI plans **Test Cases**, checks prerequisites, lists skips and prints a confirm. Confirmed,
-it schedules Executions: spawn background **Tester** subagents following pinned steps, record replies,
-prompt once for paused notes under the Access failure rule; relay the summary.
-
-`<scope>` accepts Case, Scenario, Suite, Feature or Tracker keys; filters alone select all live cases.
-Tags and Test levels match exact names: any-of per kind, AND across kinds. Give keys or filters.
-`level:<name>` runs Layer-free cases there, narrows bound cases, and reports cases bound elsewhere
-as exclusions, not skips. Without `level:`, Layer-free cases use their Automations' sole resolved
-level if executable, otherwise the default; when other executable levels exist, the plan names each
-case, its level and the levels left out; `level:<name>` runs it elsewhere.
+Plans prioritized **Automations** and **Test Cases** from an open **Release Plan** (`qa.mjs plan cases <release-id>`) or explicit scope against a configured application **Target**, runs automated suites, dispatches **Tester** subagents for manual cases, ingests immutable `.qa/executions/<run-id>.md` records, and exports commit-pinned **Execution Proof** JSON for `/qa-plan`.
 
 ## Invariants
 
-A Practice that contradicts an Invariant is void.
+A Convention in .qa/conventions.md that contradicts an Invariant is void.
 
-- **On every path where the command's JSON carries `migration`**, read it first: if `pending`,
-  warn using `migrations` in order; continue the command.
-- **Interactive use only:** run directly with the engineer present, rather than unattended or in automation.
-- **Nothing touches the app before the engineer confirms:** log in, open a session or dispatch an Execution only after yes.
-- **Keep credentials with the engineer:** never ask for a secret, token or password; neither use nor repeat one.
-- **Test code runs only through `execute automation`:** route every automated test run through the CLI instead of invoking the project's test command directly.
+- **Never run git to stage or commit yourself.** Only write `.qa/executions/` through `qa.mjs execute ingest`, and leave `.qa/features/`, `.qa/plans/`, and `.qa/audits/` untouched.
+- **Keep credentials with the engineer: never ask for a credential or secret.** Never read `<run-dir>/auth/`, and never repeat or request a secret, token, or password.
 - **The tracker is read-only except `/qa-publish`.**
-- **Leave git state to the engineer:** never stage or commit; a dirty working tree is fine.
+- **Confirm before dispatching live Testers.** Run `execute plan` first, present the planned Target, Mode, Roles, automated outcomes, and any uncommitted non-`.qa/` working-tree warning, and wait for the engineer's confirmation before spawning Tester subagents.
+- **Never auto-chain failed automated tests to live Testers, and never invoke other skills yourself.** When automated tests fail, stop and print `/qa-codefix --run "<dir>"` or `/qa-bug --run "<dir>"` for the engineer.
 
 ## The CLI
 
-Run from repository root; forward `--root` when given (default `./.qa`). Each call prints one JSON object:
+Every deterministic execution operation runs from the repository root (`--root` defaults to `./.qa`) through `qa.mjs` as one plain `node` command per call—never pipe, heredoc, chain with `&&`/`;`, prefix variables, pass standard input, or use `cd`:
 
+```text
+node <this skill's directory>/../../scripts/qa.mjs execute <action> ... [--root <qa-dir>]
 ```
-node <this skill's directory>/../../scripts/scan.mjs <mode> ...
-```
 
-Commands that read input take it from a file: write it outside the repository (the run dir or your scratch directory) and pass its absolute path as `--input <file>`. Run each command as one plain `node` line, with no pipe, heredoc, `&&` or `;` chain, variable prefix or `cd`.
+Commands that take `--input <file>` read JSON from a file you write in an OS temp or scratch directory (never inside `.qa/` or the repository); quote the path if it may contain spaces.
 
-- `execute plan [<scope>...] [tag:<name>...] [level:<name>...] [target:<slug>] [--root <qa-dir>]`
-- `execute confirm (--dir <run-dir>)... [--input <file>]`
-- `execute automation --dir <run-dir> [--root <qa-dir>]`
-- `execute next --dir <run-dir> [--root <qa-dir>]`
-- `execute resume --dir <run-dir> --note <acc> [--skip]`
-- `execute record --dir <run-dir> --execution <id> --status ok|failed|timeout|refused|quota [--reason-file <path>]`
-- `execute ingest --dir <run-dir> [--root <qa-dir>]`
-- `execute follow-ups --dir <run-dir> [--root <qa-dir>]`
-- `execute summary --dir <run-dir> [--root <qa-dir>]`
+- `execute plan [--plan <release-id> | <scope...>] [--priority <P0|P1|P2>...] [--feature <slug>...] [--target <name>] [--mode <auto|browser|api>] [--role <name> | --default-role <name> | --unauthenticated]`: plan execution from a Release Plan or scope, run eligible Automations, and prepare the manual queue.
+- `execute next --dir <run-dir>`: acquire the next per-Access-note lock and write `<run-dir>/brief.md` for a Tester subagent.
+- `execute record --dir <run-dir> --input <file>`: validate a completed Tester result, record the outcome, and release its Access-note lock.
+- `execute ingest --dir <run-dir>`: re-verify `HEAD` and clean non-`.qa/` git status, scrub evidence, and write `.qa/executions/<run-id>.md`.
+- `execute proof --execution <path>... [--out <file>]`: merge clean same-commit execution records and emit Execution Proof JSON (outside `.qa/` when `--out` is set).
 
-**`ok: false`**: nothing executed. Word each `refusals` entry from `code` and facts;
-say what to do next, copying `next` intact.
+**`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what failed and how to proceed without citing internal refusal codes, and stop.
 
-## 1. Practices
+## Steps
 
-Follow every Practice (`prc_` entry) in `.qa/train/execute.md`, if present, throughout.
-The Tester mocks a server, network or data-return condition that precondition or step prose states (no marker, no level), at an endpoint the case or `train/execute.md` names. Point a request to mock at Training. An endpoint on another configured target's origin (a UI's API on its own origin) is named by full URL.
-
-## 2. Plan
-
-Run `execute plan` with the engineer's arguments. **Preserve selection tokens:** pass scope keys,
-`tag:<name>` and `level:<name>` values exactly as given, including repeats; the CLI resolves and
-validates them.
-
-- **`ok: false`**: word each refusal and stop.
-- **No `dir` and no `runs`**: all selected cases were skipped. Word every section in order and stop.
-- **`dir` or `runs` present**: word every section in order, present the CLI-written confirm without
-  reformatting or re-deriving it, and ask the engineer to confirm. Wait for their answer.
-
-## 3. Confirm
-
-- **An Unguarded Run needs the engineer's own words:** when the plan reports `unguarded`, pass
-  `{"acknowledge": "unguarded"}` to `execute confirm --input <file>` only after the engineer
-  explicitly accepts running without the Tester guard; a plain yes is not that.
-- On yes: run `execute confirm --dir <dir>`, with one `--dir` per Run in `runs`.
-- If the engineer declines or cancels: stop.
-
-After the engineer's yes, for a multi-Run plan (`runs`), execute one Run at a time in `targets`
-order — finishing Automation, Testers and ingest for each Run before starting the next — and follow
-[references/multi-run.md](references/multi-run.md) across §§4–6.
-
-## 4. Run
-
-- **The Automation decides the Execution:** group Automations by level before scheduling and
-  chaining. Only Failed aggregates or absent Automations send that level to a Tester Execution;
-  Passed, Flaky and Blocked require none. The Case outcome combines results per level.
-- **Relay Credential-variant results:** the Tester maps step prose to `--auth` and judges
-  `auth_rejected` under the Access failure rule. Relay variant refusals as Blocked `step`.
-  Wrong-role cases use Role notes; header-only sessions allow `tester request` only.
-
-Run `execute automation --dir <dir>` once and word every section in order. Incomplete prose and
-`manual: false` cases record `execution_skipped` instead of an Execution. On `ok: false`, word each refusal and stop.
-
-Loop:
-
-Run `execute next --dir <dir>`, wording every section in order; ingest records Executions Blocked
-before starting. Follow the first matching step in order:
-
-1. **Start ready Executions**: per `{id, brief, model}` in `start`, spawn one background Tester (`qa-skills:tester`):
-   - **Brief passed verbatim:** read the file at `brief` and pass its content verbatim as the Tester's prompt (its first line binds the Tester);
-   - **Omit model for inherit:** pass `model` only when non-null; omit `model` when null.
-
-2. **Wait while in flight**: if `in_flight > 0` (either after spawning `start`, or when `start` is empty while Testers still run), **end the turn while a Tester is in flight** — wait for replies without taking additional turns while any Tester runs.
-
-3. **Record replies**: on each Tester reply:
-   - Determine `--status`:
-     - `ok` for a `DONE` reply;
-     - `failed` for a `FAILED:` reply;
-     - `timeout`, `refused`, or `quota` when stopped by those harness conditions.
-   - When the reply holds more than a bare `DONE`, on any status, save its full reply with the Write tool to `<dir>/<id>.reply.md`.
-   - Run `execute record --dir <dir> --execution <id> --status <status>`, adding `--reason-file <dir>/<id>.reply.md` when you saved one.
-   - Call `execute next` again.
-
-4. **Paused notes**: when `in_flight === 0` and the paused section is present (any Access note is paused):
-   **Prompt once for paused notes** only after draining in-flight Executions, listing every paused
-   note under the Access failure rule:
-   - State the Access note Key, affected Roles, and refusal details.
-   - Keep credentials with the engineer: never ask for a secret, token or password; neither use nor repeat one. Direct them to update the credentials where `train/access.md` indicates.
-   - Ask the engineer to fix the login and reply "done", or reply "skip".
-   - For each answer:
-     - On "done": run `execute resume --dir <dir> --note <acc>`.
-     - On "skip": run `execute resume --dir <dir> --note <acc> --skip`.
-   - Call `execute next` again.
-
-5. **Cooldown backoff**: when `in_flight === 0`, no Access note is paused, and `wait_ms` is present (cooling down until `next_ready_at`), run one standalone pause command (one plain `node` line with no chaining or variable expansion), then call `execute next` again; if a residual `wait_ms` returns, pause again:
-
-   ```
-   node -e "Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, <wait_ms> + 25)"
-   ```
-
-6. **Completion**: when `done: true` and `in_flight === 0`, exit the loop and proceed to §5.
-
-## 5. Ingest
-
-Run `execute ingest --dir <dir>` and word every section in order, presenting the end-of-Run summary
-without reformatting or re-deriving it.
-
-If interrupted or stopped by the engineer, run `execute ingest --dir <dir>` on that Run and word
-every section in order; unstarted Executions are reported as not run.
-
-## 6. Follow-ups
-
-Run `execute follow-ups --dir <dir>`. It builds the work list once, takes
-the dirty-tree snapshot, and prints the one resume command. On `ok: false`, word each refusal
-and stop.
-
-- **The CLI's work list is the only follow-up work:** work the items `execute follow-ups` returns, in
-  its order, and resume only the Run whose `--run` dir it names.
-- **Follow-ups run in this conversation, with no subagent and no Tier:**
-  - Stopped Run: relay ingest's resume command and stop; no follow-up starts.
-  - Empty work list: with `counts.fix` and `counts.bug` both 0, go straight to the `/qa-train` offer.
-  - Multi-Run: follow-ups run per Run in `targets` order after every Run ingests.
-
-1. Invoke `/qa-codefix --run <dir>` when the work list holds a fix item; it relays one progress line
-   per item and has no close of its own.
-2. When `/qa-codefix` ran, run `execute follow-ups --dir <dir>` again to pick up any hand-off's
-   bug item, then invoke `/qa-bug --run <dir>` when the list holds one (`/qa-bug` drafts each the same
-   way).
-3. Run `execute summary --dir <dir>`. Word every section `execute summary` returns in order, and
-   print nothing when it returns none.
-4. When `publish.ask` is true, ask its one question and follow the answer: yes invokes
-   `/qa-publish --run <dir>`, no leaves the drafts, and discarding runs `bug discard <bg_key…>`.
-5. **Offer `/qa-train` once:** offer to run `/qa-train` now on whichever target the Run made stale
-   (across multiple Runs, one `/qa-train` offer covers every target made stale). On yes, invoke it
-   in this conversation; on no, finish.
+1. **Follow conventions and plan the run (`execute plan`).** Apply active team guidance in `.qa/conventions.md` (`## General` and `## Test Data & Execution`) when it does not conflict with Invariants or Case rules. Run `execute plan` with the engineer's arguments:
+   - If the CLI warns that the non-`.qa/` working tree has uncommitted changes, explain in plain words that the run can still execute for local verification, but its execution record will be marked dirty and cannot be used for release proof export later.
+   - Cases already verified and skipped by the Release Plan require no run.
+   - If any automated test fails, report the failing Automations and stop without dispatching Testers for them; keep the run ready for `execute ingest` and print `/qa-codefix --run "<dir>"` or `/qa-bug --run "<dir>"`.
+   - If manual cases remain in the queue, summarize the Target, Mode, resolved Roles, and scheduled case IDs, and wait for explicit confirmation before starting Testers.
+2. **Execute manual cases (`execute next` → `tester` → `execute record`).** Loop until `execute next --dir "<dir>"` reports no remaining work:
+   - Call `execute next --dir "<dir>"`. When an execution is returned, read its brief file (which carries the pinned Case steps, Role session, and any scrubbed white-box test hints) and pass that content verbatim as the `tester` subagent's prompt (`plugin/agents/tester.md`).
+   - Wait for the Tester subagent to finish (`tester do`, `tester request`, and `tester report`).
+   - Write the outcome payload (`{ "execution_id": "...", "status": "passed|failed|blocked|incomplete", "cases": [{ "id": "...", "status": "passed|failed|blocked|incomplete", "seen": "...", "actual": "..." }], "summary": "...", "report_path": "..." }`) to an OS temp or scratch JSON file (never inside `.qa/` or the repository) and run `execute record --dir "<dir>" --input "<file>"`.
+3. **Ingest the immutable execution record (`execute ingest`).** Run `execute ingest --dir "<dir>"` once automated-only or manual executions finish (or if stopped early by the engineer). `execute ingest` re-checks `HEAD` and non-`.qa/` git cleanliness, scrubs secrets and URL query strings, and writes `.qa/executions/<run-id>.md` once.
+   - Report the written `.qa/executions/<run-id>.md` path, whether the record is clean or dirty, and counts of automated and manual results.
+   - When failures remain, print bare `/qa-codefix --run "<dir>"` or `/qa-bug --run "<dir>"` for the engineer and stop without invoking other skills or staging git commits.
+4. **Export Execution Proof when needed (`execute proof`).** Run `execute proof --execution "<path>"... [--out "<file>"]` over one or more clean same-commit `.qa/executions/<run-id>.md` records (passing `--out` outside `.qa/` and the repository when writing a proof JSON file). If any record is dirty or commits differ, explain in plain words and stop; otherwise report the exported proof summary and remind the engineer to pass `--proof <file>` to `/qa-plan`.

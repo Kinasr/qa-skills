@@ -1,11 +1,14 @@
-# Smoke-testing a Tier's model label
+# Picking and verifying Tier model labels
 
-Smoke-test each distinct picked label other than `inherit` once, however many Tiers pick it:
+A **Tier** binds a delegation weight in `.qa/project.md` (`schema_version: 8`) under `tiers`:
 
-1. `init smoke --model <label> [--dir <run-dir>]` writes the brief and the subagent's prompt, and
-   prints the paths `prompt` and `reply`.
-2. Spawn one subagent with that model; copy the `prompt` file's text intact. Save its final message
-   to the `reply` path; when the harness refuses the spawn, save the refusal's message there. When
-   the subagent ends with no message, save nothing: the CLI judges the reply missing.
-3. `init smoke --model <label> --reply <reply> --dir <run-dir>` judges it. On `ok: false`, word
-   every section in order and offer retry, change the label, or skip: act on the engineer's answer.
+- `deep`: hard judgement and auditing
+- `standard`: test case filling and design
+- `light`: noisy fetching and read-only probes
+
+Any omitted Tier defaults to `inherit` (the session's own model).
+
+Before writing an explicit model label other than `inherit` into `tiers`, verify each distinct
+label once by spawning one lightweight in-session subagent with that model and a short echo
+check. If the harness refuses the label or the check fails, ask the engineer whether to pick
+another label or fall back to `inherit` before running `qa.mjs init apply --input <file>`.

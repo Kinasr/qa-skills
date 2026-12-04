@@ -1,5 +1,5 @@
 // @ts-check
-// The one write `/qa-train access` makes outside `.qa/`: the ignore line `train check access` offers
+// The one write `/qa-access` makes outside `.qa/`: the ignore line `access check` offers
 // for an Auth, password or login-state file, appended to the repository's `.gitignore` by the CLI so
 // no other line of that file is ever rewritten.
 //
@@ -12,7 +12,7 @@ import { join } from "node:path";
 
 export const GITIGNORE = ".gitignore";
 
-// A line `train check access` offers is one path anchored at the repository root (`/.qa/auth`,
+// A line `access check` offers is one path anchored at the repository root (`/.qa/auth`,
 // `/.qa/.auth/`): a single line, starting `/`, with no surrounding whitespace.
 /**
  * @param {string} line
@@ -21,7 +21,7 @@ export const GITIGNORE = ".gitignore";
 export function ignoreLineProblem(line) {
   if (line === "" || /[\r\n]/.test(line)) return "the ignore line is one non-empty line";
   if (line !== line.trim()) return "the ignore line has no leading or trailing whitespace";
-  if (!line.startsWith("/") || line === "/") return "the ignore line is a path from the repository root, starting `/`, as `train check access` prints it";
+  if (!line.startsWith("/") || line === "/") return "the ignore line is a path from the repository root, starting `/`, as `access check` prints it";
   return null;
 }
 

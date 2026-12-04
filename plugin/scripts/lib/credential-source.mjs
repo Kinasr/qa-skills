@@ -1,19 +1,61 @@
 // @ts-check
 // CLI-only credential reads. Values stay inside the caller; never put a resolved value in output.
 import { existsSync, readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
-import { authKeyOf, authKeysNeeded, authTemplate, templateKeysWithValue } from "./auth-template.mjs";
+import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { isRepoRelativePath } from "./access-note.mjs";
 import { runGit } from "./git.mjs";
+import { isContained, resolvesInside } from "./paths.mjs";
 
-/** @import { ParsedEntry, ParsedFile } from "./knowledge-file.mjs" */
-/** @import { CheckProblem } from "./check-file.mjs" */
 /**
  * Safe to print: no credential values or file contents.
- * @typedef {{ code: string, message: string, gitignore_line: string, file?: string, checkout?: string, key?: string }} CredentialSourceRefusal
+ * @typedef {{
+ *   code: string,
+ *   message: string,
+ *   gitignore_line: string,
+ *   file?: string,
+ *   checkout?: string,
+ *   key?: string,
+ *   env?: string,
+ *   access?: string,
+ * }} CredentialSourceRefusal
  */
+
 /**
  * @typedef {{ value: string | null, refusal?: never } | { value?: never, refusal: CredentialSourceRefusal }} CredentialResolution
  */
+
+/**
+ * Refusal returned by `readSecret`. Safe to print: no credential values or file contents.
+ * @typedef {{
+ *   code: string,
+ *   message: string,
+ *   access?: string,
+ *   file?: string,
+ *   checkout?: string,
+ *   key?: string,
+ *   env?: string,
+ *   gitignore_line?: string,
+ * }} SecretReadRefusal
+ */
+
+/**
+ * @typedef {{ value: string, refusal?: never } | { value?: never, refusal: SecretReadRefusal }} SecretReadResult
+ */
+
+/**
+ * Resolve symlinks and Windows 8.3 short names (`RUNNER~1`) so Node paths match `git rev-parse`.
+ * @param {string} path
+ * @returns {string}
+ */
+const canonicalPath = (path) => realpathSync.native(path);
+
+/**
+ * @param {string} dir
+ * @returns {boolean}
+ */
+export function isGitRepoDir(dir) {
+  return existsSync(dir) && runGit(dir, ["rev-parse", "--show-toplevel"]).status === 0;
+}
 
 /**
  * Check the existing repo-root .env without reading it. Git errors fail closed.
@@ -36,111 +78,23 @@ export function credentialEnvRefusal(root) {
 }
 
 /**
- * Disk-aware validation, kept outside check-file's pure schema checks. `draft` is true for a train
- * file not yet written, whose Auth template cannot be current until it is.
- * @param {string} root The .qa directory.
- * @param {ParsedFile} file
- * @param {{ draft?: boolean }} [options]
- * @returns {CheckProblem[]}
- */
-export function credentialSourceProblems(root, file, { draft = false } = {}) {
-  // parse() initializes every Training entry array, including on non-Training files.
-  const accessNotes = /** @type {ParsedEntry[]} */ (file.access_notes);
-  const notes = accessNotes.flatMap((e) => ["via", "header_via", "expired_via"].filter((field) => typeof e.data[field] === "string" && /^env:[A-Z_][A-Z0-9_]*$/.test(/** @type {string} */ (e.data[field]))).map((field) => ({ e, field })));
-  const refusal = notes.length ? credentialEnvRefusal(root) : null;
-  return [
-    ...(refusal ? notes.map(({ e, field }) => ({ code: refusal.code, field, line: e.line, message: refusal.message })) : []),
-    ...authProblems(root, file, accessNotes, draft),
-  ];
-}
-
-// The note and field that first name an `auth:` key, for a problem to point at.
-/**
- * @param {readonly ParsedEntry[]} notes
- * @param {string} [key]
- * @returns {{ e: ParsedEntry, field: string } | null}
- */
-function firstAuthUse(notes, key) {
-  for (const e of notes) for (const field of ["via", "header_via", "expired_via"]) if (authKeyOf(e.data[field]) !== null && (key === undefined || authKeyOf(e.data[field]) === key)) return { e, field };
-  return null;
-}
-
-/**
- * What the Auth files and the Auth template contribute to a check: refusals for an Auth file git
- * would track or that sets a key twice, and for a template with a value or (once written) out of
- * date. Names keys and files, never a value.
- * @param {string} root
- * @param {ParsedFile} file
- * @param {readonly ParsedEntry[]} notes
- * @param {boolean} draft
- * @returns {CheckProblem[]}
- */
-function authProblems(root, file, notes, draft) {
-  const keys = authKeysNeeded(notes);
-  const use = firstAuthUse(notes);
-  /** @type {CheckProblem[]} */
-  const problems = [];
-  if (use) {
-    for (const loc of authFiles(root)) {
-      if (!existsSync(loc.file)) continue;
-      const read = authEntries(loc);
-      const at = { field: use.field, line: use.e.line };
-      if (read.refusal) { problems.push({ code: read.refusal.code, ...at, message: read.refusal.message }); continue; }
-      for (const key of new Set(read.entries.map(([k]) => k).filter((k, i, all) => all.indexOf(k) !== i))) {
-        problems.push({ code: "credential_auth_duplicate", ...at, message: `${where(loc)} sets \`${key}\` more than once: keep one line` });
-      }
-    }
-  }
-  if (file.rel !== "train/access.md") return problems;
-  const path = join(resolve(root), AUTH_TEMPLATE);
-  if (!existsSync(path)) return keys.length && !draft ? [...problems, { code: "auth_template_stale", message: `\`.qa/${AUTH_TEMPLATE}\` is missing: write the \`auth_template\` that \`train check access\` returns` }] : problems;
-  let text;
-  try {
-    text = readFileSync(path, "utf8");
-  } catch {
-    return [...problems, { code: "auth_template_unreadable", message: `\`.qa/${AUTH_TEMPLATE}\` could not be read` }];
-  }
-  for (const key of templateKeysWithValue(text)) problems.push({ code: "auth_template_value", message: `\`.qa/${AUTH_TEMPLATE}\` sets a value for \`${key}\`: the template holds keys only, so clear it and put the value in \`.qa/auth\`` });
-  if (!draft && !keys.length) {
-    problems.push({ code: "auth_template_stale", message: `\`.qa/${AUTH_TEMPLATE}\` is left over: no note names an \`auth:\` key, so delete it` });
-  } else if (!draft && text.replace(/\r\n/g, "\n") !== authTemplate(notes)) {
-    problems.push({ code: "auth_template_stale", message: `\`.qa/${AUTH_TEMPLATE}\` does not match \`train/access.md\`: rewrite it from the \`auth_template\` that \`train check access\` returns` });
-  }
-  return problems;
-}
-
-/**
- * Keys the notes need that no Auth file holds, one warning each, naming the key only: a CI run or a
- * fresh clone has no Auth file, so this never refuses.
- * @param {string} root The .qa directory.
- * @param {ParsedFile} file
- * @returns {CheckProblem[]}
- */
-export function credentialSourceWarnings(root, file) {
-  const notes = /** @type {ParsedEntry[]} */ (file.access_notes);
-  const needed = authKeysNeeded(notes);
-  if (!needed.length) return [];
-  const held = authKeysHeld(root);
-  return needed.filter((k) => !held.has(k)).map((key) => {
-    const use = /** @type {{ e: ParsedEntry, field: string }} */ (firstAuthUse(notes, key));
-    return { code: "auth_keys_missing", field: use.field, line: use.e.line, message: `No Auth file holds \`${key}\`: add \`${key}=\` to ${authHome(root)} (\`scout ${use.field === "via" ? "password" : "header"}-steps auth:${key}\` says how)` };
-  });
-}
-
-/**
  * Resolve an env variable through the CLI's environment, then the repo-root .env.
  * `root` is the repository's .qa directory, pinned by the Run for execution callers.
  * Empty environment variables remain missing, as for the existing password login.
  * @param {string} root
  * @param {string} name
+ * @param {{ env?: Record<string, string | undefined>, verifyIgnored?: boolean }} [options]
  * @returns {CredentialResolution}
  */
-export function resolveCredential(root, name) {
-  if (process.env[name] !== undefined) return { value: process.env[name] || null };
+export function resolveCredential(root, name, { env, verifyIgnored = true } = {}) {
+  const activeEnv = env ?? process.env;
+  if (activeEnv[name] !== undefined) return { value: activeEnv[name] || null };
   const file = join(dirname(resolve(root)), ".env");
   if (!existsSync(file)) return { value: null };
-  const refusal = credentialEnvRefusal(root);
-  if (refusal) return { refusal };
+  if (verifyIgnored) {
+    const refusal = credentialEnvRefusal(root);
+    if (refusal) return { refusal };
+  }
   let entries;
   try {
     entries = readFileSync(file, "utf8").split(/\r?\n/);
@@ -188,11 +142,12 @@ export function checkoutRoots(root) {
   const here = { checkout: "worktree", root: qa, top: repo, fromTop: basename(qa) };
   if (!existsSync(repo)) return [here];
   const top = gitOut(repo, ["rev-parse", "--show-toplevel"]);
+  if (top === null) return [here];
   const common = gitOut(repo, ["rev-parse", "--git-common-dir"]);
-  if (top === null || common === null) return [here];
-  const realTop = realpathSync(top);
-  const commonDir = realpathSync(resolve(repo, common));
-  const fromTop = relative(realTop, join(realpathSync(repo), basename(qa)));
+  if (common === null) return [here];
+  const realTop = canonicalPath(top);
+  const commonDir = canonicalPath(resolve(repo, common));
+  const fromTop = relative(realTop, join(canonicalPath(repo), basename(qa)));
   const mine = { ...here, top: realTop, fromTop };
   if (basename(commonDir) !== ".git" || gitOut(commonDir, ["rev-parse", "--is-bare-repository"]) === "true") return [mine];
   const main = dirname(commonDir);
@@ -203,10 +158,11 @@ export function checkoutRoots(root) {
 /**
  * The Auth files to read for the `.qa` directory `root`, the worktree's first.
  * @param {string} root The .qa directory.
+ * @param {readonly CheckoutRoot[]} [roots]
  * @returns {AuthLocation[]}
  */
-export function authFiles(root) {
-  return checkoutRoots(root).map((c) => {
+export function authFiles(root, roots = checkoutRoots(root)) {
+  return roots.map((c) => {
     const file = join(c.root, AUTH_FILE);
     return { checkout: c.checkout, dir: c.top, rel: join(c.fromTop, AUTH_FILE).split("\\").join("/"), file };
   });
@@ -215,10 +171,11 @@ export function authFiles(root) {
 /**
  * Where a missing key belongs, as a phrase: the main checkout's Auth file, or the only one there is.
  * @param {string} root The .qa directory.
+ * @param {readonly CheckoutRoot[]} [roots]
  * @returns {string}
  */
-export function authHome(root) {
-  const files = authFiles(root);
+export function authHome(root, roots = checkoutRoots(root)) {
+  const files = authFiles(root, roots);
   const last = files[files.length - 1];
   return `${files.length > 1 ? "the main checkout's " : ""}\`${last.rel}\``;
 }
@@ -249,11 +206,14 @@ function authStanding(loc) {
 /**
  * The file's `KEY=value` lines, in order, or a refusal. An empty value is kept: callers treat it as missing.
  * @param {AuthLocation} loc
+ * @param {{ verifyIgnored?: boolean }} [options]
  * @returns {{ entries: Array<[string, string]>, refusal?: never } | { entries?: never, refusal: CredentialSourceRefusal }}
  */
-function authEntries(loc) {
-  const standing = authStanding(loc);
-  if (standing) return { refusal: standing };
+function authEntries(loc, { verifyIgnored = true } = {}) {
+  if (verifyIgnored) {
+    const standing = authStanding(loc);
+    if (standing) return { refusal: standing };
+  }
   let lines;
   try {
     lines = readFileSync(loc.file, "utf8").split(/\r?\n/);
@@ -274,18 +234,42 @@ function authEntries(loc) {
  * a time. Empty values are missing. A duplicated requested key is refused, naming the key alone.
  * @param {string} root The .qa directory.
  * @param {string} key
+ * @param {{ verifyIgnored?: boolean, roots?: readonly CheckoutRoot[] }} [options]
  * @returns {CredentialResolution}
  */
-export function resolveAuthKey(root, key) {
-  for (const loc of authFiles(root)) {
+export function resolveAuthKey(root, key, { verifyIgnored = true, roots } = {}) {
+  for (const loc of authFiles(root, roots)) {
     if (!existsSync(loc.file)) continue;
-    const read = authEntries(loc);
+    const read = authEntries(loc, { verifyIgnored });
     if (read.refusal) return { refusal: read.refusal };
     const hits = read.entries.filter(([k]) => k === key);
     if (hits.length > 1) return { refusal: { code: "credential_auth_duplicate", file: loc.rel, checkout: loc.checkout, key, message: `${where(loc)} sets \`${key}\` more than once: keep one line`, gitignore_line: `/${loc.rel}` } };
     if (hits[0]?.[1]) return { value: hits[0][1] };
   }
   return { value: null };
+}
+
+/**
+ * Read all non-empty `KEY=value` entries across `.qa/auth` files (worktree first, then main
+ * checkout), skipping git-standing checks outside git repos or when `verifyIgnored` is false, and
+ * skipping tracked/unignored files when `verifyIgnored` is true.
+ * @param {string} root The `.qa` directory.
+ * @param {{ verifyIgnored?: boolean, roots?: readonly CheckoutRoot[] }} [options]
+ * @returns {Array<[string, string]>}
+ */
+export function readAuthEntries(root, { verifyIgnored = false, roots = checkoutRoots(root) } = {}) {
+  /** @type {Array<[string, string]>} */
+  const out = [];
+  for (const loc of authFiles(root, roots)) {
+    if (!existsSync(loc.file)) continue;
+    const checkStanding = verifyIgnored && isGitRepoDir(loc.dir);
+    const read = authEntries(loc, { verifyIgnored: checkStanding });
+    if (!read.entries) continue;
+    for (const [k, v] of read.entries) {
+      if (v) out.push([k, v]);
+    }
+  }
+  return out;
 }
 
 /**
@@ -321,4 +305,194 @@ export function authDuplicateKeys(root) {
     }
   }
   return out;
+}
+
+/**
+ * @param {string} abs
+ * @returns {{ tracked: boolean, rel: string, top: string } | { error: string } | null}
+ */
+function gitTracking(abs) {
+  let real;
+  try {
+    real = canonicalPath(abs);
+  } catch (e) {
+    return { error: /** @type {Error} */ (e).message };
+  }
+  const found = runGit(dirname(real), ["rev-parse", "--show-toplevel"]);
+  if (found.error) return { error: found.error.message };
+  if (found.status !== 0) {
+    if (found.status === 128 && /not a git repository/i.test(found.stderr ?? "")) return null;
+    return { error: (found.stderr || `git exited ${found.status}`).trim() };
+  }
+  const top = found.stdout.trim();
+  let topReal;
+  try {
+    topReal = canonicalPath(top);
+  } catch (e) {
+    return { error: /** @type {Error} */ (e).message };
+  }
+  if (!isContained(topReal, real)) return null;
+  const rel = relative(topReal, real).split(sep).join("/");
+  /** @param {...string} a */
+  const git = (...a) => runGit(top, [...a, "--", rel]);
+  const ls = git("ls-files", "--error-unmatch");
+  if (ls.error) return { error: ls.error.message };
+  if (ls.status === 0) return { tracked: true, rel, top };
+  if (ls.status !== 1) return { error: (ls.stderr || `git ls-files exited ${ls.status}`).trim() };
+  const ig = git("check-ignore", "-q");
+  if (ig.error) return { error: ig.error.message };
+  if (ig.status === 0) return null;
+  if (ig.status !== 1) return { error: (ig.stderr || `git check-ignore exited ${ig.status}`).trim() };
+  return { tracked: false, rel, top };
+}
+
+/**
+ * @param {{ rel: string, top: string }} tracking
+ * @returns {string}
+ */
+function gitignoreLine({ rel, top }) {
+  const dir = dirname(rel);
+  if (dir === ".") return `/${rel}`;
+  const tracked = runGit(top, ["ls-files", "-z", "--", dir]);
+  const others = tracked.status === 0 ? tracked.stdout.split("\0").filter((p) => p && p !== rel) : [];
+  return others.length ? `/${rel}` : `/${dir}/`;
+}
+
+/**
+ * Resolve a password or credential secret from an Access note's `via` (`auth:KEY`, `env:NAME`,
+ * or `file:<path>`), returning `{ value }` or `{ refusal }` without `scout-*` formatting.
+ * Resolves `checkoutRoots(root)` at most once per invocation; skips git checks when
+ * `verifyIgnored` is false or outside a git repository, and refuses tracked/unignored files when
+ * `verifyIgnored` is true inside a git repository.
+ * @param {string} root The `.qa` directory.
+ * @param {{ key?: string, via?: unknown }} note
+ * @param {{ env?: Record<string, string | undefined>, verifyIgnored?: boolean }} [options]
+ * @returns {SecretReadResult}
+ */
+export function readSecret(root, note, { env, verifyIgnored = false } = {}) {
+  const access = typeof note?.key === "string" && note.key ? note.key : undefined;
+  const via = typeof note?.via === "string" ? note.via : "";
+  const repo = dirname(resolve(root));
+
+  if (via.startsWith("auth:")) {
+    const key = via.slice("auth:".length);
+    const roots = checkoutRoots(root);
+    const checkStanding = verifyIgnored && isGitRepoDir(repo);
+    const { value, refusal } = resolveAuthKey(root, key, { verifyIgnored: checkStanding, roots });
+    if (refusal) return { refusal: { ...refusal, ...(access && { access }) } };
+    if (value) return { value };
+    const files = authFiles(root, roots);
+    const home = files[files.length - 1];
+    return {
+      refusal: {
+        code: "login_secret_missing",
+        ...(access && { access }),
+        key,
+        file: home.rel,
+        checkout: home.checkout,
+        message: `the key \`${key}\` of ${authHome(root, roots)} is not set`,
+      },
+    };
+  }
+
+  if (via.startsWith("env:")) {
+    const name = via.slice("env:".length);
+    const checkStanding = verifyIgnored && isGitRepoDir(repo);
+    const { value, refusal } = resolveCredential(root, name, { env, verifyIgnored: checkStanding });
+    if (refusal) return { refusal: { ...refusal, ...(access && { access }) } };
+    if (value) return { value };
+    return {
+      refusal: {
+        code: "login_secret_missing",
+        ...(access && { access }),
+        env: name,
+        message: `the environment variable \`${name}\` or the repo root's \`.env\` is not set`,
+      },
+    };
+  }
+
+  if (via.startsWith("file:")) {
+    const named = via.slice("file:".length);
+    if (!isRepoRelativePath(named) || !resolvesInside(resolve(repo), named)) {
+      return {
+        refusal: {
+          code: "login_secret_outside_repo",
+          ...(access && { access }),
+          file: named,
+          message: `Access note names a password file outside the repository: \`${named}\``,
+        },
+      };
+    }
+    const file = resolve(repo, named);
+    if (!existsSync(file)) {
+      return {
+        refusal: {
+          code: "login_secret_missing",
+          ...(access && { access }),
+          file: named,
+          message: `the password file \`${named}\` does not exist`,
+        },
+      };
+    }
+    if (verifyIgnored) {
+      const tracking = gitTracking(file);
+      if (tracking && "error" in tracking) {
+        return {
+          refusal: {
+            code: "login_secret_git_check_failed",
+            ...(access && { access }),
+            file: named,
+            message: `git could not check whether the password file is ignored (${tracking.error})`,
+          },
+        };
+      }
+      if (tracking) {
+        const line = gitignoreLine(tracking);
+        return {
+          refusal: {
+            code: tracking.tracked ? "login_secret_tracked" : "login_secret_not_ignored",
+            ...(access && { access }),
+            file: tracking.rel,
+            gitignore_line: line,
+            message: tracking.tracked
+              ? `git tracks the password file \`${tracking.rel}\`: run \`git rm --cached -- ${tracking.rel}\` and add \`${line}\` to \`.gitignore\``
+              : `git would track the password file \`${tracking.rel}\`: add \`${line}\` to \`.gitignore\``,
+          },
+        };
+      }
+    }
+    let raw;
+    try {
+      raw = readFileSync(file, "utf8");
+    } catch {
+      return {
+        refusal: {
+          code: "login_secret_unreadable",
+          ...(access && { access }),
+          file: named,
+          message: `the password file \`${named}\` could not be read`,
+        },
+      };
+    }
+    const password = raw.replace(/\r?\n$/, "");
+    if (!password) {
+      return {
+        refusal: {
+          code: "login_secret_missing",
+          ...(access && { access }),
+          file: named,
+          message: `the password file \`${named}\` is empty`,
+        },
+      };
+    }
+    return { value: password };
+  }
+
+  return {
+    refusal: {
+      code: "login_secret_missing",
+      ...(access && { access }),
+      message: "Access note has no password `via` source",
+    },
+  };
 }

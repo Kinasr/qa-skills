@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [0.16.0] - 2026-12-04
+
+### Breaking Changes
+
+- Introduces the **v2 markdown knowledge graph (`schema_version: 8`)** and unified `plugin/scripts/qa.mjs` CLI across all 19 `/qa-*` skills, replacing v1 Schema 4–7 projects and `scan.mjs`. Existing v1 `.qa/` projects fail closed with `schema_v1_unsupported`; `v0.15.1` remains available for users staying on v1.
+
+### Added
+
+- Lean `schema_version: 8` markdown knowledge graph (`rule_<8>` and `tc_<8>` IDs, typed `verifies`, `requires`, `observed_via`, and `depends_on` edges, working-tree graph index/search/lint/`mint`, and `qa.mjs check` / `graph` / `ask` / `show` / `next` commands).
+- Modular 4-tier task audit pipeline (`/qa-audit`, `/qa-audit-spec`, `/qa-audit-code`, and strictly read-only `/qa-probe` within a 40-action budget blocking non-`GET`/`HEAD`/`OPTIONS` requests) recording `C-xx` / `G-xx` / `W-xx` / `Q-xx` findings and rebase-resilient SHA-256 `input_digests` in `.qa/audits/<TASK-ID>.md`.
+- Deterministic `/qa-impact` (`qa.mjs impact run|explain|check-annotations --base <ref>`) classifying `logic_regression`, `setup_review`, and `assertion_review` candidates with multi-reason `min_hop` computation.
+- Sprint and release planner (`/qa-plan`) with 3-rule Graph/Behavioral Collision detection (`P0`), commit-pinned `--proof <file>` verification (`verified_skip`), immutable `.qa/audits/archive/<release-id>/` rollover, and zero-JS strict-CSP `$TMPDIR/qa-skills/` HTML views.
+- Downstream execution, automation, repair, bug-drafting, and tracker-sidecar workflows powered by `qa.mjs` (`/qa-init`, `/qa-access`, `/qa-design`, `/qa-execute` with `tester do|request|report`, `/qa-bug`, `/qa-codegen`, `/qa-codefix`, `/qa-sync`, and `/qa-publish` over `.qa/tracker/<feature>.json`).
+- Decoupled plain-Markdown `.qa/conventions.md` support, `.qa/fixtures/` upload discovery, and a first-run demo GIF in the README.
+
+### Changed
+
+- Identical hookless cross-platform execution across all supported coding hosts (Claude Code, Codex, Antigravity, Cursor, and other MCP/CLI hosts) with cooperative CLI wrapper guardrails and no host-version gating or hook-fault modes.
+- Universal `disable-model-invocation: true` and `noGitCommit` across all 19 skills, plus simplified `<redacted>` credential scrubbing and on-demand secret loading without persistent credential JSONL files or Windows `icacls` ACL refusals.
+- Refreshed `README.md`, `GLOSSARY.md`, `docs/cli.md`, `docs/support.md`, and `docs/first-run.md` onto `schema_version: 8` and `qa.mjs`.
+
+### Fixed
+
+- Lazy browser session open/teardown and clear refusal surfacing in `tester do`, `tester report`, and `execute`, eliminating immediate `connection-lost` errors during manual UI runs.
+- Fail-closed full-file and unique minimal-snippet `source_edits` with sequential same-file chaining, CRLF preservation, and disk rollback on failure in `codefix verify` and `codegen write`, plus `automation_key_invalid` binding checks in `codegen write`.
+- Auto-generated `.qa/auth.example` in `access apply` when `auth_example` is omitted, plus hyphen-only `acc_<slug>` rules in `/qa-access`.
+- Complete `execute next` `brief.md` context (resolved `qa.mjs` path, `--root`, `--dir`, scrubbed non-secret `identifiers.user` under `## Role`, and accurate `passed`/`failed`/`blocked` `## Report Grammar`) and bare `qa.mjs next` summary fallback.
+
+### Removed
+
+- Retired v1 runtime modules (`scan.mjs`, Schema 4–7 migrators, v1 scouts, judges, SPA pages, and `/qa-train`).
+
 ## [0.15.1] - 2026-11-24
 
 ### Fixed

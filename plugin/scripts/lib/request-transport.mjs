@@ -1,46 +1,96 @@
 // @ts-check
-// The transport seam: header-only sessions use Node fetch; browser sessions use page.request.
-import { playwright, sectionsOf } from "./execution-guard.mjs";
-import { headerCredentialValues, injectHeader } from "./header-credential.mjs";
-import { errorLine, requestCode, maskResponseBody, MAX_FETCHED, RESPONSE_HEADERS } from "./tester-request.mjs";
-import { rmSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { randomUUID } from "node:crypto";
-import { AUTH_DIR } from "./execute-auth.mjs";
-import { ensurePrivateDir, writeSecretFile } from "./platform-privacy.mjs";
-
+// Plan-agnostic HTTP transport seam: Node `fetch` (`useFetch` / header-only sessions) or browser
+// `page.request.fetch`. Secret-bearing browser calls use a transient `<run-dir>/auth/request-<uuid>.js`
+// script deleted in `finally`, while all response and error scrubbing runs in Node via `credentials.mjs`.
+/** @import { KnownSecretInput } from "./credentials.mjs" */
 /** @import { ExecutionSession } from "./execution-guard.mjs" */
-/** @import { PlatformContext, PlatformRefusal } from "./platform.mjs" */
 /** @import { ResolvedHeaderCredential } from "./header-credential.mjs" */
-/** @import { PrivacyContext } from "./platform-privacy.mjs" */
+/** @import { PlatformContext, PlatformRefusal } from "./platform.mjs" */
 /** @import { TesterRequestSuccess } from "./tester-request.mjs" */
+import { randomUUID } from "node:crypto";
+import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { scrubJsonValue, scrubText } from "./credentials.mjs";
+import { playwright, sectionsOf, sweepStaleRequestFiles } from "./execution-guard.mjs";
+import { injectHeader } from "./header-credential.mjs";
+import { errorLine, MAX_FETCHED, requestCode, RESPONSE_HEADERS } from "./tester-request.mjs";
+
+const AUTH_DIR = "auth";
+const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+
 /** @typedef {{ missing?: boolean, refused?: boolean, refusal?: PlatformRefusal, error?: string, result?: string, credential_sent?: boolean }} RequestTransportResult */
 /** @typedef {{ status: number, headers: Record<string, string>, body: string, cut: boolean }} TransportResponse */
+
 /**
- * Private transport result, with body literals masked before limits.
- * responseOf prepares outward responses; the caller masks transport errors through errorLine.
- * Secret-bearing browser requests use a private code file, never argv.
- * @param {{ execDir: string, session: ExecutionSession, request: TesterRequestSuccess, credential: ResolvedHeaderCredential | null, values?: readonly string[], env?: NodeJS.ProcessEnv, platformContext?: PlatformContext, context?: PrivacyContext }} options
+ * Execute an HTTP request either via Node `fetch` (`useFetch: true` or `header-only` session) or
+ * via Playwright `page.request.fetch`. Writes `<run-dir>/auth/request-<uuid>.js` only when a
+ * browser `page.request.fetch` sends a `header_via` credential, deleting it in `finally`.
+ * When `readOnly` is true, rejects mutating HTTP methods and non-undefined request bodies before
+ * calling `playwright` or `fetch`.
+ * @param {{
+ *   execDir: string,
+ *   session: ExecutionSession,
+ *   request: TesterRequestSuccess,
+ *   credential: ResolvedHeaderCredential | null,
+ *   useFetch?: boolean,
+ *   readOnly?: boolean,
+ *   knownSecrets?: readonly KnownSecretInput[],
+ *   headerNames?: readonly string[],
+ *   env?: NodeJS.ProcessEnv,
+ *   platformContext?: PlatformContext,
+ * }} options
  * @returns {RequestTransportResult | Promise<RequestTransportResult>}
  */
-export function requestTransport({ execDir, session, request, credential, values = headerCredentialValues(credential), env, platformContext, context = {} }) {
-  if (session.kind === "header-only") return fetchRequest(request, credential, values);
-  const code = requestCode({ ...request, headers: injectHeader({ ...request.headers, ...(request.auth && { cookie: "" }) }, credential) }, values);
-  let ran;
-  if (values.length || credential) {
-    const auth = join(dirname(dirname(execDir)), AUTH_DIR);
-    const dirCheck = ensurePrivateDir(auth, context, { chmodExisting: false });
-    if (!dirCheck.ok) return { refusal: dirCheck.refusal };
-    const file = join(auth, `request-${randomUUID()}.js`);
-    // Exclusive creation never overwrites another call or follows an existing symlink.
-    const written = writeSecretFile(file, code, context);
-    if (!written.ok) return { refusal: written.refusal };
-    try {
-      ran = playwright(execDir, session.name, ["run-code", "--filename", file], env, undefined, platformContext);
-    } finally {
-      rmSync(file, { force: true });
+export function requestTransport({
+  execDir,
+  session,
+  request,
+  credential,
+  useFetch = false,
+  readOnly = false,
+  knownSecrets = [],
+  headerNames = [],
+  env,
+  platformContext,
+}) {
+  if (readOnly) {
+    if (!READ_ONLY_METHODS.has(request.method.toUpperCase())) {
+      return { error: "read_only_method_forbidden" };
     }
-  } else ran = playwright(execDir, session.name, ["run-code", code], env, undefined, platformContext);
+    if (request.data !== undefined) {
+      return { error: "read_only_body_forbidden" };
+    }
+  }
+  if (useFetch || session.kind === "header-only") {
+    return fetchRequest(request, credential, knownSecrets, headerNames);
+  }
+  const code = requestCode({
+    ...request,
+    headers: injectHeader({ ...request.headers, ...(request.auth && { cookie: "" }) }, credential),
+  });
+  let ran;
+  if (credential !== null) {
+    const auth = join(dirname(dirname(execDir)), AUTH_DIR);
+    sweepStaleRequestFiles(execDir, auth);
+    const platform = platformContext?.platform ?? process.platform;
+    if (platform === "win32") mkdirSync(auth, { recursive: true });
+    else { mkdirSync(auth, { recursive: true, mode: 0o700 }); chmodSync(auth, 0o700); }
+    const file = join(auth, `request-${randomUUID()}.js`);
+    if (platform === "win32") writeFileSync(file, code, { flag: "wx" });
+    else writeFileSync(file, code, { flag: "wx", mode: 0o600 });
+    try {
+      ran = playwright(execDir, session.name, ["run-code", "--filename", file], env, undefined, platformContext, knownSecrets, headerNames);
+    } finally {
+      try {
+        unlinkSync(file);
+      } catch (err) {
+        const errno = /** @type {NodeJS.ErrnoException} */ (err)?.code;
+        if (errno !== "ENOENT" && errno !== "EBUSY") throw err;
+      }
+    }
+  } else {
+    ran = playwright(execDir, session.name, ["run-code", code], env, undefined, platformContext, knownSecrets, headerNames);
+  }
   if (ran.missing) return { missing: true };
   if (ran.refused) return { refused: true, refusal: ran.refusal };
   if (ran.error) return { error: ran.error };
@@ -50,26 +100,34 @@ export function requestTransport({ execDir, session, request, credential, values
 /**
  * @param {TesterRequestSuccess} request
  * @param {ResolvedHeaderCredential | null} credential
- * @param {readonly string[]} values
+ * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {readonly string[]} headerNames
  * @returns {Promise<RequestTransportResult>}
  */
-async function fetchRequest(request, credential, values) {
+async function fetchRequest(request, credential, knownSecrets, headerNames) {
   try {
     const response = await fetch(request.href, {
-      method: request.method, headers: injectHeader({ ...(request.data !== undefined && { "content-type": "application/json" }), ...request.headers }, credential),
+      method: request.method,
+      headers: injectHeader({ ...(request.data !== undefined && { "content-type": "application/json" }), ...request.headers }, credential),
       ...(request.data !== undefined && { body: JSON.stringify(request.data) }),
-      redirect: "manual", signal: AbortSignal.timeout(30000),
+      redirect: "manual",
+      signal: AbortSignal.timeout(30000),
     });
     const text = await response.text();
-    const masked = maskResponseBody(text, values);
+    let scrubbed = text;
+    try {
+      scrubbed = JSON.stringify(scrubJsonValue(JSON.parse(text), knownSecrets, headerNames));
+    } catch {
+      scrubbed = scrubText(text, knownSecrets, headerNames);
+    }
     const headers = Object.fromEntries(RESPONSE_HEADERS.flatMap((name) => {
       const value = response.headers.get(name);
-      return value === null ? [] : [[name, value]];
+      return value === null ? [] : [[name, scrubText(value, knownSecrets, headerNames)]];
     }));
     /** @type {TransportResponse} */
-    const result = { status: response.status, headers, body: masked.slice(0, MAX_FETCHED), cut: masked.length > MAX_FETCHED };
+    const result = { status: response.status, headers, body: scrubbed.slice(0, MAX_FETCHED), cut: scrubbed.length > MAX_FETCHED };
     return { result: JSON.stringify(result), credential_sent: credential !== null };
   } catch (error) {
-    return { error: errorLine(error instanceof Error ? error.message : String(error), values) };
+    return { error: errorLine(error instanceof Error ? error.message : String(error), knownSecrets, headerNames) };
   }
 }

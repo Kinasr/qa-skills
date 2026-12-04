@@ -16,7 +16,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isContained } from "../paths.mjs";
 import { attemptRules } from "../test-runner.mjs";
 /** @import { AutomationAttempt, AutomationSelection, RunnerResult } from "../test-runner.mjs" */
-/** @import { TestRunner } from "../knowledge-file.mjs" */
+/** @import { TestRunner } from "./descriptors.mjs" */
 
 /**
  * A testcase element: its attributes and the elements inside it.

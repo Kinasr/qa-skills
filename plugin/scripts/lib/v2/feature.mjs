@@ -1,0 +1,323 @@
+// @ts-check
+// Schema-gated Feature writer `feature` mode for `qa.mjs` (`/qa-deep-dive` Direct Mode, Wave 3a).
+// Validates `.qa/`-relative `{ writes, deletes }` payloads through `validateRuleWrites` and commits
+// atomically via `writeQaV2` without touching v1 modules.
+import { readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
+import { isUsageError, usageError } from "./args.mjs";
+import { buildGraph, byCodeUnit, byDiagnostic } from "./graph.mjs";
+import { loadWorkingGraph } from "./graph-index.mjs";
+import { lintGraph } from "./graph-lint.mjs";
+import { parseFile } from "./parse.mjs";
+import { validateRuleWrites } from "./rule-check.mjs";
+import { inGraph, toPosix } from "./schema.mjs";
+import { writeQaV2 } from "./write-qa.mjs";
+
+/** @import { Diagnostic, Fragment } from "./parse.mjs" */
+/** @import { Graph } from "./graph.mjs" */
+/** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { Project } from "./schema-guard.mjs" */
+
+/**
+ * Refusal codes owned by `feature` mode.
+ * @type {readonly string[]}
+ */
+export const FEATURE_REFUSAL_CODES = Object.freeze([
+  "invalid_input",
+  "graph_rule_error",
+  "path_not_allowed",
+  "duplicate_path",
+  "path_traversal",
+]);
+
+/**
+ * A structured refusal returned by `feature` operations.
+ * @typedef {{ code: string, hint: string, [fact: string]: unknown }} FeatureRefusal
+ */
+
+/**
+ * One `.qa/`-relative file write entry.
+ * @typedef {{ path: string, content: string }} GraphWriteEntry
+ */
+
+/**
+ * Shallow `.qa/` write result at the `feature` dependency seam.
+ * @typedef {{ ok: true, written: string[], deleted: string[] } | { ok: false, refusal: FeatureRefusal }} FeatureWriteResult
+ */
+
+/**
+ * File-system and transactional writer dependencies for `featureMode`.
+ * @typedef {{
+ *   readFile: (path: string, encoding: "utf8") => string,
+ *   readdir: (path: string, options: { withFileTypes: true }) => Array<{ name: string, isFile(): boolean, isDirectory(): boolean }>,
+ *   writeQa: (input: { root: string, writes: readonly GraphWriteEntry[], deletes?: readonly string[] }) => FeatureWriteResult,
+ * }} FeatureFsDeps
+ */
+
+/**
+ * Injectable dependencies for `featureMode`.
+ * @typedef {{
+ *   fs: FeatureFsDeps,
+ *   loadWorkingGraph: typeof loadWorkingGraph,
+ * }} FeatureDeps
+ */
+
+/** @type {FeatureDeps} */
+export const FEATURE_DEFAULT_DEPS = {
+  fs: {
+    readFile: readFileSync,
+    readdir: readdirSync,
+    writeQa: writeQaV2,
+  },
+  loadWorkingGraph,
+};
+
+/**
+ * Builds an exit-1 JSON refusal for `feature` mode.
+ * @param {FeatureRefusal} refusal
+ * @returns {V2Result}
+ */
+function refuse(refusal) {
+  return { exit: 1, json: { mode: "feature", ok: false, refusals: [refusal] } };
+}
+
+/**
+ * Validates and normalizes `.qa/`-relative graph `{ writes, deletes }` entries (`inGraph` only).
+ * @param {string} root
+ * @param {unknown} rawWrites
+ * @param {unknown} rawDeletes
+ * @param {boolean} allowDeletes
+ * @returns {{ ok: true, writes: GraphWriteEntry[], deletes: string[] } | { ok: false, refusal: FeatureRefusal }}
+ */
+export function normalizeGraphChangeset(root, rawWrites, rawDeletes, allowDeletes) {
+  if (!Array.isArray(rawWrites)) {
+    return { ok: false, refusal: { code: "invalid_input", field: "writes", hint: "`writes` must be an array of `{ path, content }` objects." } };
+  }
+  if (allowDeletes && rawDeletes !== undefined && !Array.isArray(rawDeletes)) {
+    return { ok: false, refusal: { code: "invalid_input", field: "deletes", hint: "`deletes` must be an array of `.qa/`-relative paths." } };
+  }
+
+  /** @type {Set<string>} */
+  const seen = new Set();
+  /** @type {GraphWriteEntry[]} */
+  const writes = [];
+  /** @type {string[]} */
+  const deletes = [];
+
+  for (const entry of rawWrites) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry) || typeof entry.path !== "string" || typeof entry.content !== "string") {
+      return { ok: false, refusal: { code: "invalid_input", field: "writes", hint: "Each entry in `writes` must have string `path` and `content`." } };
+    }
+    const checked = checkGraphRelPath(root, entry.path, seen);
+    if (!checked.ok) return checked;
+    writes.push({ path: checked.relPath, content: entry.content });
+  }
+
+  if (allowDeletes && Array.isArray(rawDeletes)) {
+    for (const rawPath of rawDeletes) {
+      if (typeof rawPath !== "string") {
+        return { ok: false, refusal: { code: "invalid_input", field: "deletes", hint: "Each entry in `deletes` must be a string path." } };
+      }
+      const checked = checkGraphRelPath(root, rawPath, seen);
+      if (!checked.ok) return checked;
+      deletes.push(checked.relPath);
+    }
+  }
+
+  return { ok: true, writes, deletes };
+}
+
+/**
+ * Validates one `.qa/`-relative graph path for safety, `inGraph` allowlist, duplicates, and containment.
+ * @param {string} root
+ * @param {string} rawPath
+ * @param {Set<string>} seen
+ * @returns {{ ok: true, relPath: string } | { ok: false, refusal: FeatureRefusal }}
+ */
+function checkGraphRelPath(root, rawPath, seen) {
+  if (!isSafeRelativePath(rawPath)) {
+    return { ok: false, refusal: { code: "path_traversal", path: rawPath, hint: `Unsafe path \`${rawPath}\`.` } };
+  }
+  const relPath = toPosix(rawPath);
+  if (!inGraph(relPath)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "path_not_allowed",
+        path: relPath,
+        hint: `Path \`${relPath}\` is not allowed; only \`.qa/\`-relative \`features/<f>.md\` or \`features/<f>/<scenario>.md\` paths are permitted.`,
+      },
+    };
+  }
+  if (seen.has(relPath)) {
+    return { ok: false, refusal: { code: "duplicate_path", path: relPath, hint: `Duplicate path \`${relPath}\` in changeset.` } };
+  }
+  seen.add(relPath);
+  if (!resolvesInside(root, relPath)) {
+    return { ok: false, refusal: { code: "path_traversal", path: relPath, hint: `Path \`${relPath}\` resolves outside \`.qa/\`.` } };
+  }
+  return { ok: true, relPath };
+}
+
+/**
+ * Reads and parses all existing `features/` files under `qaRoot` except those in `excludePaths`.
+ * @param {string} qaRoot
+ * @param {Pick<FeatureFsDeps, "readFile" | "readdir">} fs
+ * @param {ReadonlySet<string>} excludePaths
+ * @returns {Fragment[]}
+ */
+export function collectUntouchedFragments(qaRoot, fs, excludePaths) {
+  /** @type {string[]} */
+  const relPaths = [];
+  /** @param {string} relDir */
+  const listDir = (relDir) => {
+    try {
+      return fs.readdir(join(qaRoot, ...relDir.split("/")), { withFileTypes: true });
+    } catch {
+      return [];
+    }
+  };
+
+  for (const entry of listDir("features")) {
+    const relPath = `features/${entry.name}`;
+    if (entry.isFile() && inGraph(relPath)) {
+      relPaths.push(relPath);
+    } else if (entry.isDirectory()) {
+      for (const inner of listDir(relPath)) {
+        const innerPath = `${relPath}/${inner.name}`;
+        if (inner.isFile() && inGraph(innerPath)) {
+          relPaths.push(innerPath);
+        }
+      }
+    }
+  }
+
+  /** @type {Fragment[]} */
+  const fragments = [];
+  for (const relPath of relPaths.sort(byCodeUnit)) {
+    if (excludePaths.has(relPath)) continue;
+    try {
+      const text = fs.readFile(join(qaRoot, ...relPath.split("/")), "utf8");
+      fragments.push(parseFile(relPath, text));
+    } catch {
+      // Unreadable existing files are surfaced by `loadWorkingGraph`.
+    }
+  }
+  return fragments;
+}
+
+/**
+ * Merges `nextFragments` over untouched fragments under `qaRoot`, rebuilds the graph, and returns
+ * sorted error-severity diagnostics affecting or referencing `modifiedPaths`.
+ * @param {Pick<FeatureFsDeps, "readFile" | "readdir">} fs
+ * @param {string} qaRoot
+ * @param {{ project: Project }} working
+ * @param {ReadonlySet<string>} modifiedPaths
+ * @param {readonly Fragment[]} nextFragments
+ * @returns {{ graph: Graph, blocking: Diagnostic[] }}
+ */
+export function lintModifiedFeatures(fs, qaRoot, working, modifiedPaths, nextFragments) {
+  const untouchedFragments = collectUntouchedFragments(qaRoot, fs, modifiedPaths);
+  const graph = buildGraph([...untouchedFragments, ...nextFragments]);
+  const blocking = lintGraph(graph, working.project)
+    .filter((d) => {
+      if (d.severity !== "error") return false;
+      if (modifiedPaths.has(d.path)) return true;
+      return d.related.some((loc) => modifiedPaths.has(loc.replace(/:\d+$/, "")));
+    })
+    .sort(byDiagnostic);
+  return { graph, blocking };
+}
+
+/**
+ * Executes `qa.mjs feature write --input <file>`.
+ * @param {FeatureDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runWrite(deps, ctx) {
+  const inputOption = ctx.options.input;
+  if (typeof inputOption !== "string" || inputOption.trim() === "") {
+    throw usageError("`--input <file>` is required and must be a non-empty file path.", {
+      mode: "feature",
+      action: "write",
+    });
+  }
+
+  /** @type {unknown} */
+  let payload;
+  try {
+    payload = JSON.parse(ctx.readInput());
+  } catch (error) {
+    if (isUsageError(error)) throw error;
+    return refuse({ code: "invalid_input", hint: "`--input` file must contain valid JSON." });
+  }
+
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    return refuse({ code: "invalid_input", hint: "`--input` JSON must be an object `{ writes, deletes? }`." });
+  }
+
+  const record = /** @type {Record<string, unknown>} */ (payload);
+  const checked = normalizeGraphChangeset(ctx.root, record.writes, record.deletes, true);
+  if (!checked.ok) return refuse(checked.refusal);
+
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return refuse(working.refusal);
+
+  const modifiedRelPaths = [...checked.writes.map((w) => w.path), ...checked.deletes];
+  const untouchedFragments = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
+  const nextFragments = checked.writes.map((w) => parseFile(w.path, w.content));
+
+  const ruleCheck = validateRuleWrites({
+    nextFragments,
+    untouchedFragments,
+    project: working.project,
+    modifiedRelPaths,
+    settlementRuleIds: [],
+  });
+  if (!ruleCheck.ok) {
+    return refuse({
+      code: "graph_rule_error",
+      errors: ruleCheck.blockingErrors,
+      hint: ruleCheck.blockingErrors[0]?.hint ?? "Fix Rule graph errors before writing.",
+    });
+  }
+
+  const writeRes = deps.fs.writeQa({
+    root: ctx.root,
+    writes: checked.writes,
+    deletes: checked.deletes,
+  });
+  if (!writeRes.ok) return refuse(writeRes.refusal);
+
+  return {
+    exit: 0,
+    json: {
+      mode: "feature",
+      ok: true,
+      written: writeRes.written,
+      deleted: writeRes.deleted,
+      lint_diagnostics: ruleCheck.diagnostics,
+    },
+  };
+}
+
+/**
+ * The `feature` mode for `qa.mjs` (`write`).
+ * @param {FeatureDeps} [deps]
+ * @returns {V2Mode}
+ */
+export function featureMode(deps = FEATURE_DEFAULT_DEPS) {
+  return {
+    usage: "feature write --input <file>",
+    actions: {
+      write: {
+        usage: "feature write --input <file>",
+        options: { input: "value" },
+        positionals: { min: 0, max: 0 },
+        run: (_args, ctx) => runWrite(deps, ctx),
+      },
+    },
+  };
+}

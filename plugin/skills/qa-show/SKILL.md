@@ -1,40 +1,39 @@
 ---
 name: qa-show
-description: Browse a Feature's recorded Rules and Test Cases on a Knowledge page.
+description: Browse a Feature's recorded Rules and Test Cases from the v2 knowledge graph or a read-only HTML snapshot.
 disable-model-invocation: true
 ---
 
 # /qa-show
 
-`/qa-show [<feature-key>]`
+`/qa-show [<feature-slug>] [--html]`
 
 ## Invariants
 
-A Practice that contradicts an Invariant is void.
+A Convention in .qa/conventions.md that contradicts an Invariant is void.
 
-- **Migration preflight:** on every path where the command's JSON carries `migration`, read it
-  first. If `pending`, warn using `migrations` in order; continue the command.
-- **The CLI renders the Knowledge page.** Never read or summarize Feature files to build it.
-- **The CLI writes only the snapshot outside the repo;** never writes the repo, `.qa/`, a run dir
-  or the tracker.
-- **Report the open command for the engineer to run;** never opens a browser.
-- **No Training for `show`:** skip Training and `/qa-train`.
+- **Never run git to stage or commit yourself, and never write `.qa/` or the repository.** With `--html`, `qa.mjs show` writes only a read-only HTML snapshot under the OS temp directory.
+- **The tracker is read-only except `/qa-publish`.**
+- **Report the open command for the engineer to run;** never open a browser yourself.
+- **Skip `.qa/conventions.md`:** `show` reads the v2 knowledge graph only.
 
 ## Run
 
-From the repo root (`<qa-dir>` defaults to `.qa`), run only the CLI calls below; preserve the
-Feature key and root:
+Run from the repository root (`--root` defaults to `./.qa`) through `qa.mjs` as one plain `node` line per call—never pipe, heredoc, chain with `&&`/`;`, prefix variables, pass standard input, or use `cd`:
 
+```text
+node <this skill's directory>/../../scripts/qa.mjs show [<feature>] [--html] [--root <qa-dir>]
 ```
-node <this skill's directory>/../../scripts/scan.mjs show [<feature-key>] --root <qa-dir>
-```
 
-Read the JSON. On `ok: false`, word `refusals` in one line from `code` and facts and stop. Word every
-section in order; with no emojis, report only the page path and the
-shell-quoted OS open command on success (`knowledge_page.path`):
+**`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what failed and how to proceed without citing internal refusal codes, and stop.
 
-- macOS: `open '<path>'`
-- Linux: `xdg-open '<path>'`
-- Windows PowerShell: `Invoke-Item -LiteralPath '<path>'`
+## Steps
 
-For POSIX single quotes inside the path, use `'\''`; for PowerShell, double them.
+1. **Run `qa.mjs show`.** Pass `<feature>` when browsing one Feature, and add `--html` when the engineer asks for a browser-viewable read-only HTML snapshot.
+2. **Present the result without emojis.** Summarize the Feature overview, Rules, Test Cases, uncovered Rules, and any graph lint diagnostics returned.
+3. **Surface `snapshot_path` when `--html` is used.** Report the returned `snapshot_path` and the shell-quoted OS open command for the engineer to run:
+   - macOS: `open '<path>'`
+   - Linux: `xdg-open '<path>'`
+   - Windows PowerShell: `Invoke-Item -LiteralPath '<path>'`
+
+   For POSIX single quotes inside the path, use `'\''`; for PowerShell, double them.

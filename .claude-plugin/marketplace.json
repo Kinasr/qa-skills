@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "qa-skills",
-      "description": "14 /qa-* skills and one zero-dependency Node CLI that keep a markdown knowledge layer (.qa/) in the repo under test.",
+      "description": "19 /qa-* skills (Core Pipeline, Setup, and Optional Extensions) and one zero-dependency Node CLI that keep a markdown knowledge layer (.qa/) in the repo under test.",
       "source": "./plugin",
       "category": "testing",
       "homepage": "https://github.com/Kinasr/qa-skills"

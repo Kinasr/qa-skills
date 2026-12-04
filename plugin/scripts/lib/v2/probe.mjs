@@ -1,0 +1,1152 @@
+// @ts-check
+// Read-only `probe` mode engine for `qa.mjs` (Wave 3a): shares the 40-action `guard.json` kernel
+// (`execution-guard.mjs` + `request-transport.mjs`), installs a stateless all-origin Playwright
+// route blocker on open, resolves read-only `--role` credentials via index-free `access-read.mjs`,
+// isolates sibling target origins onto plain `fetch`, scrubs all outputs, and never touches `.qa/observations/`.
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
+import { cliLoginUser, headerCredential, isHeaderOnly, isNoLogin, isRepoRelativePath } from "../access-note.mjs";
+import { matchAccessNotes, readAccessNotes } from "../access-read.mjs";
+import { authFiles, checkoutRoots, credentialEnvRefusal, isGitRepoDir, resolveAuthKey } from "../credential-source.mjs";
+import { credentialIn, scrubJsonValue, scrubPageText, scrubText, secretsIn, stripUrlQueries } from "../credentials.mjs";
+import { isMap } from "../dialect.mjs";
+import {
+  GUARD_FILE,
+  admitGuardAction,
+  closeBrowserSession,
+  executionDir,
+  inspectAfterCommand,
+  keptOutput,
+  loginUrlOf,
+  observe,
+  openBrowserSession,
+  pageGone,
+  playwright,
+  readGuard,
+  slugOf,
+  sweepStaleRequestFiles,
+  withExecutionLock,
+  withTrimmedSecrets,
+  writeGuard,
+} from "../execution-guard.mjs";
+import { runGit } from "../git.mjs";
+import { headerRefusalFacts, loadKnownSecrets, readHeaderCredential } from "../header-credential.mjs";
+import { isContained, resolvesInside } from "../paths.mjs";
+import { platformRefusalFacts } from "../platform.mjs";
+import { MIN_PLAYWRIGHT_CLI, UPGRADE_PLAYWRIGHT_CLI, playwrightCliVersion } from "../playwright-version.mjs";
+import { requestTransport } from "../request-transport.mjs";
+import { newRunDir, newRunId } from "../run-dir.mjs";
+import { parseProbeCommand } from "../tester-command.mjs";
+import { errorLine, inlineBody, parseTesterRequest, responseOf } from "../tester-request.mjs";
+import { usageError } from "./args.mjs";
+
+/** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { ExecutionGuard, ExecutionGuardStop, ExecutionSession, GuardUnreadableError } from "../execution-guard.mjs" */
+/** @import { ResolvedHeaderCredential } from "../header-credential.mjs" */
+/** @import { PlatformContext } from "../platform.mjs" */
+/** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+
+/**
+ * Unified read-only probe budget shared across `probe do` and `probe request`.
+ * @type {number}
+ */
+export const PROBE_ACTION_CAP = 40;
+
+/**
+ * Refusal codes owned by the `probe` mode.
+ * @type {readonly string[]}
+ */
+export const PROBE_REFUSAL_CODES = Object.freeze([
+  "no_targets",
+  "target_malformed",
+  "off_target_url",
+  "not_open",
+  "closed",
+  "stopped",
+  "action_cap",
+  "guard_unreadable",
+  "no_playwright_cli",
+  "refused_playwright_cli",
+  "probe_route_install_failed",
+  "probe_login_required",
+  "login_expired",
+  "off_target_landing",
+  "command_not_read_only",
+  "read_only_method_forbidden",
+  "read_only_body_forbidden",
+  "bad_ref",
+  "invalid_request",
+  "unreachable",
+  "secrets_not_ignored",
+]);
+
+/**
+ * Shallow guard shape used at the `probe` dependency seam to stay within the type-depth budget.
+ * @typedef {{
+ *   id: string,
+ *   run: string,
+ *   origin: string,
+ *   root?: string,
+ *   allowed_origins?: string[],
+ *   cap: number,
+ *   used: number,
+ *   mode?: "read-only",
+ *   stopped: ExecutionGuardStop | null,
+ *   sessions: ExecutionSession[],
+ *   login_sessions?: string[],
+ *   uploads?: Record<string, string>,
+ *   log: unknown[],
+ *   modal?: boolean,
+ *   closed?: boolean,
+ * }} ProbeGuard
+ */
+
+/**
+ * Shallow caller-locked action admission result used at the `probe` dependency seam.
+ * @typedef {(
+ *   { ok: true, guard: ProbeGuard, used: number, reason?: never } |
+ *   { ok: false, reason: "not_open" | "closed" | "stopped" | "action_cap", guard?: ProbeGuard, used?: never }
+ * )} ProbeAdmitResult
+ */
+
+/**
+ * Injectable dependencies for `probeMode`, enabling unit tests without module patching.
+ * @typedef {{
+ *   newRunDir: typeof newRunDir,
+ *   newRunId: typeof newRunId,
+ *   playwrightCliVersion: typeof playwrightCliVersion,
+ *   openBrowserSession: typeof openBrowserSession,
+ *   closeBrowserSession: typeof closeBrowserSession,
+ *   playwright: typeof playwright,
+ *   inspectAfterCommand: typeof inspectAfterCommand,
+ *   readGuard: (execDir: string) => ProbeGuard | null,
+ *   writeGuard: (execDir: string, guard: ProbeGuard) => void,
+ *   admitGuardAction: (execDir: string) => ProbeAdmitResult,
+ *   withExecutionLock: typeof withExecutionLock,
+ *   sweepStaleRequestFiles: typeof sweepStaleRequestFiles,
+ *   requestTransport: typeof requestTransport,
+ *   loadKnownSecrets: typeof loadKnownSecrets,
+ *   readHeaderCredential: typeof readHeaderCredential,
+ *   readAccessNotes: typeof readAccessNotes,
+ *   matchAccessNotes: typeof matchAccessNotes,
+ *   checkoutRoots: typeof checkoutRoots,
+ *   platformContext?: PlatformContext,
+ * }} ProbeDeps
+ */
+
+/**
+ * Serialised response stored in `<execDir>/responses/<n>.json`.
+ * @typedef {{
+ *   status: number,
+ *   headers: Record<string, string>,
+ *   body: unknown,
+ * }} ProbeResponseFile
+ */
+
+/** @type {ProbeDeps} */
+export const PROBE_DEFAULT_DEPS = {
+  newRunDir,
+  newRunId,
+  playwrightCliVersion,
+  openBrowserSession,
+  closeBrowserSession,
+  playwright,
+  inspectAfterCommand,
+  readGuard: (execDir) => /** @type {ProbeGuard | null} */ (/** @type {unknown} */ (readGuard(execDir))),
+  writeGuard: (execDir, guard) => writeGuard(execDir, /** @type {ExecutionGuard} */ (/** @type {unknown} */ (guard))),
+  admitGuardAction: (execDir) => /** @type {ProbeAdmitResult} */ (/** @type {unknown} */ (admitGuardAction(execDir))),
+  withExecutionLock,
+  sweepStaleRequestFiles,
+  requestTransport,
+  loadKnownSecrets,
+  readHeaderCredential,
+  readAccessNotes,
+  matchAccessNotes,
+  checkoutRoots,
+};
+
+const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const STANDING_CODES = new Set([
+  "credential_env_tracked",
+  "credential_env_not_ignored",
+  "credential_auth_tracked",
+  "credential_auth_not_ignored",
+]);
+const MAX_LOG_ARGS = 8;
+const MAX_LOG_ARG_LEN = 200;
+const WRITE_FAILED = "the response could not be saved";
+
+/** @type {Record<ExecutionGuardStop, string>} */
+const STOP_WHY = {
+  "action-cap": "The action budget is spent",
+  "off-target": "The browser left the target origin",
+  "no-access": "The app sent the browser to a sign-in page on another origin",
+  "connection-lost": "The browser or the app was lost",
+};
+
+/**
+ * Compact guard telemetry returned on every `probe` response.
+ * @param {ProbeGuard} guard
+ * @returns {{ used: number, cap: number, stopped: ExecutionGuardStop | null }}
+ */
+function guardTelemetry(guard) {
+  return { used: guard.used, cap: guard.cap, stopped: guard.stopped ?? null };
+}
+
+/**
+ * Build a structured exit-1 refusal result for `probe`.
+ * @param {string} code
+ * @param {string} hint
+ * @param {Record<string, unknown>} [facts]
+ * @param {{ guard?: ProbeGuard | null, extra?: Record<string, unknown> }} [meta]
+ * @returns {V2Result}
+ */
+function refuse(code, hint, facts = {}, { guard = null, extra = {} } = {}) {
+  return {
+    exit: 1,
+    json: {
+      mode: "probe",
+      ok: false,
+      refusals: [{ code, ...facts, hint }],
+      ...extra,
+      ...(guard && { guard: guardTelemetry(guard) }),
+    },
+  };
+}
+
+/**
+ * Extract `PlatformContext` from `deps` and `ctx.env`.
+ * @param {ProbeDeps} deps
+ * @param {V2Context} ctx
+ * @returns {PlatformContext}
+ */
+function platformOf(deps, ctx) {
+  return deps.platformContext ? { env: ctx.env, ...deps.platformContext } : { env: ctx.env };
+}
+
+/**
+ * Load known secrets from `root` (with `{ verifyIgnored: false }` for hot runtime steps).
+ * @param {ProbeDeps} deps
+ * @param {string | undefined} root
+ * @returns {{ knownSecrets: KnownSecretInput[], headerNames: string[] }}
+ */
+function probeSecrets(deps, root) {
+  if (!root) return { knownSecrets: [], headerNames: [] };
+  const loaded = deps.loadKnownSecrets(root, undefined, { verifyIgnored: false });
+  return { knownSecrets: withTrimmedSecrets(loaded.entries), headerNames: loaded.headerNames };
+}
+
+/**
+ * Check whether an error thrown by `readGuard` / `admitGuardAction` is `guard_unreadable`.
+ * @param {unknown} err
+ * @returns {err is GuardUnreadableError}
+ */
+function isGuardUnreadable(err) {
+  return err instanceof Error && "code" in err && err.code === "guard_unreadable";
+}
+
+/**
+ * Map a failed `admitGuardAction(execDir)` outcome to a structured `probe` refusal.
+ * @param {Exclude<ProbeAdmitResult, { ok: true }>} denied
+ * @param {string} runDir
+ * @returns {V2Result}
+ */
+function mapDeniedAction(denied, runDir) {
+  if (denied.reason === "not_open") {
+    return refuse("not_open", "No open probe session exists in this run dir; run `probe open <url>` first.", { dir: runDir });
+  }
+  if (denied.reason === "closed") {
+    return refuse("closed", "This probe session is already closed; run `probe open <url>` for a new session.", { dir: runDir }, { guard: denied.guard ?? null });
+  }
+  const guard = /** @type {ProbeGuard} */ (denied.guard);
+  if (denied.reason === "stopped") {
+    const why = guard.stopped ? STOP_WHY[guard.stopped] : "The probe session is stopped";
+    return refuse("stopped", `${why} (${guard.stopped}).`, { stopped: guard.stopped }, { guard });
+  }
+  return refuse("action_cap", `The ${guard.cap}-action probe budget is exhausted.`, { used: guard.used, cap: guard.cap }, { guard });
+}
+
+/**
+ * Verify that existing `.env` and `.qa/auth` files inside a git repository are gitignored, then
+ * run `deps.loadKnownSecrets(root, undefined, { verifyIgnored: true })`.
+ * @param {ProbeDeps} deps
+ * @param {string} root
+ * @returns {{ knownSecrets: KnownSecretInput[], headerNames: string[], refusal?: never } | { refusal: V2Result, knownSecrets?: never, headerNames?: never }}
+ */
+function verifyAndLoadSecrets(deps, root) {
+  const repoDir = dirname(resolve(root));
+  const inGit = isGitRepoDir(repoDir);
+  if (inGit) {
+    const envStanding = credentialEnvRefusal(root);
+    if (envStanding) {
+      return {
+        refusal: refuse("secrets_not_ignored", envStanding.message, {
+          file: envStanding.file,
+          gitignore_line: envStanding.gitignore_line,
+          standing_code: envStanding.code,
+        }),
+      };
+    }
+    const existingAuth = authFiles(root).some((loc) => existsSync(loc.file));
+    if (existingAuth) {
+      const authCheck = resolveAuthKey(root, "__probe_standing_check__", { verifyIgnored: true });
+      if (authCheck.refusal && STANDING_CODES.has(authCheck.refusal.code)) {
+        return {
+          refusal: refuse("secrets_not_ignored", authCheck.refusal.message, {
+            ...(authCheck.refusal.file && { file: authCheck.refusal.file }),
+            ...(authCheck.refusal.checkout && { checkout: authCheck.refusal.checkout }),
+            ...(authCheck.refusal.gitignore_line && { gitignore_line: authCheck.refusal.gitignore_line }),
+            standing_code: authCheck.refusal.code,
+          }),
+        };
+      }
+    }
+  }
+  try {
+    const loaded = deps.loadKnownSecrets(root, undefined, { verifyIgnored: true });
+    return { knownSecrets: withTrimmedSecrets(loaded.entries), headerNames: loaded.headerNames };
+  } catch (err) {
+    const code = err instanceof Error && "code" in err && typeof err.code === "string" ? err.code : "";
+    if (code === "secrets_not_ignored" || STANDING_CODES.has(code)) {
+      const message = err instanceof Error ? err.message : "Secret files must be gitignored before probing.";
+      return { refusal: refuse("secrets_not_ignored", message) };
+    }
+    throw err;
+  }
+}
+
+/**
+ * Verify that an existing saved `login_state` file is strictly contained inside the repo checkout
+ * and ignored by git (when inside a git repository).
+ * @param {ProbeDeps} deps
+ * @param {string} root
+ * @param {string} named
+ * @param {string} accessKey
+ * @returns {{ path: string, refusal?: never } | { refusal: V2Result, path?: never }}
+ */
+function resolveSavedLoginState(deps, root, named, accessKey) {
+  if (!isRepoRelativePath(named)) {
+    return {
+      refusal: refuse("probe_login_required", `Access note \`${accessKey}\` names a \`login_state\` outside the repository.`, { access: accessKey }),
+    };
+  }
+  const roots = deps.checkoutRoots(root);
+  /** @type {string[]} */
+  const candidates = [];
+  for (const c of roots) {
+    const base = dirname(c.root);
+    if (!resolvesInside(resolve(base), named)) {
+      return {
+        refusal: refuse("probe_login_required", `Access note \`${accessKey}\` names a \`login_state\` outside the repository.`, { access: accessKey }),
+      };
+    }
+    candidates.push(resolve(base, named));
+  }
+  const found = candidates.find((p) => existsSync(p)) ?? null;
+  if (!found) {
+    return {
+      refusal: refuse("probe_login_required", `The saved login state \`${named}\` for Access note \`${accessKey}\` does not exist; record it with \`/qa-access\`.`, { access: accessKey, login_state: named }),
+    };
+  }
+  let real;
+  try {
+    real = realpathSync(found);
+  } catch (err) {
+    return {
+      refusal: refuse("probe_login_required", `The saved login state \`${named}\` cannot be read (${err instanceof Error ? err.message : String(err)}).`, { access: accessKey }),
+    };
+  }
+  const topRes = runGit(dirname(real), ["rev-parse", "--show-toplevel"]);
+  if (topRes.status === 0) {
+    const top = topRes.stdout.trim();
+    const topReal = realpathSync(top);
+    if (isContained(topReal, real)) {
+      const rel = relative(topReal, real).split(sep).join("/");
+      const tracked = runGit(top, ["ls-files", "--error-unmatch", "--", rel]).status === 0;
+      const ignored = !tracked && runGit(top, ["check-ignore", "-q", "--", rel]).status === 0;
+      if (tracked || !ignored) {
+        return {
+          refusal: refuse("secrets_not_ignored", `Git ${tracked ? "tracks" : "would track"} the saved login state \`${rel}\`; add it to \`.gitignore\` before probing.`, {
+            file: rel,
+            gitignore_line: `/${rel}`,
+          }),
+        };
+      }
+    }
+  } else if (!(topRes.status === 128 && /not a git repository/i.test(topRes.stderr ?? ""))) {
+    return {
+      refusal: refuse("secrets_not_ignored", "Git could not verify that the saved login state is gitignored.", { file: named }),
+    };
+  }
+  return { path: found };
+}
+
+/**
+ * Resolve optional `--role` for `probe open` via index-free `access-read.mjs`, allowing `header_via`,
+ * saved `login_state`, or `via: none` while refusing interactive form-`POST` logins.
+ * @param {ProbeDeps} deps
+ * @param {string} root
+ * @param {string} urlHref
+ * @param {string | undefined} roleOption
+ * @param {readonly KnownSecretInput[]} knownSecrets
+ * @returns {{ role: string, acc: string | null, loginStatePath: string | null, hasHeader: boolean, loginUrl: string | null, refusal?: never } | { refusal: V2Result, role?: never, acc?: never, loginStatePath?: never, hasHeader?: never, loginUrl?: never }}
+ */
+function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets) {
+  if (roleOption === undefined) {
+    return { role: "-", acc: null, loginStatePath: null, hasHeader: false, loginUrl: null };
+  }
+  const role = roleOption.trim();
+  if (!role || role === "-") {
+    return { refusal: refuse("probe_login_required", "`--role` requires a non-empty Role name configured in `.qa/access.md`.") };
+  }
+  const notes = deps.readAccessNotes(root);
+  const uri = `url:${urlHref}`;
+  const matched = deps.matchAccessNotes([uri], notes, { role })[uri];
+  if (!matched) {
+    return {
+      refusal: refuse("probe_login_required", `No Access note matches ${stripUrlQueries(urlHref)} for role \`${role}\`; configure read-only \`header_via\` or saved \`login_state\` with \`/qa-access\`.`, { role }),
+    };
+  }
+  if (secretsIn(matched, knownSecrets).length > 0 || credentialIn(JSON.stringify(matched), knownSecrets) !== null) {
+    return {
+      refusal: refuse("probe_login_required", `Access note \`${matched.key}\` appears to hold a literal credential; fix it with \`/qa-access\`.`, { role, access: matched.key }),
+    };
+  }
+
+  let hasHeader = false;
+  if (matched.header_via !== undefined) {
+    const header = deps.readHeaderCredential(root, matched, { verifyIgnored: true });
+    if (header.refusal) {
+      if (STANDING_CODES.has(header.refusal.code)) {
+        return {
+          refusal: refuse("secrets_not_ignored", `Credential store for Access note \`${matched.key}\` is not gitignored.`, {
+            access: matched.key,
+            ...headerRefusalFacts(header.refusal),
+          }),
+        };
+      }
+      return {
+        refusal: refuse("probe_login_required", `Header credential for role \`${role}\` is missing or invalid; configure it with \`/qa-access\`.`, {
+          role,
+          access: matched.key,
+          reason: header.refusal.code,
+          ...headerRefusalFacts(header.refusal),
+        }),
+      };
+    }
+    hasHeader = true;
+  }
+
+  if (cliLoginUser(matched) !== null) {
+    return {
+      refusal: refuse("probe_login_required", `Access note \`${matched.key}\` uses an interactive password login; read-only \`probe\` supports \`header_via\` or saved \`login_state\` only. Record login state with \`/qa-access\`.`, {
+        role,
+        access: matched.key,
+        via: matched.via,
+      }),
+    };
+  }
+
+  const origin = new URL(urlHref).origin;
+  const ids = isMap(matched.identifiers) ? matched.identifiers : undefined;
+  const loginUrl = loginUrlOf({ identifiers: ids }, origin);
+
+  if (matched.via === "cli:playwright-cli") {
+    const named = ids?.login_state;
+    if (typeof named !== "string" || !named) {
+      return {
+        refusal: refuse("probe_login_required", `Access note \`${matched.key}\` names no \`identifiers.login_state\`; record one with \`/qa-access\`.`, {
+          role,
+          access: matched.key,
+        }),
+      };
+    }
+    const resolvedState = resolveSavedLoginState(deps, root, named, matched.key);
+    if (resolvedState.refusal) return { refusal: resolvedState.refusal };
+    return { role, acc: matched.key, loginStatePath: resolvedState.path, hasHeader, loginUrl };
+  }
+
+  if (isNoLogin(matched) || isHeaderOnly(matched)) {
+    return { role, acc: matched.key, loginStatePath: null, hasHeader, loginUrl };
+  }
+
+  return {
+    refusal: refuse("probe_login_required", `Access note \`${matched.key}\` uses \`via: ${String(matched.via ?? "")}\`, which read-only \`probe\` cannot open; use \`header_via\` or saved \`login_state\`.`, {
+      role,
+      access: matched.key,
+    }),
+  };
+}
+
+/**
+ * Sanitize command args for `guard.log`, capping count/length and stripping query strings on `goto`.
+ * @param {string} command
+ * @param {readonly string[]} args
+ * @returns {string[]}
+ */
+function loggableDoArgs(command, args) {
+  const sliced = args.slice(0, MAX_LOG_ARGS).map((a) => {
+    const cleaned = command === "goto" ? (a.startsWith("/") ? a.replace(/[?#].*$/, "") : stripUrlQueries(a)) : a;
+    return cleaned.length > MAX_LOG_ARG_LEN ? `${cleaned.slice(0, MAX_LOG_ARG_LEN)}…` : cleaned;
+  });
+  return sliced;
+}
+
+/**
+ * Validate `ctx.options.dir` and resolve `<runDir>/executions/probe`.
+ * @param {V2Context} ctx
+ * @param {string} action
+ * @returns {{ runDir: string, execDir: string }}
+ */
+function requireProbeDir(ctx, action) {
+  const dirOpt = ctx.options.dir;
+  if (typeof dirOpt !== "string" || dirOpt === "") {
+    throw usageError(`\`probe ${action}\` requires \`--dir <run-dir>\`.`, { mode: "probe", action });
+  }
+  const runDir = resolve(ctx.cwd, dirOpt);
+  return { runDir, execDir: executionDir(runDir, "probe") };
+}
+
+/**
+ * `probe open <url> [--role <name>] [--dir <run-dir>]`
+ * @param {ProbeDeps} deps
+ * @param {string[]} positionals
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runOpen(deps, [rawUrl], ctx) {
+  if (ctx.project.invalidTargets.length > 0) {
+    return refuse("target_malformed", "`.qa/project.md` has malformed `targets`; fix them before probing.", {
+      invalid_targets: ctx.project.invalidTargets,
+    });
+  }
+  const targetValues = Object.values(ctx.project.targets);
+  if (targetValues.length === 0) {
+    return refuse("no_targets", "Configure HTTP(S) `targets` in `.qa/project.md` before running `probe open`.");
+  }
+  const targetOrigins = [...new Set(targetValues.map((u) => new URL(u).origin))];
+
+  /** @type {URL} */
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(rawUrl);
+  } catch {
+    return refuse("invalid_request", "`probe open` requires a valid http or https URL.", { url: stripUrlQueries(rawUrl) });
+  }
+  if ((parsedUrl.protocol !== "http:" && parsedUrl.protocol !== "https:") || parsedUrl.username || parsedUrl.password) {
+    return refuse("invalid_request", "`probe open` requires an http or https URL without embedded credentials.", {
+      origin: parsedUrl.origin,
+    });
+  }
+  const origin = parsedUrl.origin;
+  if (!targetOrigins.includes(origin)) {
+    return refuse("off_target_url", `Target URL origin \`${origin}\` is not listed in \`.qa/project.md\` \`targets\`.`, {
+      origin,
+      targets: targetOrigins,
+    });
+  }
+  const allowedOrigins = targetOrigins.filter((o) => o !== origin);
+
+  const secretsCheck = verifyAndLoadSecrets(deps, ctx.root);
+  if (secretsCheck.refusal) return secretsCheck.refusal;
+  const { knownSecrets, headerNames } = secretsCheck;
+  const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
+
+  const roleOpt = typeof ctx.options.role === "string" ? ctx.options.role : undefined;
+  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets);
+  if (roleRes.refusal) return safe(roleRes.refusal);
+
+  const dirOpt = typeof ctx.options.dir === "string" && ctx.options.dir !== "" ? resolve(ctx.cwd, ctx.options.dir) : undefined;
+  const runSpec = deps.newRunDir(dirOpt, "qa-probe-");
+  if (runSpec.error !== undefined || !runSpec.make) {
+    throw usageError(runSpec.error ?? "Invalid run dir.", { mode: "probe", action: "open" });
+  }
+  if (runSpec.exists && runSpec.dir) {
+    const existingExecDir = executionDir(runSpec.dir, "probe");
+    try {
+      if (deps.readGuard(existingExecDir)) {
+        return refuse("invalid_request", "This run directory already holds a probe session; pass a fresh `--dir`.", { dir: runSpec.dir });
+      }
+    } catch (err) {
+      if (isGuardUnreadable(err)) {
+        return refuse("guard_unreadable", err.message, { file: err.file, reason: err.reason });
+      }
+      throw err;
+    }
+  }
+
+  const platformContext = platformOf(deps, ctx);
+  const cli = deps.playwrightCliVersion(ctx.env, platformContext);
+  if (cli.status === "missing") {
+    return refuse("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
+  }
+  if (cli.status === "refused") {
+    return refuse("refused_playwright_cli", cli.refusal.message, { check: cli.refusal.code, ...platformRefusalFacts(cli.refusal) });
+  }
+  if (cli.status === "old") {
+    return refuse("no_playwright_cli", `\`playwright-cli\` ${cli.found ?? ""} is older than ${MIN_PLAYWRIGHT_CLI}. Upgrade with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, {
+      ...(cli.found && { found: cli.found }),
+      ...(cli.failure && { failure: cli.failure }),
+      minimum: MIN_PLAYWRIGHT_CLI,
+      upgrade: UPGRADE_PLAYWRIGHT_CLI,
+    });
+  }
+
+  const runDir = runSpec.make();
+  const runId = deps.newRunId();
+  const execDir = executionDir(runDir, "probe");
+  const resolvedRoot = resolve(ctx.root);
+  const slug = slugOf(roleRes.role);
+  const sessionName = `probe-${runId}-${slug}`;
+  /** @type {ExecutionSession} */
+  const session = {
+    role: roleRes.role,
+    slug,
+    name: sessionName,
+    acc: roleRes.acc,
+    setup: false,
+    login_url: roleRes.loginUrl,
+    kind: "browser",
+    ...(roleRes.hasHeader && { header: true }),
+  };
+  /** @type {ProbeGuard} */
+  const guard = {
+    id: "probe",
+    run: runId,
+    origin,
+    ...(allowedOrigins.length > 0 && { allowed_origins: allowedOrigins }),
+    root: resolvedRoot,
+    cap: PROBE_ACTION_CAP,
+    used: 0,
+    mode: "read-only",
+    stopped: null,
+    sessions: [session],
+    log: [],
+    closed: false,
+  };
+
+  mkdirSync(join(runDir, ".playwright"), { recursive: true });
+  mkdirSync(execDir, { recursive: true });
+  deps.writeGuard(execDir, guard);
+
+  const cleanupOpenFailure = () => {
+    try { rmSync(join(execDir, GUARD_FILE), { force: true }); } catch {}
+    if (!runSpec.exists) {
+      try { rmSync(runDir, { recursive: true, force: true }); } catch {}
+    }
+  };
+
+  const opened = deps.openBrowserSession({
+    cwd: execDir,
+    session: sessionName,
+    url: parsedUrl.href,
+    loginStatePath: roleRes.loginStatePath,
+    origin,
+    loginUrl: roleRes.loginUrl,
+    checkLogin: roleRes.loginStatePath !== null,
+    checkPasswordShown: roleRes.loginStatePath !== null,
+    allowOffTarget: false,
+    readOnly: true,
+    env: ctx.env,
+    platformContext,
+    knownSecrets,
+    headerNames,
+  });
+
+  if (!opened.ok) {
+    cleanupOpenFailure();
+    if (opened.reason === "no_playwright_cli") {
+      return refuse("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
+    }
+    if (opened.reason === "refused_playwright_cli" && opened.refusal) {
+      return safe(refuse("refused_playwright_cli", opened.refusal.message, { check: opened.refusal.code, ...platformRefusalFacts(opened.refusal) }));
+    }
+    if (opened.reason === "route_install_failed") {
+      return safe(refuse("probe_route_install_failed", `Failed to install read-only route blocker: ${opened.error ?? "unknown error"}`, {
+        ...(opened.error && { error: scrubPageText(opened.error, knownSecrets, headerNames) }),
+        ...(opened.refusal && { check: opened.refusal.code }),
+      }));
+    }
+    if (opened.reason === "login_expired") {
+      return safe(refuse("login_expired", "The saved login state landed on a sign-in page or failed to load; refresh it with `/qa-access`.", {
+        ...(roleRes.acc && { access: roleRes.acc }),
+        ...(opened.stage && { stage: opened.stage }),
+      }));
+    }
+    if (opened.reason === "off_target_landing") {
+      return safe(refuse("off_target_landing", "The initial navigation landed off the target origin.", {
+        origin,
+        ...(opened.seen?.origin && { landed_origin: opened.seen.origin }),
+      }));
+    }
+    if (opened.reason === "unreachable") {
+      return safe(refuse("unreachable", `Could not reach ${origin}: ${opened.error ?? "unreachable"}`, {
+        origin,
+        ...(opened.error && { error: scrubPageText(opened.error, knownSecrets, headerNames) }),
+      }));
+    }
+    return safe(refuse(opened.reason, opened.error ? scrubPageText(opened.error, knownSecrets, headerNames) : "Browser open failed."));
+  }
+
+  return safe({
+    exit: 0,
+    json: {
+      mode: "probe",
+      ok: true,
+      dir: runDir,
+      run_id: runId,
+      origin,
+      allowed_origins: allowedOrigins,
+      guard: guardTelemetry(guard),
+    },
+  });
+}
+
+/**
+ * `probe do <command> [<arg>...] --dir <run-dir>`
+ * @param {ProbeDeps} deps
+ * @param {string[]} words
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runDo(deps, words, ctx) {
+  const { runDir, execDir } = requireProbeDir(ctx, "do");
+  const platformContext = platformOf(deps, ctx);
+  return deps.withExecutionLock(execDir, () => {
+    let admitted;
+    try {
+      admitted = deps.admitGuardAction(execDir);
+    } catch (err) {
+      if (isGuardUnreadable(err)) {
+        return refuse("guard_unreadable", err.message, { file: err.file, reason: err.reason });
+      }
+      throw err;
+    }
+    if (!admitted.ok) return mapDeniedAction(admitted, runDir);
+
+    const { guard, used: n } = admitted;
+    const session = guard.sessions[0];
+    const { knownSecrets, headerNames } = probeSecrets(deps, guard.root ?? ctx.root);
+    const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
+    const allowedOrigins = guard.allowed_origins ?? [];
+    const [rawCmd = "", ...rawRest] = words;
+
+    /**
+     * @param {string} code
+     * @param {string} hint
+     * @param {Record<string, unknown>} [data]
+     * @param {readonly string[]} [loggedArgs]
+     * @returns {V2Result}
+     */
+    const refused = (code, hint, data = {}, loggedArgs = loggableDoArgs(rawCmd, rawRest)) => {
+      guard.log.push(safe({ n, role: session.role, cmd: rawCmd || "do", args: loggedArgs, status: /** @type {const} */ ("refused"), code }));
+      deps.writeGuard(execDir, guard);
+      return safe(refuse(code, hint, data, { guard, extra: { dir: runDir } }));
+    };
+
+    const parsed = parseProbeCommand(words, { origin: guard.origin, allowedOrigins });
+    if (!parsed.ok) {
+      const logged = rawCmd === "goto" ? (parsed.url ? [parsed.url] : []) : loggableDoArgs(rawCmd, rawRest);
+      return refused(parsed.code, parsed.error, {}, logged);
+    }
+    if (parsed.href && new URL(parsed.href).origin !== guard.origin) {
+      return refused("off_target_url", `Cannot navigate outside target origin \`${guard.origin}\`.`, { origin: guard.origin }, [new URL(parsed.href).origin]);
+    }
+
+    const ran = deps.playwright(execDir, session.name, [parsed.command, ...parsed.argv], ctx.env, undefined, platformContext, knownSecrets, headerNames);
+    if (ran.missing) return refused("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
+    if (ran.refused) return refused("refused_playwright_cli", ran.refusal.message, { check: ran.refusal.code, ...platformRefusalFacts(ran.refusal) });
+
+    const wasModal = guard.modal === true;
+    const inspected = deps.inspectAfterCommand({
+      cwd: execDir,
+      session: session.name,
+      text: ran.text,
+      origin: guard.origin,
+      loginUrl: session.login_url,
+      checkTabs: parsed.tabs,
+      wasModal,
+      ranError: Boolean(ran.error || ran.stderr),
+      env: ctx.env,
+      platformContext,
+      knownSecrets,
+      headerNames,
+    });
+    if (inspected.seen.modal) guard.modal = true;
+    else delete guard.modal;
+
+    const stopped = /** @type {ExecutionGuardStop | null} */ (
+      inspected.check.kind === "sso"
+        ? "no-access"
+        : inspected.check.kind === "off"
+          ? "off-target"
+          : inspected.lost
+            ? "connection-lost"
+            : null
+    );
+    if (stopped) guard.stopped = stopped;
+
+    const left = inspected.check.kind === "off" || inspected.check.kind === "sso";
+    const pageUrl = left
+      ? inspected.check.origin
+      : inspected.lost || inspected.currentUrl === undefined
+        ? undefined
+        : scrubPageText(inspected.currentUrl, knownSecrets, headerNames);
+
+    const logEntry = safe({
+      n,
+      role: session.role,
+      cmd: parsed.command,
+      args: loggableDoArgs(parsed.command, parsed.argv),
+      status: /** @type {"error" | "ok"} */ (ran.error || inspected.lost ? "error" : "ok"),
+      ...(pageUrl !== undefined && { page_url: pageUrl }),
+      ...(inspected.seen.modal && { modal: true }),
+    });
+    guard.log.push(logEntry);
+    deps.writeGuard(execDir, guard);
+
+    const text = stopped
+      ? `### Error\nError: ${STOP_WHY[stopped]} (${stopped}); the probe session is stopped.`
+      : keptOutput(ran.text, parsed.typed, knownSecrets, headerNames);
+
+    return {
+      exit: 0,
+      json: safe({
+        mode: "probe",
+        ok: !ran.error && !stopped,
+        dir: runDir,
+        command: parsed.command,
+        text,
+        ...(pageUrl !== undefined && { page_url: pageUrl }),
+        ...(inspected.seen.modal && { modal: true }),
+        guard: guardTelemetry(guard),
+      }),
+    };
+  });
+}
+
+/**
+ * Resolve primary or sibling Access note + `header_via` for `probe request`.
+ * @param {ProbeDeps} deps
+ * @param {string | undefined} root
+ * @param {ExecutionSession} session
+ * @param {string} href
+ * @param {boolean} isPrimary
+ * @param {Record<string, string>} reqHeaders
+ * @returns {{ credential: ResolvedHeaderCredential | null, primaryHeader?: string, refusal?: { code: string, hint: string, data?: Record<string, unknown> } }}
+ */
+function resolveRequestHeader(deps, root, session, href, isPrimary, reqHeaders) {
+  if (!root) return { credential: null };
+  const notes = deps.readAccessNotes(root);
+  if (isPrimary) {
+    const note = session.acc ? notes.find((n) => n.key === session.acc) ?? null : null;
+    const primaryHeader = headerCredential(note)?.header;
+    if (!session.header && note?.header_via === undefined) return { credential: null, ...(primaryHeader && { primaryHeader }) };
+    if (session.header && (!note || note.header_via === undefined)) {
+      return {
+        credential: null,
+        refusal: { code: "probe_login_required", hint: "Session header note is missing or lacks `header_via`." },
+      };
+    }
+    const header = deps.readHeaderCredential(root, note, { verifyIgnored: false });
+    if (header.refusal) {
+      return {
+        credential: null,
+        refusal: {
+          code: "probe_login_required",
+          hint: "Role header credential could not be resolved; verify it with `/qa-access`.",
+          data: headerRefusalFacts(header.refusal, session.acc ? { access: session.acc } : {}),
+        },
+      };
+    }
+    return { credential: header.credential ?? null, ...(primaryHeader && { primaryHeader }) };
+  }
+
+  const roleArg = session.role === "-" ? null : session.role;
+  const sibNote = deps.matchAccessNotes([`url:${href}`], notes, { role: roleArg })[`url:${href}`];
+  if (!sibNote) return { credential: null };
+  const sibHeaderName = headerCredential(sibNote)?.header
+    ?? (isMap(sibNote.identifiers) && typeof sibNote.identifiers.header === "string" && sibNote.identifiers.header.trim()
+      ? sibNote.identifiers.header.trim()
+      : undefined);
+  if (sibHeaderName && Object.hasOwn(reqHeaders, sibHeaderName.toLowerCase())) {
+    return {
+      credential: null,
+      refusal: {
+        code: "invalid_request",
+        hint: `The \`${sibHeaderName.toLowerCase()}\` header is managed by the sibling Access note, never passed directly.`,
+      },
+    };
+  }
+  if (sibNote.header_via === undefined) return { credential: null };
+  const sibHeader = deps.readHeaderCredential(root, sibNote, { verifyIgnored: false });
+  if (sibHeader.refusal) {
+    return {
+      credential: null,
+      refusal: {
+        code: "probe_login_required",
+        hint: `Sibling header credential for \`${sibNote.key}\` could not be resolved; configure it with \`/qa-access\`.`,
+        data: headerRefusalFacts(sibHeader.refusal, { access: sibNote.key }),
+      },
+    };
+  }
+  return { credential: sibHeader.credential ?? null };
+}
+
+/**
+ * `probe request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>`
+ * @param {ProbeDeps} deps
+ * @param {string[]} positionals
+ * @param {V2Context} ctx
+ * @returns {Promise<V2Result>}
+ */
+async function runRequest(deps, [rawMethod, rawUrl], ctx) {
+  const { runDir, execDir } = requireProbeDir(ctx, "request");
+  const platformContext = platformOf(deps, ctx);
+  return deps.withExecutionLock(execDir, async () => {
+    let admitted;
+    try {
+      admitted = deps.admitGuardAction(execDir);
+    } catch (err) {
+      if (isGuardUnreadable(err)) {
+        return refuse("guard_unreadable", err.message, { file: err.file, reason: err.reason });
+      }
+      throw err;
+    }
+    if (!admitted.ok) return mapDeniedAction(admitted, runDir);
+
+    const { guard, used: n } = admitted;
+    const session = guard.sessions[0];
+    const root = guard.root ?? ctx.root;
+    deps.sweepStaleRequestFiles(execDir, join(dirname(dirname(execDir)), "auth"));
+    const { knownSecrets, headerNames } = probeSecrets(deps, root);
+    const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
+    const method = rawMethod.toUpperCase();
+
+    /**
+     * @param {string} code
+     * @param {string} hint
+     * @param {Record<string, unknown>} [data]
+     * @param {readonly string[]} [logged]
+     * @returns {V2Result}
+     */
+    const refused = (code, hint, data = {}, logged = READ_ONLY_METHODS.has(method) ? [method] : []) => {
+      guard.log.push(safe({ n, role: session.role, cmd: "request", args: logged, status: /** @type {const} */ ("refused"), code }));
+      deps.writeGuard(execDir, guard);
+      return safe(refuse(code, hint, data, { guard, extra: { dir: runDir } }));
+    };
+
+    if (!READ_ONLY_METHODS.has(method)) {
+      return refused("read_only_method_forbidden", `Read-only probe allows only GET, HEAD, or OPTIONS (received ${method}).`, { method }, [method]);
+    }
+
+    /** @type {string[]} */
+    const words = [method, rawUrl];
+    const queries = Array.isArray(ctx.options.query)
+      ? ctx.options.query
+      : typeof ctx.options.query === "string"
+        ? [ctx.options.query]
+        : [];
+    for (const q of queries) words.push("--query", q);
+    const headersOpt = Array.isArray(ctx.options.header)
+      ? ctx.options.header
+      : typeof ctx.options.header === "string"
+        ? [ctx.options.header]
+        : [];
+    for (const h of headersOpt) words.push("--header", h);
+
+    const allowedOrigins = guard.allowed_origins ?? [];
+    const primaryNote = session.acc && root ? deps.readAccessNotes(root).find((item) => item.key === session.acc) ?? null : null;
+    const parsed = parseTesterRequest(words, {
+      origin: guard.origin,
+      allowedOrigins,
+      header: headerCredential(primaryNote)?.header,
+    });
+    if (!parsed.ok) {
+      const logged = parsed.method && parsed.url ? [parsed.method, parsed.url] : [method];
+      return refused("invalid_request", parsed.error, { reason: parsed.code }, logged);
+    }
+
+    const logged = [parsed.method, parsed.url];
+    const reqOrigin = new URL(parsed.href).origin;
+    const isPrimary = reqOrigin === guard.origin;
+    if (!isPrimary && !allowedOrigins.includes(reqOrigin)) {
+      return refused("off_target_url", `Request origin \`${reqOrigin}\` is outside the target and configured sibling targets.`, { origin: guard.origin }, [parsed.method, reqOrigin]);
+    }
+
+    const resolvedHeader = resolveRequestHeader(deps, root, session, parsed.href, isPrimary, parsed.headers);
+    if (resolvedHeader.refusal) {
+      return refused(resolvedHeader.refusal.code, resolvedHeader.refusal.hint, resolvedHeader.refusal.data ?? {}, logged);
+    }
+
+    const useFetch = !isPrimary || session.kind === "header-only";
+    const ran = await deps.requestTransport({
+      execDir,
+      session,
+      request: parsed,
+      credential: resolvedHeader.credential,
+      useFetch,
+      readOnly: true,
+      knownSecrets,
+      headerNames,
+      env: ctx.env,
+      platformContext,
+    });
+
+    if (ran.missing) return refused("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI }, logged);
+    if (ran.refused) return refused("refused_playwright_cli", ran.refusal?.message ?? "playwright-cli was refused.", { ...(ran.refusal && { check: ran.refusal.code, ...platformRefusalFacts(ran.refusal) }) }, logged);
+    if (ran.error === "read_only_method_forbidden") return refused("read_only_method_forbidden", "Read-only probe allows only GET, HEAD, or OPTIONS.", { method: parsed.method }, logged);
+    if (ran.error === "read_only_body_forbidden") return refused("read_only_body_forbidden", "Read-only probe forbids request bodies.", { method: parsed.method }, logged);
+
+    const got = ran.error
+      ? { error: errorLine(ran.error, knownSecrets, headerNames) }
+      : ran.result
+        ? responseOf(ran.result, { href: parsed.href, origin: guard.origin, allowedOrigins, knownSecrets, headerNames })
+        : { error: "the request returned no result" };
+
+    const shown = safe({ method: parsed.method, url: parsed.url });
+    if (got.error !== undefined) {
+      const probe = useFetch || guard.modal ? undefined : observe(execDir, session.name, "", ctx.env, platformContext, knownSecrets, headerNames);
+      if (probe && pageGone(probe)) guard.stopped = "connection-lost";
+      guard.log.push(safe({ n, role: session.role, cmd: "request", args: logged, status: /** @type {const} */ ("error") }));
+      deps.writeGuard(execDir, guard);
+      return {
+        exit: 0,
+        json: safe({
+          mode: "probe",
+          ok: false,
+          dir: runDir,
+          ...shown,
+          error: got.error,
+          guard: guardTelemetry(guard),
+        }),
+      };
+    }
+
+    const headers = /** @type {Record<string, string>} */ (scrubJsonValue(got.headers, knownSecrets, headerNames));
+    const body = typeof got.body === "string" ? scrubText(got.body, knownSecrets, headerNames) : scrubJsonValue(got.body, knownSecrets, headerNames);
+    const inline = inlineBody(body);
+    let bodyFile;
+    try {
+      mkdirSync(join(execDir, "responses"), { recursive: true });
+      bodyFile = join(realpathSync(execDir), "responses", `${n}.json`);
+      /** @type {ProbeResponseFile} */
+      const artifact = { status: got.status, headers, body };
+      writeFileSync(bodyFile, `${JSON.stringify(artifact, null, 2)}\n`);
+    } catch {
+      guard.log.push(safe({ n, role: session.role, cmd: "request", args: logged, status: /** @type {const} */ ("error") }));
+      deps.writeGuard(execDir, guard);
+      return {
+        exit: 0,
+        json: safe({
+          mode: "probe",
+          ok: false,
+          dir: runDir,
+          ...shown,
+          error: WRITE_FAILED,
+          guard: guardTelemetry(guard),
+        }),
+      };
+    }
+
+    guard.log.push(safe({ n, role: session.role, cmd: "request", args: logged, status: /** @type {const} */ ("ok"), http_status: got.status }));
+    deps.writeGuard(execDir, guard);
+    return {
+      exit: 0,
+      json: safe({
+        mode: "probe",
+        ok: true,
+        dir: runDir,
+        ...shown,
+        status: got.status,
+        headers,
+        body: inline.body,
+        body_file: bodyFile,
+        ...((inline.trimmed || got.cut) && { truncated: true }),
+        guard: guardTelemetry(guard),
+      }),
+    };
+  });
+}
+
+/**
+ * `probe close --dir <run-dir>`
+ * @param {ProbeDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runClose(deps, ctx) {
+  const { runDir, execDir } = requireProbeDir(ctx, "close");
+  const platformContext = platformOf(deps, ctx);
+  return deps.withExecutionLock(execDir, () => {
+    let guard;
+    try {
+      guard = deps.readGuard(execDir);
+    } catch (err) {
+      if (isGuardUnreadable(err)) {
+        return refuse("guard_unreadable", err.message, { file: err.file, reason: err.reason });
+      }
+      throw err;
+    }
+    if (!guard) {
+      return refuse("not_open", "No open probe session exists in this run dir.", { dir: runDir });
+    }
+    const { knownSecrets, headerNames } = probeSecrets(deps, guard.root ?? ctx.root);
+    if (!guard.closed) {
+      for (const s of guard.sessions) {
+        if (s.kind === "header-only") continue;
+        deps.closeBrowserSession(execDir, s.name, ctx.env, platformContext, knownSecrets, headerNames);
+      }
+      deps.sweepStaleRequestFiles(execDir, join(runDir, "auth"));
+      guard.closed = true;
+      deps.writeGuard(execDir, guard);
+    }
+    return {
+      exit: 0,
+      json: {
+        mode: "probe",
+        ok: true,
+        dir: runDir,
+        guard: guardTelemetry(guard),
+      },
+    };
+  });
+}
+
+/**
+ * The `probe` mode for `qa.mjs` (`open`, `do`, `request`, `close`).
+ * @param {ProbeDeps} [deps]
+ * @returns {V2Mode}
+ */
+export function probeMode(deps = PROBE_DEFAULT_DEPS) {
+  return {
+    usage: "probe <open <url> [--role <name>] [--dir <run-dir>] | do <command> [<arg>...] --dir <run-dir> | request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir> | close --dir <run-dir>>",
+    actions: {
+      open: {
+        usage: "probe open <url> [--role <name>] [--dir <run-dir>]",
+        options: { role: "value", dir: "value" },
+        positionals: { min: 1, max: 1 },
+        run: (args, ctx) => runOpen(deps, args, ctx),
+      },
+      do: {
+        usage: "probe do <command> [<arg>...] --dir <run-dir>",
+        options: { dir: "value" },
+        tailOptions: ["dir", "root"],
+        positionals: { min: 1, max: Infinity },
+        run: (args, ctx) => runDo(deps, args, ctx),
+      },
+      request: {
+        usage: "probe request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>",
+        options: { dir: "value", query: "values", header: "values" },
+        positionals: { min: 2, max: 2 },
+        run: (args, ctx) => runRequest(deps, args, ctx),
+      },
+      close: {
+        usage: "probe close --dir <run-dir>",
+        options: { dir: "value" },
+        positionals: { min: 0, max: 0 },
+        run: (_args, ctx) => runClose(deps, ctx),
+      },
+    },
+  };
+}

@@ -10,7 +10,9 @@
 //   - a Blocked attempt with no pass/fail mix makes the result Blocked;
 //   - a runner-level reason (`runner-error`, `no-result`) Blocks the whole Automation.
 import { scrubPageText } from "./credentials.mjs";
-import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./schema.mjs";
+import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./runners/descriptors.mjs";
+
+/** @import { KnownSecretInput } from "./credentials.mjs" */
 
 /**
  * @typedef {"no-command" | "runner-error" | "no-result" | "skipped" | "not-run"} AutomationBlockedReason
@@ -66,10 +68,11 @@ import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./schema.
 // `check-file` refuses it. One line, with each backslash shown as `/`.
 /**
  * @param {unknown} text
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
  * @returns {string}
  */
-function diagnostic(text) {
-  const swept = scrubPageText(text).split("\n").join(" ");
+function diagnostic(text, knownSecrets = []) {
+  const swept = scrubPageText(text, knownSecrets).split("\n").join(" ");
   const safe = swept.replaceAll("\\", "/").replace(/[\r\n]+/g, " ").trim();
   return safe.length > AUTOMATION_DIAGNOSTIC_CAP ? `${safe.slice(0, AUTOMATION_DIAGNOSTIC_CAP - 1).trimEnd()}…` : safe;
 }
@@ -112,9 +115,10 @@ export function attemptRules(instances) {
  * @param {RunnerResult} parsed
  * @param {string} selector
  * @param {boolean} ownTarget
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
  * @returns {AutomationResult}
  */
-export function automationResult(selection, parsed, selector, ownTarget) {
+export function automationResult(selection, parsed, selector, ownTarget, knownSecrets = []) {
   const instances = Object.entries(parsed.instances);
   const { attempts, mixed, blocked, everyFailed } = attemptRules(parsed.instances);
   const runnerReason = parsed.reason ?? (instances.length ? undefined : "no-result");
@@ -144,7 +148,7 @@ export function automationResult(selection, parsed, selector, ownTarget) {
     result,
     ...(reason && { reason }),
     attempts,
-    diagnostics: details.map(diagnostic).filter(Boolean).slice(0, AUTOMATION_DIAGNOSTICS_MAX),
+    diagnostics: details.map((detail) => diagnostic(detail, knownSecrets)).filter(Boolean).slice(0, AUTOMATION_DIAGNOSTICS_MAX),
     ...(ownTarget && { target: "own" }),
   };
 }

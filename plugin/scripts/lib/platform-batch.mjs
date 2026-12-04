@@ -9,7 +9,7 @@
 // also owns the launcher's default choice, because "the project's wrapper" is a different file per
 // platform (`gradlew` there, `gradlew.bat` here) and both halves must agree.
 import { existsSync as fsExistsSync } from "node:fs";
-import { join, win32 } from "node:path";
+import { posix, win32 } from "node:path";
 import {
   BATCH_EXTENSIONS,
   EXE_EXTENSION,
@@ -324,7 +324,7 @@ function resolveLauncherOnPath(name, { env, fs, probe, source }) {
 export function defaultBatchLauncher(tool, cwd, { platform = process.platform, fs } = {}) {
   const wrapper = tool === "gradle" ? "gradlew" : "mvnw";
   const command = tool === "gradle" ? "gradle" : "mvn";
-  if (platform !== "win32") return (fs?.existsSync ?? fsExistsSync)(join(cwd, wrapper)) ? `./${wrapper}` : command;
+  if (platform !== "win32") return (fs?.existsSync ?? fsExistsSync)(posix.join(cwd, wrapper)) ? `./${wrapper}` : command;
   const winFs = mergePlatformFs(fs);
   const candidates = tool === "gradle" ? ["gradlew.bat", "gradlew.cmd"] : ["mvnw.cmd", "mvnw.bat"];
   const found = candidates.find((candidate) => isRegularFile(winFs, win32.join(cwd, candidate)));

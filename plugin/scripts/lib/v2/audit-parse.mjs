@@ -1,0 +1,863 @@
+// @ts-check
+// Pure `.qa/audits/<TASK-ID>.md` parser and canonical serializer (Wave 3a).
+// Reuses `dialect.mjs:parseYaml`, `render.mjs:quote`, `markdown.mjs:splitFile`, and
+// `parse.mjs:normalizeText`. No I/O.
+import { LINE_BREAK, parseYaml } from "../dialect.mjs";
+import { splitFile } from "../markdown.mjs";
+import { quote } from "../render.mjs";
+import { normalizeText } from "./parse.mjs";
+import { toPosix } from "./schema.mjs";
+import {
+  ALL_FRONTMATTER_KEYS,
+  AUDIT_SECTIONS,
+  FINDING_ID,
+  FINDING_LABELS,
+  FINDING_PREFIXES,
+  NULLABLE_SCALAR_KEYS,
+  OPTIONAL_LIST_KEYS,
+  REQUIRED_KEYS,
+  isFindingPrefix,
+  isValidAuditStatus,
+  isValidFindingToken,
+  isValidImplicateTarget,
+  isValidTaskId,
+} from "./audit-schema.mjs";
+
+/** @import { AuditRefusal, AuditSection, AuditStatus, FindingPrefix } from "./audit-schema.mjs" */
+
+/**
+ * Derived open risk counts (total and per finding prefix).
+ * @typedef {{
+ *   total: number,
+ *   C: number,
+ *   G: number,
+ *   W: number,
+ *   Q: number,
+ * }} AuditSummary
+ */
+
+/**
+ * One structured finding parsed from `## Findings`.
+ * @typedef {{
+ *   id: string,
+ *   prefix: FindingPrefix,
+ *   number: number,
+ *   label: string,
+ *   status: string,
+ *   summary: string,
+ *   implicates: string[],
+ *   body: string,
+ *   line: number,
+ * }} AuditFinding
+ */
+
+/**
+ * Input shape accepted by `renderAudit` when constructing findings programmatically.
+ * @typedef {{
+ *   id: string,
+ *   prefix?: FindingPrefix,
+ *   number?: number,
+ *   label?: string,
+ *   status: string,
+ *   summary: string,
+ *   implicates?: readonly string[],
+ *   body?: string,
+ *   line?: number,
+ * }} AuditFindingInput
+ */
+
+/**
+ * Parsed `.qa/audits/<TASK-ID>.md` document.
+ * @typedef {{
+ *   task_id: string,
+ *   status: AuditStatus,
+ *   head_sha: string | null,
+ *   ticket_updated_at: string | null,
+ *   features_touched: string[],
+ *   rules_touched: string[],
+ *   code_touched: string[],
+ *   input_digests: string[],
+ *   findings: AuditFinding[],
+ *   observed_facts: string[],
+ *   decisions: string[],
+ *   open_risks: AuditSummary,
+ * }} AuditDoc
+ */
+
+/**
+ * Input shape accepted by `renderAudit`.
+ * @typedef {{
+ *   task_id: string,
+ *   status: AuditStatus,
+ *   head_sha: string | null,
+ *   ticket_updated_at?: string | null,
+ *   features_touched?: readonly string[],
+ *   rules_touched?: readonly string[],
+ *   code_touched?: readonly string[],
+ *   input_digests: readonly string[],
+ *   findings?: readonly AuditFindingInput[],
+ *   observed_facts?: readonly string[],
+ *   decisions?: readonly string[],
+ * }} AuditDocInput
+ */
+
+/**
+ * Result of `parseAudit`.
+ * @typedef {{ ok: true, doc: AuditDoc } | { ok: false, refusal: AuditRefusal }} ParseAuditResult
+ */
+
+/**
+ * Result of `renderAudit`.
+ * @typedef {{ ok: true, text: string } | { ok: false, refusal: AuditRefusal }} RenderAuditResult
+ */
+
+const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
+const FINDING_HEADING = /^([CGWQ])-(\d{2,})\s+\(([^)]+)\)\s+\[([^\]]+)\](?:\s+(.*))?$/;
+const IMPLICATES_LINE = /^Implicates:(.*)$/;
+
+/**
+ * Derives `open_risks` counts (`total` and per prefix) mechanically from findings.
+ * Only `[open]` findings count toward `open_risks`.
+ * @param {readonly { prefix: FindingPrefix, status: string }[]} findings
+ * @returns {AuditSummary}
+ */
+export function deriveOpenRisks(findings) {
+  /** @type {AuditSummary} */
+  const summary = { total: 0, C: 0, G: 0, W: 0, Q: 0 };
+  for (const f of findings) {
+    if (f.status === "open" && isFindingPrefix(f.prefix)) {
+      summary[f.prefix]++;
+      summary.total++;
+    }
+  }
+  return summary;
+}
+
+/**
+ * Computes the next monotonic finding ID for `prefix` (`max(existing) + 1`, never recycled).
+ * @param {readonly { prefix: FindingPrefix, number: number }[]} findings
+ * @param {FindingPrefix} prefix
+ * @returns {string}
+ */
+export function nextFindingId(findings, prefix) {
+  let max = 0;
+  for (const f of findings) {
+    if (f.prefix === prefix && f.number > max) max = f.number;
+  }
+  return `${prefix}-${String(max + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Normalizes a `code_touched` path to POSIX slashes and strips repeated leading `./` prefixes.
+ * @param {string} rawPath
+ * @returns {string}
+ */
+export function normalizeTouchedCodePath(rawPath) {
+  return toPosix(rawPath).replace(/^(?:\.\/)+/, "");
+}
+
+/**
+ * Parses and validates an `.qa/audits/<TASK-ID>.md` document.
+ * @param {string} text
+ * @param {{ allowArchived?: boolean }} [options]
+ * @returns {ParseAuditResult}
+ */
+export function parseAudit(text, options = { allowArchived: false }) {
+  if (typeof text !== "string") {
+    return fail("audit_invalid_frontmatter", "Audit file contents must be a string.");
+  }
+  const normalized = normalizeText(text);
+  const lines = normalized.split("\n");
+  const split = splitFile(normalized);
+
+  if (split.errors.some((e) => e.code === "conflict_marker")) {
+    return fail("audit_invalid_frontmatter", "Resolve git conflict markers before reading the audit file.");
+  }
+  if (!split.frontmatter) {
+    return fail("audit_invalid_frontmatter", "Audit file must start with a closed `---` YAML frontmatter block.", { line: 1 });
+  }
+
+  const parsedYaml = parseYaml(split.frontmatter.text, split.frontmatter.firstLine);
+  if (parsedYaml.errors.length > 0) {
+    const err = parsedYaml.errors[0];
+    return fail("audit_invalid_frontmatter", `Invalid audit frontmatter: ${err.message}`, { line: err.line });
+  }
+
+  const fm = validateFrontmatter(parsedYaml.data, parsedYaml.keyLines, options);
+  if ("refusal" in fm) return { ok: false, refusal: fm.refusal };
+
+  const bodyResult = parseBody(lines, split.frontmatter.endLine, split.elements);
+  if ("refusal" in bodyResult) return { ok: false, refusal: bodyResult.refusal };
+
+  const open_risks = deriveOpenRisks(bodyResult.findings);
+  return {
+    ok: true,
+    doc: {
+      ...fm.frontmatter,
+      ...bodyResult,
+      open_risks,
+    },
+  };
+}
+
+/**
+ * Validates and renders an audit document into canonical YAML frontmatter and fixed body sections.
+ * @param {AuditDocInput} doc
+ * @returns {RenderAuditResult}
+ */
+export function renderAudit(doc) {
+  if (!doc || typeof doc !== "object") {
+    return fail("audit_invalid_frontmatter", "Audit document must be an object.");
+  }
+
+  const fmRes = renderFrontmatter(doc);
+  if ("refusal" in fmRes) return { ok: false, refusal: fmRes.refusal };
+
+  const findingsRes = validateAndNormalizeFindings(doc.findings ?? []);
+  if ("refusal" in findingsRes) return { ok: false, refusal: findingsRes.refusal };
+
+  const factsRes = normalizeListSection(doc.observed_facts ?? [], "observed_facts");
+  if ("refusal" in factsRes) return { ok: false, refusal: factsRes.refusal };
+
+  const decisionsRes = normalizeListSection(doc.decisions ?? [], "decisions");
+  if ("refusal" in decisionsRes) return { ok: false, refusal: decisionsRes.refusal };
+
+  /** @type {string[]} */
+  const parts = [fmRes.text, "", "## Findings"];
+  for (const f of findingsRes.findings) {
+    parts.push("", `### ${f.id} (${f.label}) [${f.status}] ${f.summary}`);
+    if (f.implicates.length > 0) {
+      parts.push(`Implicates: ${f.implicates.join(", ")}`);
+    }
+    if (f.body.length > 0) {
+      parts.push("", f.body);
+    }
+  }
+
+  parts.push("", "## Observed Facts");
+  if (factsRes.items.length > 0) {
+    parts.push("");
+    for (const fact of factsRes.items) parts.push(`- ${fact}`);
+  }
+
+  parts.push("", "## Decisions");
+  if (decisionsRes.items.length > 0) {
+    parts.push("");
+    for (const decision of decisionsRes.items) parts.push(`- ${decision}`);
+  }
+
+  return { ok: true, text: `${parts.join("\n")}\n` };
+}
+
+/**
+ * @param {Record<string, unknown>} data
+ * @param {Record<string, number>} keyLines
+ * @param {{ allowArchived?: boolean }} [options]
+ * @returns {{ frontmatter: { task_id: string, status: AuditStatus, head_sha: string | null, ticket_updated_at: string | null, features_touched: string[], rules_touched: string[], code_touched: string[], input_digests: string[] } } | { refusal: AuditRefusal }}
+ */
+function validateFrontmatter(data, keyLines, options = { allowArchived: false }) {
+  for (const key of Object.keys(data)) {
+    if (!ALL_FRONTMATTER_KEYS.includes(key)) {
+      return {
+        refusal: makeRefusal("audit_invalid_frontmatter", `Unexpected frontmatter key \`${key}\`.`, {
+          field: key,
+          line: keyLines[key] ?? 2,
+        }),
+      };
+    }
+  }
+  for (const key of REQUIRED_KEYS) {
+    if (!Object.hasOwn(data, key)) {
+      return { refusal: makeRefusal("audit_invalid_frontmatter", `Missing required frontmatter key \`${key}\`.`, { field: key }) };
+    }
+  }
+
+  const taskId = data.task_id;
+  if (typeof taskId !== "string" || !isValidTaskId(taskId)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", "`task_id` must be a quoted string matching TASK_ID.", {
+        field: "task_id",
+        value: taskId,
+        line: keyLines.task_id ?? 2,
+      }),
+    };
+  }
+
+  const status = data.status;
+  if (status === "archived" && options.allowArchived !== true) {
+    return {
+      refusal: makeRefusal("audit_archived_immutable", "Archived audit files (`status: \"archived\"`) are immutable and cannot be loaded as active audits.", {
+        field: "status",
+        value: status,
+        line: keyLines.status ?? 2,
+      }),
+    };
+  }
+  if (!isValidAuditStatus(status)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", "`status` must be `open`, `clean`, `settled`, or `archived`.", {
+        field: "status",
+        value: status,
+        line: keyLines.status ?? 2,
+      }),
+    };
+  }
+
+  const headSha = data.head_sha;
+  if (headSha !== null && (typeof headSha !== "string" || headSha.length === 0)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", "`head_sha` must be a non-empty string or `null`.", {
+        field: "head_sha",
+        line: keyLines.head_sha ?? 2,
+      }),
+    };
+  }
+
+  const ticketUpdatedAt = Object.hasOwn(data, "ticket_updated_at") ? data.ticket_updated_at : null;
+  if (ticketUpdatedAt !== null && (typeof ticketUpdatedAt !== "string" || ticketUpdatedAt.length === 0)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", "`ticket_updated_at` must be a non-empty string or `null`.", {
+        field: "ticket_updated_at",
+        line: keyLines.ticket_updated_at ?? 2,
+      }),
+    };
+  }
+
+  const inputDigests = validateStringList(data.input_digests, "input_digests", keyLines.input_digests);
+  if ("refusal" in inputDigests) return inputDigests;
+
+  const featuresTouched = Object.hasOwn(data, "features_touched")
+    ? validateStringList(data.features_touched, "features_touched", keyLines.features_touched)
+    : { items: [] };
+  if ("refusal" in featuresTouched) return featuresTouched;
+
+  const rulesTouched = Object.hasOwn(data, "rules_touched")
+    ? validateStringList(data.rules_touched, "rules_touched", keyLines.rules_touched)
+    : { items: [] };
+  if ("refusal" in rulesTouched) return rulesTouched;
+
+  const codeTouched = Object.hasOwn(data, "code_touched")
+    ? validateStringList(data.code_touched, "code_touched", keyLines.code_touched)
+    : { items: [] };
+  if ("refusal" in codeTouched) return codeTouched;
+
+  return {
+    frontmatter: {
+      task_id: taskId,
+      status,
+      head_sha: headSha,
+      ticket_updated_at: ticketUpdatedAt,
+      features_touched: featuresTouched.items,
+      rules_touched: rulesTouched.items,
+      code_touched: codeTouched.items,
+      input_digests: inputDigests.items,
+    },
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @param {string} field
+ * @param {number | undefined} line
+ * @returns {{ items: string[] } | { refusal: AuditRefusal }}
+ */
+function validateStringList(value, field, line) {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.length > 0)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", `\`${field}\` must be a list of non-empty strings.`, {
+        field,
+        ...(line !== undefined && { line }),
+      }),
+    };
+  }
+  return { items: [...value] };
+}
+
+/**
+ * @param {readonly string[]} lines
+ * @param {number} bodyStartLine 1-based line of closing `---`
+ * @param {readonly import("../markdown.mjs").MarkdownElement[]} elements
+ * @returns {{ findings: AuditFinding[], observed_facts: string[], decisions: string[] } | { refusal: AuditRefusal }}
+ */
+function parseBody(lines, bodyStartLine, elements) {
+  /** @type {Array<{ section: AuditSection, headingLine: number, contentStartIdx: number, endIdx: number }>} */
+  const sections = [];
+  /** @type {Set<AuditSection>} */
+  const seenSections = new Set();
+  /** @type {import("../markdown.mjs").MarkdownHeadingElement[]} */
+  const findingHeadings = [];
+
+  for (const el of elements) {
+    if (el.kind !== "heading") continue;
+    if (el.level === 1) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", "Level-1 `#` headings are not allowed in audit files.", { line: el.line }),
+      };
+    }
+    if (el.level === 2) {
+      if (!isAuditSection(el.text)) {
+        return {
+          refusal: makeRefusal("audit_invalid_finding", `Section \`## ${el.text}\` is not allowed in audit files.`, {
+            section: el.text,
+            line: el.line,
+          }),
+        };
+      }
+      if (seenSections.has(el.text)) {
+        return {
+          refusal: makeRefusal("audit_invalid_finding", `Duplicate section \`## ${el.text}\`.`, {
+            section: el.text,
+            line: el.line,
+          }),
+        };
+      }
+      seenSections.add(el.text);
+      if (sections.length > 0) sections[sections.length - 1].endIdx = el.line - 1;
+      sections.push({ section: el.text, headingLine: el.line, contentStartIdx: el.line, endIdx: lines.length });
+      continue;
+    }
+    if (el.level === 3) {
+      const currentSection = sections.length > 0 ? sections[sections.length - 1].section : null;
+      if (currentSection !== "Findings") {
+        return {
+          refusal: makeRefusal("audit_invalid_finding", "`###` headings are only allowed inside `## Findings`.", { line: el.line }),
+        };
+      }
+      findingHeadings.push(el);
+    }
+  }
+
+  const preambleEnd = sections.length > 0 ? sections[0].headingLine - 1 : lines.length;
+  for (let i = bodyStartLine; i < preambleEnd; i++) {
+    if (lines[i].trim() !== "") {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", "Body content before the first `##` section is not allowed.", { line: i + 1 }),
+      };
+    }
+  }
+
+  /** @type {AuditFinding[]} */
+  let findings = [];
+  /** @type {string[]} */
+  let observed_facts = [];
+  /** @type {string[]} */
+  let decisions = [];
+
+  for (const sec of sections) {
+    if (sec.section === "Findings") {
+      const parsedFindings = parseFindingsSection(lines, sec.contentStartIdx, sec.endIdx, findingHeadings);
+      if ("refusal" in parsedFindings) return parsedFindings;
+      findings = parsedFindings.findings;
+    } else if (sec.section === "Observed Facts") {
+      observed_facts = parseBulletLines(lines, sec.contentStartIdx, sec.endIdx);
+    } else if (sec.section === "Decisions") {
+      decisions = parseBulletLines(lines, sec.contentStartIdx, sec.endIdx);
+    }
+  }
+
+  return { findings, observed_facts, decisions };
+}
+
+/**
+ * @param {readonly string[]} lines
+ * @param {number} sectionStartIdx
+ * @param {number} sectionEndIdx
+ * @param {readonly import("../markdown.mjs").MarkdownHeadingElement[]} headings
+ * @returns {{ findings: AuditFinding[] } | { refusal: AuditRefusal }}
+ */
+function parseFindingsSection(lines, sectionStartIdx, sectionEndIdx, headings) {
+  const firstHeadingIdx = headings.length > 0 ? headings[0].line - 1 : sectionEndIdx;
+  for (let i = sectionStartIdx; i < firstHeadingIdx; i++) {
+    if (lines[i].trim() !== "") {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", "Prose before the first finding heading in `## Findings` is not allowed.", { line: i + 1 }),
+      };
+    }
+  }
+
+  /** @type {AuditFinding[]} */
+  const findings = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  /** @type {Record<FindingPrefix, number>} */
+  const lastNumber = { C: 0, G: 0, W: 0, Q: 0 };
+
+  for (let idx = 0; idx < headings.length; idx++) {
+    const el = headings[idx];
+    const endIdx = idx + 1 < headings.length ? headings[idx + 1].line - 1 : sectionEndIdx;
+    const match = el.text.match(FINDING_HEADING);
+    if (!match) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Malformed finding heading: \`${el.text}\`.`, { line: el.line }),
+      };
+    }
+    const prefix = match[1];
+    if (!isFindingPrefix(prefix)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Unknown finding prefix \`${prefix}\`.`, { line: el.line }),
+      };
+    }
+    const num = Number(match[2]);
+    if (!Number.isInteger(num) || num < 1) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Finding number must be >= 01 in \`${prefix}-${match[2]}\`.`, { line: el.line }),
+      };
+    }
+    const id = `${prefix}-${match[2]}`;
+    const label = match[3];
+    if (FINDING_LABELS[prefix] !== label) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Expected label \`(${FINDING_LABELS[prefix]})\` for \`${id}\`.`, {
+          id,
+          label,
+          line: el.line,
+        }),
+      };
+    }
+    const token = match[4];
+    const summary = (match[5] ?? "").trim();
+    if (summary.length === 0) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Finding \`${id}\` must have a non-empty summary.`, { id, line: el.line }),
+      };
+    }
+    if (!isValidFindingToken(prefix, token)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Status token \`[${token}]\` is not allowed on \`${id}\`.`, {
+          id,
+          prefix,
+          token,
+          line: el.line,
+        }),
+      };
+    }
+    if (seenIds.has(id)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Duplicate finding ID \`${id}\`.`, { id, line: el.line }),
+      };
+    }
+    if (num <= lastNumber[prefix]) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Non-monotonic finding ID \`${id}\`: expected > ${lastNumber[prefix]}.`, {
+          id,
+          line: el.line,
+        }),
+      };
+    }
+    seenIds.add(id);
+    lastNumber[prefix] = num;
+
+    /** @type {string[]} */
+    let implicates = [];
+    let bodyFrom = el.line; // 0-based index of line immediately following `el.line` (1-based)
+    if (bodyFrom < endIdx) {
+      const impMatch = lines[bodyFrom].match(IMPLICATES_LINE);
+      if (impMatch) {
+        if (prefix !== "C") {
+          return {
+            refusal: makeRefusal("audit_invalid_finding", `\`Implicates:\` is only valid beneath \`### C-xx\` headings, not \`${id}\`.`, {
+              id,
+              line: bodyFrom + 1,
+            }),
+          };
+        }
+        const raw = impMatch[1].trim();
+        if (raw.length === 0) {
+          return {
+            refusal: makeRefusal("audit_invalid_finding", "`Implicates:` must list at least one `rule_<8>` or `feature:<slug>` target.", {
+              id,
+              line: bodyFrom + 1,
+            }),
+          };
+        }
+        const targets = raw.split(",").map((s) => s.trim());
+        if (targets.some((t) => !isValidImplicateTarget(t))) {
+          return {
+            refusal: makeRefusal("audit_invalid_finding", `Malformed \`Implicates:\` target on \`${id}\`.`, {
+              id,
+              line: bodyFrom + 1,
+            }),
+          };
+        }
+        implicates = [...new Set(targets)];
+        bodyFrom++;
+      }
+    }
+
+    const body = lines.slice(bodyFrom, endIdx).join("\n").trim();
+    findings.push({ id, prefix, number: num, label, status: token, summary, implicates, body, line: el.line });
+  }
+
+  return { findings };
+}
+
+/**
+ * @param {readonly string[]} lines
+ * @param {number} fromIdx
+ * @param {number} endIdx
+ * @returns {string[]}
+ */
+function parseBulletLines(lines, fromIdx, endIdx) {
+  /** @type {string[]} */
+  const items = [];
+  for (let i = fromIdx; i < endIdx; i++) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) continue;
+    items.push(trimmed.startsWith("- ") ? trimmed.slice(2).trim() : trimmed);
+  }
+  return items;
+}
+
+/**
+ * @param {AuditDocInput} doc
+ * @returns {{ text: string } | { refusal: AuditRefusal }}
+ */
+function renderFrontmatter(doc) {
+  if (!isValidTaskId(doc.task_id)) {
+    return { refusal: makeRefusal("invalid_task_id", "Invalid `task_id`.", { task_id: doc.task_id }) };
+  }
+  if (!isValidAuditStatus(doc.status)) {
+    return { refusal: makeRefusal("audit_invalid_frontmatter", "Invalid audit `status`.", { status: doc.status }) };
+  }
+  if (doc.head_sha !== null && (typeof doc.head_sha !== "string" || doc.head_sha.length === 0)) {
+    return { refusal: makeRefusal("audit_invalid_frontmatter", "`head_sha` must be a non-empty string or `null`.", { field: "head_sha" }) };
+  }
+  const ticketUpdatedAt = doc.ticket_updated_at ?? null;
+  if (ticketUpdatedAt !== null && (typeof ticketUpdatedAt !== "string" || ticketUpdatedAt.length === 0)) {
+    return { refusal: makeRefusal("audit_invalid_frontmatter", "`ticket_updated_at` must be a non-empty string or `null`.", { field: "ticket_updated_at" }) };
+  }
+
+  /** @type {Record<string, string | null | string[]>} */
+  const expected = {
+    task_id: doc.task_id,
+    status: doc.status,
+    head_sha: doc.head_sha,
+    ticket_updated_at: ticketUpdatedAt,
+    features_touched: [],
+    rules_touched: [],
+    code_touched: [],
+    input_digests: [],
+  };
+
+  for (const key of OPTIONAL_LIST_KEYS) {
+    const raw = doc[/** @type {"features_touched" | "rules_touched" | "code_touched"} */ (key)] ?? [];
+    if (!Array.isArray(raw) || !raw.every((item) => typeof item === "string" && item.length > 0)) {
+      return { refusal: makeRefusal("audit_invalid_frontmatter", `\`${key}\` must be an array of non-empty strings.`, { field: key }) };
+    }
+    expected[key] = [...raw];
+  }
+  if (!Array.isArray(doc.input_digests) || !doc.input_digests.every((item) => typeof item === "string" && item.length > 0)) {
+    return { refusal: makeRefusal("audit_invalid_frontmatter", "`input_digests` must be an array of non-empty strings.", { field: "input_digests" }) };
+  }
+  expected.input_digests = [...doc.input_digests];
+
+  /** @type {string[]} */
+  const yamlLines = [];
+  for (const key of [...REQUIRED_KEYS.slice(0, 3), ...NULLABLE_SCALAR_KEYS]) {
+    const val = /** @type {string | null} */ (expected[key]);
+    if (val === null) {
+      yamlLines.push(`${key}: null`);
+    } else {
+      if (hasControlOrBreak(val)) {
+        return { refusal: makeRefusal("audit_invalid_frontmatter", `\`${key}\` contains line breaks or control characters.`, { field: key }) };
+      }
+      yamlLines.push(`${key}: ${quote(val)}`);
+    }
+  }
+  for (const key of [...OPTIONAL_LIST_KEYS, "input_digests"]) {
+    const list = /** @type {string[]} */ (expected[key]);
+    if (list.length === 0) {
+      yamlLines.push(`${key}: []`);
+      continue;
+    }
+    yamlLines.push(`${key}:`);
+    for (const item of list) {
+      if (hasControlOrBreak(item)) {
+        return { refusal: makeRefusal("audit_invalid_frontmatter", `\`${key}\` item contains line breaks or control characters.`, { field: key }) };
+      }
+      yamlLines.push(`  - ${quote(item)}`);
+    }
+  }
+
+  const yamlText = yamlLines.join("\n");
+  const back = parseYaml(yamlText, 2);
+  if (back.errors.length > 0 || !frontmatterEquals(back.data, expected)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", "Audit frontmatter failed canonical YAML round-trip check."),
+    };
+  }
+  return { text: `---\n${yamlText}\n---` };
+}
+
+/**
+ * @param {readonly AuditFindingInput[]} inputs
+ * @returns {{ findings: AuditFinding[] } | { refusal: AuditRefusal }}
+ */
+function validateAndNormalizeFindings(inputs) {
+  if (!Array.isArray(inputs)) {
+    return { refusal: makeRefusal("audit_invalid_finding", "`findings` must be an array.") };
+  }
+  /** @type {AuditFinding[]} */
+  const findings = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  /** @type {Record<FindingPrefix, number>} */
+  const lastNumber = { C: 0, G: 0, W: 0, Q: 0 };
+
+  for (const item of inputs) {
+    const idMatch = typeof item.id === "string" ? item.id.match(FINDING_ID) : null;
+    if (!idMatch) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Invalid finding ID \`${String(item.id)}\`.`, { id: item.id }) };
+    }
+    const prefix = /** @type {FindingPrefix} */ (idMatch[1]);
+    if (item.prefix !== undefined && item.prefix !== prefix) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Finding prefix \`${item.prefix}\` disagrees with \`${item.id}\`.`, { id: item.id }) };
+    }
+    const num = Number(idMatch[2]);
+    if (!Number.isInteger(num) || num < 1) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Finding number must be >= 01 in \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (item.number !== undefined && item.number !== num) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Finding number \`${item.number}\` disagrees with \`${item.id}\`.`, { id: item.id }) };
+    }
+    const label = FINDING_LABELS[prefix];
+    if (item.label !== undefined && item.label !== label) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Finding label \`${item.label}\` disagrees with \`${label}\`.`, { id: item.id }) };
+    }
+    if (!isValidFindingToken(prefix, item.status)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Status token \`[${item.status}]\` is not allowed on \`${item.id}\`.`, {
+          id: item.id,
+          prefix,
+          token: item.status,
+        }),
+      };
+    }
+    if (typeof item.summary !== "string" || item.summary.trim().length === 0 || hasControlOrBreak(item.summary)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Finding \`${item.id}\` summary must be a non-empty single line.`, { id: item.id }),
+      };
+    }
+    if (seenIds.has(item.id)) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Duplicate finding ID \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (num <= lastNumber[prefix]) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Non-monotonic finding ID \`${item.id}\`.`, { id: item.id }) };
+    }
+    seenIds.add(item.id);
+    lastNumber[prefix] = num;
+
+    const rawImplicates = item.implicates ?? [];
+    if (!Array.isArray(rawImplicates)) {
+      return { refusal: makeRefusal("audit_invalid_finding", `\`implicates\` must be an array on \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (rawImplicates.length > 0 && prefix !== "C") {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `\`implicates\` is only allowed on \`C-xx\` findings, not \`${item.id}\`.`, { id: item.id }),
+      };
+    }
+    if (rawImplicates.some((t) => !isValidImplicateTarget(t))) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Malformed \`implicates\` target on \`${item.id}\`.`, { id: item.id }),
+      };
+    }
+
+    const body = item.body === undefined ? "" : normalizeText(item.body).trim();
+    findings.push({
+      id: item.id,
+      prefix,
+      number: num,
+      label,
+      status: item.status,
+      summary: item.summary.trim(),
+      implicates: [...new Set(rawImplicates)],
+      body,
+      line: item.line ?? 0,
+    });
+  }
+
+  return { findings };
+}
+
+/**
+ * @param {readonly string[]} rawItems
+ * @param {string} field
+ * @returns {{ items: string[] } | { refusal: AuditRefusal }}
+ */
+function normalizeListSection(rawItems, field) {
+  if (!Array.isArray(rawItems)) {
+    return { refusal: makeRefusal("audit_invalid_finding", `\`${field}\` must be an array of strings.`, { field }) };
+  }
+  /** @type {string[]} */
+  const items = [];
+  for (const item of rawItems) {
+    if (typeof item !== "string" || item.trim().length === 0 || hasControlOrBreak(item)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Each entry in \`${field}\` must be a non-empty single-line string.`, { field }),
+      };
+    }
+    items.push(item.trim());
+  }
+  return { items };
+}
+
+/**
+ * @param {string} s
+ * @returns {boolean}
+ */
+function hasControlOrBreak(s) {
+  return LINE_BREAK.test(s) || CONTROL_CHARS.test(s);
+}
+
+/**
+ * @param {Record<string, unknown>} actual
+ * @param {Record<string, string | null | string[]>} expected
+ * @returns {boolean}
+ */
+function frontmatterEquals(actual, expected) {
+  const actualKeys = Object.keys(actual);
+  const expectedKeys = Object.keys(expected);
+  if (actualKeys.length !== expectedKeys.length) return false;
+  for (const key of expectedKeys) {
+    if (!Object.hasOwn(actual, key)) return false;
+    const a = actual[key];
+    const e = expected[key];
+    if (Array.isArray(e)) {
+      if (!Array.isArray(a) || a.length !== e.length) return false;
+      for (let i = 0; i < e.length; i++) {
+        if (a[i] !== e[i]) return false;
+      }
+    } else if (a !== e) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is AuditSection}
+ */
+function isAuditSection(value) {
+  return typeof value === "string" && /** @type {readonly string[]} */ (AUDIT_SECTIONS).includes(value);
+}
+
+/**
+ * @param {string} code
+ * @param {string} hint
+ * @param {Record<string, unknown>} [extra]
+ * @returns {AuditRefusal}
+ */
+function makeRefusal(code, hint, extra = {}) {
+  return { code, ...extra, hint };
+}
+
+/**
+ * @param {string} code
+ * @param {string} hint
+ * @param {Record<string, unknown>} [extra]
+ * @returns {{ ok: false, refusal: AuditRefusal }}
+ */
+function fail(code, hint, extra = {}) {
+  return { ok: false, refusal: makeRefusal(code, hint, extra) };
+}

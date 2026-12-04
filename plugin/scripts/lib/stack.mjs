@@ -118,7 +118,7 @@ import { TS_PLAYWRIGHT } from "./stacks/ts-playwright.mjs";
  */
 
 /**
- * What a stack contributes to the code-evidence sample (`/qa-train codegen`). A prepared context is
+ * What a stack contributes to live codegen style sampling (`/qa-codegen`). A prepared context is
  * opaque to the sampler, which only passes it back: the stack resolves its own imports, annotations
  * and constructor calls to repository files and finds its own runner config.
  * @typedef {{

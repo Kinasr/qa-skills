@@ -1,0 +1,356 @@
+// @ts-check
+// Read-only `show` mode engine for `qa.mjs` (Wave 4 PR 1): inspects a single feature or whole
+// working graph (`rules`, `cases`, `uncovered_rules`, `lint_diagnostics`, `summary`) and, when
+// `--html` is set, writes a scrubbed zero-JS ADR-0032 HTML snapshot under `$TMPDIR/qa-skills/`.
+import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { scrubText } from "../credentials.mjs";
+import { resolveCommit, runGit } from "../git.mjs";
+import { repositoryOf } from "../git-tree-raw.mjs";
+import { loadKnownSecrets } from "../header-credential.mjs";
+import { byCodeUnit, inbound, lookup, outbound } from "./graph.mjs";
+import { loadWorkingGraph } from "./graph-index.mjs";
+import { lintGraph } from "./graph-lint.mjs";
+import { writeHtmlSnapshot } from "./html-snapshot.mjs";
+import { isValidFeatureSlug } from "./id-rules.mjs";
+import { renderShowHtml } from "./view-html.mjs";
+
+/** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { IndexDeps } from "./graph-index.mjs" */
+/** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { ShowViewModel, ViewMeta } from "./view-html.mjs" */
+
+/**
+ * Refusal codes owned by `show` mode.
+ * @type {readonly string[]}
+ */
+export const SHOW_REFUSAL_CODES = Object.freeze([
+  "feature_unknown",
+  "snapshot_failed",
+]);
+
+/**
+ * Structured refusal returned by `show` operations.
+ * @typedef {{ code: string, hint: string, [fact: string]: unknown }} ShowRefusal
+ */
+
+/**
+ * File-system dependencies for `showMode`.
+ * @typedef {IndexDeps & {
+ *   exists: (path: string) => boolean,
+ * }} ShowFsDeps
+ */
+
+/**
+ * Git metadata dependencies for `showMode` ADR-0032 provenance banners.
+ * @typedef {{
+ *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
+ *   resolveCommit: (repoDir: string, ref: string) => string | null,
+ *   runGit: (dir: string, args: readonly string[]) => { status: number | null, stdout: string, stderr: string },
+ * }} ShowGitDeps
+ */
+
+/**
+ * Secret loading and text scrubbing dependencies for `showMode`.
+ * @typedef {{
+ *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
+ *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
+ * }} ShowScrubDeps
+ */
+
+/**
+ * Snapshot writer dependency for `showMode`.
+ * @typedef {(input: { qaRoot: string, page: "show", key: string | null, scopeKey: string, html: string, env?: Record<string, string | undefined> }) => { ok: true, path: string } | { ok: false, refusal: ShowRefusal }} ShowSnapshotFn
+ */
+
+/**
+ * Injectable dependencies for `showMode`.
+ * @typedef {{
+ *   fs: ShowFsDeps,
+ *   git: ShowGitDeps,
+ *   now: () => Date,
+ *   scrub: ShowScrubDeps,
+ *   snapshot: ShowSnapshotFn,
+ *   loadWorkingGraph: typeof loadWorkingGraph,
+ * }} ShowDeps
+ */
+
+/** @type {ShowDeps} */
+export const SHOW_DEFAULT_DEPS = {
+  fs: {
+    exists: existsSync,
+    readFile: readFileSync,
+    readdir: readdirSync,
+  },
+  git: {
+    repositoryOf,
+    resolveCommit,
+    runGit,
+  },
+  now: () => new Date(),
+  scrub: {
+    loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
+    scrubText,
+  },
+  snapshot: writeHtmlSnapshot,
+  loadWorkingGraph,
+};
+
+/**
+ * Builds an exit-1 JSON refusal for `show` mode.
+ * @param {ShowRefusal} refusal
+ * @returns {V2Result}
+ */
+function refuse(refusal) {
+  return { exit: 1, json: { mode: "show", ok: false, refusals: [refusal] } };
+}
+
+/**
+ * Builds a scrubber function using `.qa/auth` + Access note secrets (falling back to baseline).
+ * @param {{ scrub: ShowScrubDeps }} deps
+ * @param {string} root
+ * @returns {(value: unknown) => string}
+ */
+export function makeScrubber(deps, root) {
+  /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
+  let bundle = { entries: [], headerNames: [] };
+  try {
+    bundle = deps.scrub.loadKnownSecrets(root);
+  } catch {
+    // Fall back to baseline 7-pattern and auth-header scrubbing if secrets cannot be loaded.
+  }
+  return (value) => deps.scrub.scrubText(value, bundle.entries, bundle.headerNames);
+}
+
+/**
+ * Reads git `HEAD` SHA and `.qa/` dirty flag for ADR-0032 provenance banners.
+ * @param {{ git: ShowGitDeps }} deps
+ * @param {string} root
+ * @returns {{ headSha: string, qaDirty: boolean }}
+ */
+export function readProvenanceMeta(deps, root) {
+  const repo = deps.git.repositoryOf(root);
+  const headSha = repo ? (deps.git.resolveCommit(repo.top, "HEAD") ?? "none") : "none";
+  let qaDirty = false;
+  if (repo) {
+    const relQa = repo.prefix.replace(/\\/g, "/").replace(/\/+$/, "") || ".";
+    const statusRes = deps.git.runGit(repo.top, ["status", "--porcelain", "-z", "--", relQa]);
+    qaDirty = statusRes.status === 0 && statusRes.stdout.length > 0;
+  }
+  return { headSha, qaDirty };
+}
+
+/**
+ * Scrubs all string fields inside a `ShowViewModel` before passing to `renderShowHtml`.
+ * @param {(value: unknown) => string} scrub
+ * @param {ShowViewModel} model
+ * @returns {ShowViewModel}
+ */
+function scrubShowModel(scrub, model) {
+  return {
+    feature: model.feature === null ? null : scrub(model.feature),
+    ...(model.summary !== undefined && { summary: { ...model.summary } }),
+    ...(model.rules !== undefined && {
+      rules: model.rules.map((r) => ({
+        id: scrub(r.id),
+        feature: scrub(r.feature),
+        ...(r.title !== undefined && { title: scrub(r.title) }),
+        ...(r.statement !== undefined && { statement: scrub(r.statement) }),
+        ...(r.path !== undefined && { path: scrub(r.path) }),
+        ...(r.depends_on !== undefined && { depends_on: r.depends_on.map(scrub) }),
+        ...(r.covered !== undefined && { covered: r.covered }),
+      })),
+    }),
+    ...(model.cases !== undefined && {
+      cases: model.cases.map((c) => ({
+        id: scrub(c.id),
+        feature: scrub(c.feature),
+        ...(c.title !== undefined && { title: scrub(c.title) }),
+        ...(c.path !== undefined && { path: scrub(c.path) }),
+        ...(c.verifies !== undefined && { verifies: c.verifies.map(scrub) }),
+        ...(c.requires !== undefined && { requires: c.requires.map(scrub) }),
+        ...(c.observed_via !== undefined && { observed_via: c.observed_via.map(scrub) }),
+        ...(c.automates !== undefined && { automates: c.automates.map(scrub) }),
+      })),
+    }),
+    ...(model.uncovered_rules !== undefined && { uncovered_rules: model.uncovered_rules.map(scrub) }),
+    ...(model.lint_diagnostics !== undefined && {
+      lint_diagnostics: model.lint_diagnostics.map((d) => ({
+        code: scrub(d.code),
+        severity: scrub(d.severity),
+        ...(d.path !== undefined && { path: scrub(d.path) }),
+        ...(d.line !== undefined && { line: d.line }),
+        ...(d.ids !== undefined && { ids: d.ids.map(scrub) }),
+        ...(d.message !== undefined && { message: scrub(d.message) }),
+      })),
+    }),
+  };
+}
+
+/**
+ * Executes `qa.mjs show [<feature>] [--html]`.
+ * @param {ShowDeps} deps
+ * @param {readonly string[]} args
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runShow(deps, args, ctx) {
+  const feature = args.length > 0 ? args[0].trim() : null;
+  if (feature !== null && !isValidFeatureSlug(feature)) {
+    return refuse({
+      code: "feature_unknown",
+      feature,
+      hint: `Unknown or invalid feature slug \`${feature}\`.`,
+    });
+  }
+
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return refuse(working.refusal);
+
+  if (feature !== null) {
+    const inGraphNodes = working.graph.nodes.some((n) => n.feature === feature);
+    const onDisk =
+      deps.fs.exists(join(ctx.root, "features", `${feature}.md`)) ||
+      deps.fs.exists(join(ctx.root, "features", feature));
+    if (!inGraphNodes && !onDisk) {
+      return refuse({
+        code: "feature_unknown",
+        feature,
+        hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.`,
+      });
+    }
+  }
+
+  const allDiagnostics = lintGraph(working.graph, working.project);
+  const uncoveredAll = new Set(
+    allDiagnostics.filter((d) => d.code === "rule_uncovered").flatMap((d) => d.ids),
+  );
+
+  const ruleNodes = working.graph.nodes
+    .filter((n) => n.kind === "rule" && (feature === null || n.feature === feature))
+    .sort((a, b) => byCodeUnit(a.feature, b.feature) || byCodeUnit(a.id, b.id));
+
+  const caseNodes = working.graph.nodes
+    .filter((n) => n.kind === "case" && (feature === null || n.feature === feature))
+    .sort((a, b) => byCodeUnit(a.feature, b.feature) || byCodeUnit(a.id, b.id));
+
+  const rules = ruleNodes.map((n) => {
+    const r = /** @type {import("./parse.mjs").RuleNode} */ (n);
+    return {
+      id: r.id,
+      feature: r.feature,
+      path: r.path,
+      line: r.line,
+      title: r.title,
+      statement: r.statement,
+      ...(r.elaboration && { elaboration: r.elaboration }),
+      depends_on: inbound(working.graph, r.id, "dependency").map((e) => e.from).sort(byCodeUnit),
+      covered: !uncoveredAll.has(r.id),
+    };
+  });
+
+  const cases = caseNodes.map((n) => {
+    const c = /** @type {import("./parse.mjs").CaseNode} */ (n);
+    return {
+      id: c.id,
+      feature: c.feature,
+      path: c.path,
+      line: c.line,
+      title: c.title,
+      verifies: outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit),
+      requires: outbound(working.graph, c.id, "requires").map((e) => e.to).sort(byCodeUnit),
+      observed_via: outbound(working.graph, c.id, "observed_via").map((e) => e.to).sort(byCodeUnit),
+      automates: [...c.automates].sort(byCodeUnit),
+    };
+  });
+
+  const uncoveredRules = rules.filter((r) => !r.covered).map((r) => r.id).sort(byCodeUnit);
+  const lintDiagnostics = feature === null
+    ? allDiagnostics
+    : allDiagnostics.filter(
+        (d) =>
+          d.path === `features/${feature}.md` ||
+          d.path.startsWith(`features/${feature}/`) ||
+          d.ids.some((id) => lookup(working.graph, id)?.feature === feature),
+      );
+
+  const summary = {
+    features: feature !== null
+      ? 1
+      : new Set([...rules.map((r) => r.feature), ...cases.map((c) => c.feature)]).size,
+    rules: rules.length,
+    cases: cases.length,
+    uncovered_rules: uncoveredRules.length,
+    automated_cases: cases.filter((c) => c.automates.length > 0).length,
+    errors: lintDiagnostics.filter((d) => d.severity === "error").length,
+    warnings: lintDiagnostics.filter((d) => d.severity === "warning").length,
+  };
+
+  /** @type {string | null} */
+  let snapshotPath = null;
+  if (ctx.options.html === true) {
+    const scrub = makeScrubber(deps, ctx.root);
+    const { headSha, qaDirty } = readProvenanceMeta(deps, ctx.root);
+    /** @type {ShowViewModel} */
+    const rawModel = {
+      feature,
+      summary,
+      rules,
+      cases,
+      uncovered_rules: uncoveredRules,
+      lint_diagnostics: lintDiagnostics,
+    };
+    const scrubbedModel = scrubShowModel(scrub, rawModel);
+    /** @type {ViewMeta} */
+    const meta = {
+      generatedAt: deps.now().toISOString(),
+      headSha: scrub(headSha),
+      qaDirty,
+      qaRoot: scrub(ctx.root),
+      archived: false,
+      refreshCommand: scrub(feature ? `node plugin/scripts/qa.mjs show ${feature} --html` : "node plugin/scripts/qa.mjs show --html"),
+    };
+    const html = renderShowHtml(scrubbedModel, meta);
+    const snapRes = deps.snapshot({
+      qaRoot: ctx.root,
+      page: "show",
+      key: feature,
+      scopeKey: feature ?? "all",
+      html,
+      ...(ctx.env !== undefined && { env: ctx.env }),
+    });
+    if (!snapRes.ok) {
+      return refuse({ ...snapRes.refusal, code: "snapshot_failed" });
+    }
+    snapshotPath = snapRes.path;
+  }
+
+  return {
+    exit: 0,
+    json: {
+      mode: "show",
+      ok: true,
+      feature,
+      summary,
+      rules,
+      cases,
+      uncovered_rules: uncoveredRules,
+      lint_diagnostics: lintDiagnostics,
+      snapshot_path: snapshotPath,
+    },
+  };
+}
+
+/**
+ * The `show` mode for `qa.mjs` (`show [<feature>] [--html]`).
+ * @param {ShowDeps} [deps]
+ * @returns {V2Mode}
+ */
+export function showMode(deps = SHOW_DEFAULT_DEPS) {
+  return {
+    usage: "show [<feature>] [--html]",
+    options: { html: "flag" },
+    positionals: { min: 0, max: 1 },
+    run: (args, ctx) => runShow(deps, args, ctx),
+  };
+}

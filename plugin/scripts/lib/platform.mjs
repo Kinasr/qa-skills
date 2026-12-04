@@ -1,5 +1,5 @@
 // @ts-check
-// Platform boundary for non-git child process resolution and Windows ACL privacy checks.
+// Platform boundary for non-git child process resolution.
 // Every non-git spawn caller asks this module so POSIX keeps byte-for-byte identity while
 // win32 enforces Node-only execution for Node CLIs and an allow-listed cmd.exe boundary
 // exclusively for Gradle and Maven batch wrappers.
@@ -101,9 +101,6 @@ export {
  *   | "disallowed_metachar"
  *   | "comspec_not_absolute"
  *   | "non_ascii_argument"
- *   | "acl_unreadable"
- *   | "acl_not_private"
- *   | "secret_target_unwritable"
  * )} PlatformRefusalCode
  */
 
@@ -294,8 +291,6 @@ export function spawnNodeCli(request, context = {}) {
     }
   }
 }
-
-export { checkDirPrivacy, ensurePrivateDir, formatPrivateAclCommand, isPrivacyRefusalError, moveSecretFileWin32, writeSecretFile } from "./platform-privacy.mjs";
 
 /**
  * Resolve a Gradle or Maven batch wrapper invocation behind the win32 `cmd.exe` allow-list.

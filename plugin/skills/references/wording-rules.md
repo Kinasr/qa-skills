@@ -1,7 +1,7 @@
-Use the supplied labels, including each key's summary, whenever naming an entity.
-Explain each supplied glossary term inline on first use, never in a separate terms list, and omit any supplied term the rendered Card does not mention.
-Open with the change count and question count; distinguish proposed changes, unanswered questions and warnings.
-Show the numbered effects, dependencies and allowed answers; use human field labels and copy compact Markdown intact.
-Under ADR-0024, word findings from codes, facts and labels; write framing, refusals and the closing report in the engineer's voice; copy commands, paths and login steps exactly.
+Name each v2 entity by its minted ID (`rule_<8>`, `tc_<8>`, `bg_<8>`, `<feature>`, `<TASK-ID>`, or `<release-id>`), title or summary, and repo-relative `.qa/` path.
 
-Write Test Cases from the actor's side: name a button, selector, HTTP method, endpoint, status, header or payload field only when the covered Rule is about that detail.
+Word refusals and findings directly in plain language from the CLI's `refusals` (`hint` and facts) without citing internal refusal codes, and copy suggested `/qa-*` commands, `.qa/` paths, and OS open commands verbatim.
+
+Open summaries with counts of pending items, open questions, and warnings; distinguish proposed file writes from unanswered questions before asking for confirmation; and report only written paths for the engineer to review and commit (`noGitCommit`: never run `git` to stage or commit).
+
+Write Test Cases from the actor's side (`As <Role>, ...`): name a button, selector, HTTP method, endpoint, status, header, or payload field only when the verified or observed Rule requires that detail.
