@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## [0.16.1] - 2026-12-06
+
+### Added
+
+- Local overlay support for `.qa/project.local.md` (Target origin overrides for existing shared slugs) and `.qa/access.local.md` (whole-note replacement by `acc_<slug>` or local-only notes) via ADR-0083:
+  - Origin-pinned session lookup (`resolveSessionAccess` origin check preventing mid-run deletion fallback), `target_origin_no_access_note` credential-bridging refusal, and `collectKnownSecrets` scrubbing across every note in both files.
+  - Central `localOverlayPolicy` (`required` | `report` | `skip`) in `qa.mjs` with `fileStanding` Git standing enforcement, symlink containment, non-deadlocking `init state`/`access check` provenance (`local` block and lazy `local_overlay_in_main_checkout` worktree notice), and `tests/v2/local-overlay-readers.test.mjs` reader allowlist guard.
+  - Committed artifact isolation: `.qa/auth.example` and knowledge graph stay shared-only; committed `.qa/executions/<run-id>.md` records and generated `.qa/bugs/` drafts omit local-only `note_key` values, alias overridden local origins/hosts to `<target:SLUG>`, and add optional `local_override: true` when local overrides were active (records carrying `local_override: true` require a CLI release that recognizes that key).
+  - Local-file authoring and skill UX: `writeQaV2` admits `.qa/project.local.md` and `.qa/access.local.md` (validating combined `access.md` + `access.local.md` coherence and secret/URL credential checks), `init apply` (`project_local_md`, optional `project_md`, `gitignore_local`) and `access apply` (`access_local_md`, `gitignore_local`, leaving `.qa/auth.example` untouched) enforce tracked → validate → `.gitignore` + cache reset → standing → write ordering, `/qa-init`, `/qa-access`, and `/qa-execute` support local setup and pre-run Card provenance banners, Target-reading skills resolve origins from CLI output, and `docs/cli.md` / `docs/first-run.md` document local options, codes, and the origin-redaction boundary.
+- `qa.mjs init state` reports the Agent pointer again, and `qa.mjs init pointer` can write it.
+- `/qa-init` offers to write or upgrade the Agent pointer in `AGENTS.md` or `CLAUDE.md` when you accept. A pointer pasted from an earlier release is recognized and offered for upgrade. An edited one is left alone, and the template is printed. This replaces the advice to ask `/qa-init` for the template and paste it again.
+
+### Changed
+
+- Updated `docs/assets/first-run.gif` and its `README.md` alt text to demonstrate the v2 (`schema_version: 8`) workflow (`/qa-init`, `/qa-audit`, `/qa-deep-dive`, `/qa-design`, `/qa-plan`, and `/qa-execute`).
+
 ## [0.16.0] - 2026-12-04
 
 ### Breaking Changes

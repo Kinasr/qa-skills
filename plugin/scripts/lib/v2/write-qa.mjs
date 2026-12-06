@@ -1,7 +1,7 @@
 // @ts-check
 // Synchronous v2 transactional `.qa/` writer (Wave 3a/3b/4).
-// Validates `.qa/`-relative paths (`inGraph`, `project.md`, `access.md`, `auth.example`,
-// `conventions.md`, `audits/<TASK-ID>.md`, `plans/<release-id>.md`,
+// Validates `.qa/`-relative paths (`inGraph`, `project.md`, `project.local.md`, `access.md`,
+// `access.local.md`, `auth.example`, `conventions.md`, `audits/<TASK-ID>.md`, `plans/<release-id>.md`,
 // `audits/archive/<release-id>/plan.md`, `audits/archive/<release-id>/<TASK-ID>.md`,
 // `executions/<run-id>.md`, `bugs/<bg_8>.md`, `tracker/<feature>.json`), enforces
 // archive/execution/published-bug immutability and centralized secret scanning, supports absent-`.qa/` bootstrap when writing `project.md`,
@@ -10,26 +10,16 @@
 import { lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import {
-  ACCESS_TRAIN_KEY,
-  NO_LOGIN_VIA,
-  PASSWORD_VIA,
-  cliLoginUser,
-  headerCredential,
-  isCredentialHeaderName,
-  isHeaderCredentialScheme,
-  isHeaderCredentialSource,
-  isMatchPrefix,
-  isNoLogin,
-  isRepoRelativePath,
-  signInUrl,
-} from "../access-note.mjs";
+  ACCESS_VIA,
+  checkAccessCoherence,
+  scanTextForSecrets,
+  validateAccessDocument,
+} from "../access-validate.mjs";
 import { writeAll } from "../changeset.mjs";
 import { parseConventions, validateConventions } from "../conventions-parse.mjs";
-import { credentialIn, secretsIn } from "../credentials.mjs";
-import { isMap, parseYaml } from "../dialect.mjs";
+import { parseYaml } from "../dialect.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
-import { PATTERN } from "../keys.mjs";
-import { keyedHeading, splitFile } from "../markdown.mjs";
+import { normalizeText, splitFile } from "../markdown.mjs";
 import { isContained, isSafeRelativePath, resolveRealPath, resolvesInside } from "../paths.mjs";
 import { parseAudit } from "./audit-parse.mjs";
 import { isArchivedAuditPath, isAuditPath } from "./audit-schema.mjs";
@@ -38,11 +28,11 @@ import { isBugPath } from "./bug-schema.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { isExecutionPath } from "./execution-schema.mjs";
 import { hasCaseInsensitiveMatch } from "./id-rules.mjs";
-import { normalizeText, parseFile } from "./parse.mjs";
+import { parseFile } from "./parse.mjs";
 import { parsePlan } from "./plan-parse.mjs";
 import { isArchivePath, isArchivedPlanPath, isOpenPlanPath } from "./plan-schema.mjs";
 import { LINT_CODES, inGraph, toPosix } from "./schema.mjs";
-import { checkAutomationKeys, readProject } from "./schema-guard.mjs";
+import { checkAutomationKeys, overlayTargets, parseLocalProject, readProject } from "./schema-guard.mjs";
 import {
   isTrackerPath,
   parseTrackerSidecar,
@@ -50,12 +40,15 @@ import {
   trackerFeatureFromPath,
 } from "./tracker-schema.mjs";
 
+/** @import { AccessCoherenceNote, AccessValidationResult, ValidatedAccessNote } from "../access-validate.mjs" */
 /** @import { ChangesetWrite } from "../changeset.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
 
+export { ACCESS_VIA, checkAccessCoherence, scanTextForSecrets, validateAccessDocument };
+
 /**
- * @typedef {"graph" | "active_audit" | "active_plan" | "archived_plan" | "archived_audit" | "project" | "access" | "auth_example" | "conventions" | "execution" | "bug" | "tracker"} QaWriteKind
+ * @typedef {"graph" | "active_audit" | "active_plan" | "archived_plan" | "archived_audit" | "project" | "project_local" | "access" | "access_local" | "auth_example" | "conventions" | "execution" | "bug" | "tracker"} QaWriteKind
  */
 /** @typedef {"graph" | "active_audit" | "active_plan" | "bug"} QaDeleteKind */
 /** @typedef {"archive_exists" | "execution_exists"} QaExistsCode */
@@ -83,20 +76,6 @@ import {
  * Result returned by `writeQaV2`.
  * @typedef {{ ok: true, written: string[], deleted: string[] } | { ok: false, refusal: WriteQaRefusal }} WriteQaResult
  */
-
-/**
- * Validated Access note entry extracted from `.qa/access.md`.
- * @typedef {{ key: string, title: string, line: number, data: Record<string, unknown> }} ValidatedAccessNote
- */
-
-/**
- * Result returned by `validateAccessDocument`.
- * @typedef {{ ok: true, notes: ValidatedAccessNote[] } | { ok: false, refusal: WriteQaRefusal }} AccessValidationResult
- */
-
-const ACCESS_VIA = new RegExp(`^(?:mcp:[a-z0-9_-]+|cli:[a-z0-9_-]+|${NO_LOGIN_VIA})$|${PASSWORD_VIA.source}`);
-const URL_QUERY_CREDENTIAL =
-  /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]*[?#](?:[^\s<>"'`]*&)?(?:token|access_token|id_token|refresh_token|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sid|signature|credential|jwt|private_key|bearer)=[^\s&#<>"'`]/i;
 
 /**
  * Synchronously validates and atomically writes/deletes `.qa/`-relative files.
@@ -252,8 +231,21 @@ export function writeQaV2({ root, writes, deletes = [] }) {
     effectiveProject = read.project;
   }
 
+  const stagedAccessWrite = normalizedWrites.find((w) => w.kind === "access") ?? null;
+  const stagedAccessLocalWrite = normalizedWrites.find((w) => w.kind === "access_local") ?? null;
+  if (stagedAccessWrite !== null || stagedAccessLocalWrite !== null) {
+    const accessRefusal = validateStagedAccessWrites(
+      root,
+      rootExists,
+      stagedAccessWrite,
+      stagedAccessLocalWrite,
+      knownSecrets,
+    );
+    if (accessRefusal !== null) return { ok: false, refusal: accessRefusal };
+  }
+
   for (const w of normalizedWrites) {
-    if (w.kind === "project") continue;
+    if (w.kind === "project" || w.kind === "access" || w.kind === "access_local") continue;
     const contentRefusal = validateWriteContent(w.path, w.content, w.kind, effectiveProject, knownSecrets);
     if (contentRefusal !== null) return { ok: false, refusal: contentRefusal };
     if (w.kind === "tracker") {
@@ -384,7 +376,7 @@ function validateWritePath(root, rawPath, seenWrites, seenDeletes, seenArchiveRe
     return {
       refusal: makeRefusal(
         "path_not_allowed",
-        `Path \`${relPath}\` is not allowed; only \`.qa/\`-relative \`project.md\`, \`access.md\`, \`auth.example\`, \`conventions.md\`, \`features/\`, \`audits/<TASK-ID>.md\`, \`plans/<release-id>.md\`, \`audits/archive/<release-id>/{plan,<TASK-ID>}.md\`, \`executions/<run-id>.md\`, \`bugs/<bg_8>.md\`, and \`tracker/<feature>.json\` paths are permitted.`,
+        `Path \`${relPath}\` is not allowed; only \`.qa/\`-relative \`project.md\`, \`project.local.md\`, \`access.md\`, \`access.local.md\`, \`auth.example\`, \`conventions.md\`, \`features/\`, \`audits/<TASK-ID>.md\`, \`plans/<release-id>.md\`, \`audits/archive/<release-id>/{plan,<TASK-ID>}.md\`, \`executions/<run-id>.md\`, \`bugs/<bg_8>.md\`, and \`tracker/<feature>.json\` paths are permitted.`,
         { path: relPath },
       ),
     };
@@ -494,7 +486,9 @@ function checkSafetyAndConfinement(root, rawPath, pendingRoot) {
  */
 function classifyWritePath(relPath) {
   if (relPath === "project.md") return "project";
+  if (relPath === "project.local.md") return "project_local";
   if (relPath === "access.md") return "access";
+  if (relPath === "access.local.md") return "access_local";
   if (relPath === "auth.example") return "auth_example";
   if (relPath === "conventions.md") return "conventions";
   if (inGraph(relPath)) return "graph";
@@ -555,46 +549,6 @@ function safeLoadKnownSecrets(root) {
 }
 
 /**
- * Runs centralized secret scanning (`credentialIn`, URL-query credential checks, and optional
- * YAML `secretsIn`) and returns a `secret_detected` refusal if any credential is found.
- * @param {string} relPath
- * @param {string} content
- * @param {readonly KnownSecretInput[]} knownSecrets
- * @param {unknown} [yamlData]
- * @returns {WriteQaRefusal | null}
- */
-export function scanTextForSecrets(relPath, content, knownSecrets, yamlData = undefined) {
-  const cred = credentialIn(content, knownSecrets);
-  if (cred !== null) {
-    return makeRefusal("secret_detected", `File \`${relPath}\` appears to contain ${cred}; remove it before writing.`, {
-      path: relPath,
-      detector: "credentialIn",
-    });
-  }
-  if (URL_QUERY_CREDENTIAL.test(content)) {
-    return makeRefusal("secret_detected", `File \`${relPath}\` contains a URL with credential query/fragment parameters; remove them before writing.`, {
-      path: relPath,
-      detector: "url_query",
-    });
-  }
-  if (yamlData !== undefined) {
-    const yamlSecrets = secretsIn(yamlData, knownSecrets);
-    if (yamlSecrets.length > 0) {
-      return makeRefusal(
-        "secret_detected",
-        `File \`${relPath}\` contains a credential in YAML (${yamlSecrets[0].why}); reference \`env:NAME\` or \`auth:KEY\` instead.`,
-        {
-          path: relPath,
-          detector: "secretsIn",
-          field: yamlSecrets[0].path || yamlSecrets[0].key,
-        },
-      );
-    }
-  }
-  return null;
-}
-
-/**
  * Validates staged `.qa/project.md` content for schema_version 8, targets, and secrets.
  * @param {string} relPath
  * @param {string} content
@@ -632,285 +586,89 @@ function validateProjectWrite(relPath, content, knownSecrets) {
 }
 
 /**
- * Parses and validates `.qa/access.md` structure (via `access-note.mjs`) and secret gates,
- * returning parsed note entries on success or an `access_invalid` / `secret_detected` refusal.
+ * Validates staged `.qa/project.local.md` content for secrets, allowed keys (`targets` only),
+ * valid Target URLs, and shared Target slug membership against `sharedProject`.
  * @param {string} relPath
  * @param {string} content
+ * @param {Project} sharedProject
  * @param {readonly KnownSecretInput[]} knownSecrets
- * @returns {AccessValidationResult}
+ * @returns {WriteQaRefusal | null}
  */
-export function validateAccessDocument(relPath, content, knownSecrets) {
+function validateProjectLocalWrite(relPath, content, sharedProject, knownSecrets) {
   const textSecret = scanTextForSecrets(relPath, content, knownSecrets);
-  if (textSecret !== null) return { ok: false, refusal: textSecret };
+  if (textSecret !== null) return textSecret;
+
+  const parsed = parseLocalProject(content);
+  if ("refusal" in parsed) {
+    return { ...parsed.refusal, path: relPath };
+  }
 
   const normalized = normalizeText(content);
   const doc = splitFile(normalized);
-  if (!doc.frontmatter) {
-    return {
-      ok: false,
-      refusal: makeRefusal("access_invalid", `File \`${relPath}\` must start with YAML frontmatter (\`type: access\`, \`key: access\`).`, {
-        path: relPath,
-      }),
-    };
-  }
-  const fm = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
-  if (fm.errors.length > 0) {
-    return {
-      ok: false,
-      refusal: makeRefusal("access_invalid", `File \`${relPath}\` has invalid YAML frontmatter.`, {
-        path: relPath,
-        line: fm.errors[0].line,
-      }),
-    };
-  }
-  const fmSecret = scanTextForSecrets(relPath, "", knownSecrets, fm.data);
-  if (fmSecret !== null) return { ok: false, refusal: fmSecret };
-
-  if (fm.data.type !== "access" || (fm.data.key !== undefined && fm.data.key !== ACCESS_TRAIN_KEY)) {
-    return {
-      ok: false,
-      refusal: makeRefusal("access_invalid", `File \`${relPath}\` must declare \`type: access\` and \`key: access\`.`, {
-        path: relPath,
-      }),
-    };
+  if (doc.frontmatter) {
+    const fm = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
+    const yamlSecret = scanTextForSecrets(relPath, "", knownSecrets, fm.data);
+    if (yamlSecret !== null) return yamlSecret;
   }
 
-  /** @type {Set<string>} */
-  const seenKeys = new Set();
-  /** @type {Set<string>} */
-  const seenPrefixes = new Set();
-  /** @type {Map<string, string>} */
-  const claimedAccounts = new Map();
-  /** @type {ValidatedAccessNote[]} */
-  const notes = [];
-
-  for (let i = 0; i < doc.elements.length; i++) {
-    const el = doc.elements[i];
-    if (el.kind !== "heading" || el.level !== 3) continue;
-    const heading = keyedHeading(el.text);
-    if (!heading || !PATTERN.acc.test(heading.key)) {
-      return {
-        ok: false,
-        refusal: makeRefusal("access_invalid", `Heading at line ${el.line} in \`${relPath}\` must use \`### acc_<slug>: <what it reaches>\`.`, {
-          path: relPath,
-          line: el.line,
-        }),
-      };
-    }
-    if (seenKeys.has(heading.key)) {
-      return {
-        ok: false,
-        refusal: makeRefusal("access_invalid", `Duplicate Access note key \`${heading.key}\` in \`${relPath}\`.`, {
-          path: relPath,
-          line: el.line,
-          key: heading.key,
-        }),
-      };
-    }
-    seenKeys.add(heading.key);
-
-    const nextEl = doc.elements[i + 1];
-    if (!nextEl || nextEl.kind !== "fence" || nextEl.lang !== "yaml") {
-      return {
-        ok: false,
-        refusal: makeRefusal("access_invalid", `Access note \`${heading.key}\` at line ${el.line} requires a fenced \`yaml\` block.`, {
-          path: relPath,
-          line: el.line,
-          key: heading.key,
-        }),
-      };
-    }
-    const parsed = parseYaml(nextEl.text, nextEl.firstLine);
-    if (parsed.errors.length > 0) {
-      return {
-        ok: false,
-        refusal: makeRefusal("access_invalid", `Access note \`${heading.key}\` has invalid YAML at line ${parsed.errors[0].line}.`, {
-          path: relPath,
-          line: parsed.errors[0].line,
-          key: heading.key,
-        }),
-      };
-    }
-    const data = parsed.data;
-    const noteSecret = scanTextForSecrets(relPath, "", knownSecrets, data);
-    if (noteSecret !== null) return { ok: false, refusal: noteSecret };
-
-    const noteProblem = validateAccessNoteData(heading.key, data, el.line, seenPrefixes, claimedAccounts);
-    if (noteProblem !== null) return { ok: false, refusal: { ...noteProblem, path: relPath } };
-
-    notes.push({ key: heading.key, title: heading.text, line: el.line, data });
+  const merged = overlayTargets(sharedProject, parsed.targets);
+  if ("refusal" in merged) {
+    return { ...merged.refusal, path: relPath };
   }
-
-  return { ok: true, notes };
+  return null;
 }
 
 /**
- * Validates `.qa/access.md` structure (via `access-note.mjs`) and secret gates.
- * @param {string} relPath
- * @param {string} content
+ * Validates staged `.qa/access.md` and/or `.qa/access.local.md` writes, enforcing combined
+ * cross-note coherence when `access.local.md` is staged (against staged or on-disk `access.md`).
+ * @param {string} root
+ * @param {boolean} rootExists
+ * @param {{ path: string, content: string } | null} stagedAccessWrite
+ * @param {{ path: string, content: string } | null} stagedAccessLocalWrite
  * @param {readonly KnownSecretInput[]} knownSecrets
  * @returns {WriteQaRefusal | null}
  */
-function validateAccessWrite(relPath, content, knownSecrets) {
-  const res = validateAccessDocument(relPath, content, knownSecrets);
-  return res.ok ? null : res.refusal;
-}
+function validateStagedAccessWrites(root, rootExists, stagedAccessWrite, stagedAccessLocalWrite, knownSecrets) {
+  /** @type {ValidatedAccessNote[]} */
+  let sharedNotes = [];
+  if (stagedAccessWrite !== null) {
+    const sharedVal = validateAccessDocument(stagedAccessWrite.path, stagedAccessWrite.content, knownSecrets);
+    if (!sharedVal.ok) return sharedVal.refusal;
+    sharedNotes = sharedVal.notes;
+  }
 
-/**
- * Validates one Access note's YAML fields using `access-note.mjs` primitives.
- * @param {string} key
- * @param {Record<string, unknown>} data
- * @param {number} line
- * @param {Set<string>} seenPrefixes
- * @param {Map<string, string>} claimedAccounts
- * @returns {WriteQaRefusal | null}
- */
-function validateAccessNoteData(key, data, line, seenPrefixes, claimedAccounts) {
-  const noLogin = isNoLogin(data);
-  if (!Array.isArray(data.match) || data.match.length === 0 || data.match.some((m) => !isMatchPrefix(m))) {
-    return makeRefusal("access_invalid", `Access note \`${key}\` needs a non-empty \`match\` list of \`tracker:\` or \`url:\` prefixes.`, {
-      key,
-      line,
-      field: "match",
-    });
-  }
-  if (data.header_via === undefined && data.via === undefined) {
-    return makeRefusal("access_invalid", `Access note \`${key}\` needs \`via\` (or \`header_via\` for a Header-only note).`, {
-      key,
-      line,
-      field: "via",
-    });
-  }
-  if (data.via !== undefined && (typeof data.via !== "string" || !ACCESS_VIA.test(data.via))) {
-    return makeRefusal("access_invalid", `Access note \`${key}\` has invalid \`via\`.`, {
-      key,
-      line,
-      field: "via",
-    });
-  }
-  if (noLogin) {
-    if (typeof data.role !== "string" || data.role.trim() === "" || data.role !== data.role.trim()) {
-      return makeRefusal("access_invalid", `Signed-out Access note \`${key}\` (\`via: none\`) requires a non-empty \`role\`.`, {
-        key,
-        line,
-        field: "role",
-      });
+  if (stagedAccessLocalWrite === null) return null;
+
+  if (stagedAccessWrite === null) {
+    const existingAccessText = rootExists ? readOrNull(join(root, "access.md")) : null;
+    if (existingAccessText === null && rootExists && readOrNull(join(root, "train", "access.md")) !== null) {
+      return makeRefusal(
+        "access_local_requires_access_md",
+        "Cannot combine `.qa/access.local.md` with legacy `.qa/train/access.md`; migrate `.qa/train/access.md` to `.qa/access.md` first.",
+        { path: stagedAccessLocalWrite.path },
+      );
     }
-    if (data.header_via !== undefined || data.expired_via !== undefined) {
-      return makeRefusal("access_invalid", `Signed-out Access note \`${key}\` cannot declare \`header_via\` or \`expired_via\`.`, {
-        key,
-        line,
-        field: "via",
-      });
-    }
-    if (isMap(data.identifiers) && (data.identifiers.user !== undefined || data.identifiers.login_state !== undefined)) {
-      return makeRefusal("access_invalid", `Signed-out Access note \`${key}\` cannot declare \`identifiers.user\` or \`identifiers.login_state\`.`, {
-        key,
-        line,
-        field: "identifiers",
-      });
+    if (existingAccessText !== null) {
+      const existingVal = validateAccessDocument("access.md", existingAccessText, knownSecrets);
+      if (!existingVal.ok) return existingVal.refusal;
+      sharedNotes = existingVal.notes;
     }
   }
-  if (typeof data.via === "string" && data.via.startsWith("file:")) {
-    const fileRel = data.via.slice("file:".length);
-    const urlsOnly = data.match.every((m) => typeof m === "string" && m.startsWith("url:"));
-    if (!isRepoRelativePath(fileRel) || !cliLoginUser(data) || !urlsOnly) {
-      return makeRefusal("access_invalid", `Access note \`${key}\` with \`file:\` needs a repo-relative path, \`identifiers.user\`, and \`url:\` prefixes.`, {
-        key,
-        line,
-        field: "via",
-      });
-    }
-  }
-  if (data.header_via !== undefined) {
-    const ids = isMap(data.identifiers) ? data.identifiers : {};
-    const urlsOnly = data.match.every((m) => typeof m === "string" && m.startsWith("url:"));
-    if (!isHeaderCredentialSource(data.header_via) || !isCredentialHeaderName(ids.header) || !isHeaderCredentialScheme(ids.scheme) || !urlsOnly || headerCredential(data) === null) {
-      return makeRefusal("access_invalid", `Access note \`${key}\` has invalid \`header_via\` or \`identifiers.header\`/\`scheme\` configuration.`, {
-        key,
-        line,
-        field: "header_via",
-      });
-    }
-  }
-  if (data.expired_via !== undefined && (!isHeaderCredentialSource(data.expired_via) || data.header_via === undefined)) {
-    return makeRefusal("access_invalid", `Access note \`${key}\` \`expired_via\` requires \`header_via\` and \`auth:KEY\`/\`env:NAME\`.`, {
-      key,
-      line,
-      field: "expired_via",
-    });
-  }
-  if (isMap(data.identifiers)) {
-    if (data.identifiers.login_state !== undefined && !isRepoRelativePath(data.identifiers.login_state)) {
-      return makeRefusal("access_invalid", `Access note \`${key}\` \`identifiers.login_state\` must be a repo-relative path.`, {
-        key,
-        line,
-        field: "identifiers.login_state",
-      });
-    }
-    if (data.identifiers.sign_in_urls !== undefined) {
-      const urls = data.identifiers.sign_in_urls;
-      if (!Array.isArray(urls) || urls.length === 0 || urls.some((u) => signInUrl(u) === null)) {
-        return makeRefusal("access_invalid", `Access note \`${key}\` \`identifiers.sign_in_urls\` must list valid HTTP(S) URLs without credentials.`, {
-          key,
-          line,
-          field: "identifiers.sign_in_urls",
-        });
-      }
-    }
-    if (typeof data.identifiers.login_state === "string" && data.identifiers.login_state.trim() !== "") {
-      const claim = `state\n${data.identifiers.login_state}`;
-      const owner = claimedAccounts.get(claim);
-      if (owner && owner !== key) {
-        return makeRefusal("access_invalid", `Access note \`${key}\` shares \`identifiers.login_state\` with \`${owner}\`.`, {
-          key,
-          line,
-          field: "identifiers.login_state",
-        });
-      }
-      claimedAccounts.set(claim, key);
-    }
-    if (typeof data.identifiers.user === "string" && data.identifiers.user.trim() !== "") {
-      for (const m of data.match) {
-        if (typeof m !== "string" || !m.startsWith("url:")) continue;
-        let origin = null;
-        try {
-          origin = new URL(m.slice(4)).origin;
-        } catch {
-          origin = null;
-        }
-        if (!origin) continue;
-        const claim = `user\n${origin}\n${data.identifiers.user}`;
-        const owner = claimedAccounts.get(claim);
-        if (owner && owner !== key) {
-          return makeRefusal("access_invalid", `Access note \`${key}\` shares \`identifiers.user\` on \`${origin}\` with \`${owner}\`.`, {
-            key,
-            line,
-            field: "identifiers.user",
-          });
-        }
-        claimedAccounts.set(claim, key);
-      }
-    }
-  }
-  if (data.role !== undefined && (typeof data.role !== "string" || data.role.trim() === "" || data.role !== data.role.trim())) {
-    return makeRefusal("access_invalid", `Access note \`${key}\` \`role\` must be a trimmed non-empty string.`, {
-      key,
-      line,
-      field: "role",
-    });
-  }
-  const roleKey = typeof data.role === "string" ? data.role : "";
-  for (const m of data.match) {
-    const prefixKey = `${roleKey}\n${String(m)}`;
-    if (seenPrefixes.has(prefixKey)) {
-      return makeRefusal("access_invalid", `Access note \`${key}\` duplicates match prefix \`${String(m)}\` for the same role.`, {
-        key,
-        line,
-        field: "match",
-      });
-    }
-    seenPrefixes.add(prefixKey);
+
+  const localVal = validateAccessDocument(stagedAccessLocalWrite.path, stagedAccessLocalWrite.content, knownSecrets);
+  if (!localVal.ok) return localVal.refusal;
+
+  const localKeySet = new Set(localVal.notes.map((n) => n.key));
+  /** @type {AccessCoherenceNote[]} */
+  const combinedCoherence = [
+    ...sharedNotes
+      .filter((n) => !localKeySet.has(n.key))
+      .map((n) => ({ key: n.key, rel: "access.md", line: n.line, data: n.data })),
+    ...localVal.notes.map((n) => ({ key: n.key, rel: "access.local.md", line: n.line, data: n.data })),
+  ];
+  const coherence = checkAccessCoherence(combinedCoherence);
+  if (coherence !== null) {
+    return coherence.code === "access_invalid" ? { ...coherence, code: "access_local_invalid" } : coherence;
   }
   return null;
 }
@@ -925,8 +683,8 @@ function validateAccessNoteData(key, data, line, seenPrefixes, claimedAccounts) 
  * @returns {WriteQaRefusal | null}
  */
 function validateWriteContent(relPath, content, kind, project, knownSecrets) {
-  if (kind === "access") {
-    return validateAccessWrite(relPath, content, knownSecrets);
+  if (kind === "project_local") {
+    return validateProjectLocalWrite(relPath, content, project, knownSecrets);
   }
 
   if (kind === "auth_example") {

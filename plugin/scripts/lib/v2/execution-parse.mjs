@@ -43,6 +43,7 @@ import {
  *   mode: ExecutionMode,
  *   dirty: boolean,
  *   plan_id?: string | null,
+ *   local_override?: boolean,
  *   automations?: readonly {
  *     key: string,
  *     status: AutomationExecutionStatus,
@@ -166,6 +167,14 @@ export function renderExecution(doc) {
     planId = doc.plan_id;
   }
 
+  if (doc.local_override !== undefined && typeof doc.local_override !== "boolean") {
+    return fail("execution_invalid_frontmatter", "`local_override` must be a boolean.", {
+      field: "local_override",
+      value: doc.local_override,
+    });
+  }
+  const localOverride = doc.local_override === true;
+
   /** @type {Record<string, unknown>} */
   const expectedFm = {
     run_id: doc.run_id,
@@ -175,6 +184,7 @@ export function renderExecution(doc) {
     mode: doc.mode,
     dirty: doc.dirty,
     ...(planId !== null && { plan_id: planId }),
+    ...(localOverride && { local_override: true }),
   };
 
   const fmLines = [
@@ -185,6 +195,7 @@ export function renderExecution(doc) {
     scalarYamlLine("mode", doc.mode),
     `dirty: ${doc.dirty}`,
     ...(planId !== null ? [scalarYamlLine("plan_id", planId)] : []),
+    ...(localOverride ? ["local_override: true"] : []),
   ];
   const fmYaml = renderAndVerifyYaml(fmLines, expectedFm, "execution_invalid_frontmatter");
   if ("refusal" in fmYaml) return { ok: false, refusal: fmYaml.refusal };
@@ -449,6 +460,16 @@ function validateFrontmatter(data, keyLines) {
     planId = data.plan_id;
   }
 
+  if (Object.hasOwn(data, "local_override") && data.local_override !== true) {
+    return {
+      refusal: makeRefusal("execution_invalid_frontmatter", "`local_override` must be `true` when present.", {
+        field: "local_override",
+        value: data.local_override,
+        line: keyLines.local_override ?? 2,
+      }),
+    };
+  }
+
   return {
     frontmatter: {
       run_id: data.run_id,
@@ -458,6 +479,7 @@ function validateFrontmatter(data, keyLines) {
       mode: data.mode,
       dirty: data.dirty,
       plan_id: planId,
+      ...(data.local_override === true && { local_override: true }),
     },
   };
 }

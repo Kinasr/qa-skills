@@ -657,6 +657,7 @@ function runReport(deps, [executionId], ctx) {
 export function testerMode(deps = TESTER_DEFAULT_DEPS) {
   return {
     usage: "tester <do <execution-id> <role> <command> [<arg>...] --dir <run-dir> | request <execution-id> <role> <METHOD> <url> [--query k=v]... [--header Name:value]... [--json <body>] [--auth absent|invalid|expired] --dir <run-dir> | report <execution-id> --dir <run-dir> [--input <file>]>",
+    localOverlayPolicy: "skip",
     actions: {
       do: {
         usage: "tester do <execution-id> <role> <command> [<arg>...] --dir <run-dir>",

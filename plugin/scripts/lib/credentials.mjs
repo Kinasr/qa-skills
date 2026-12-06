@@ -362,3 +362,32 @@ export function credentialMessage(line, found, entry, key) {
   const remedy = entry?.kind === "access_note" ? "an Access note names where the credential lives in `via`, never the credential itself" : "training never holds a credential";
   return `line ${line}${where} holds ${found}: ${remedy}; remove it, and revoke it if it is real`;
 }
+
+/**
+ * Origin alias entry built from overridden local Targets.
+ * @typedef {{ slug: string, origin: string, host: string }} OriginAlias
+ */
+
+/**
+ * Replace overridden local origins and bare hosts with `<target:SLUG>` using longest-first
+ * ordering and alphanumeric/dot/hyphen/colon boundary guards. Call after `scrubText` and
+ * `stripUrlQueries`.
+ * @param {string} text
+ * @param {readonly OriginAlias[]} [aliases]
+ * @returns {string}
+ */
+export function aliasOrigins(text, aliases = []) {
+  if (!text || aliases.length === 0) return text;
+  /** @type {Map<string, string>} */
+  const tokenToReplacement = new Map();
+  for (const a of aliases) {
+    if (!a?.slug) continue;
+    const replacement = `<target:${a.slug}>`;
+    if (a.origin && !tokenToReplacement.has(a.origin)) tokenToReplacement.set(a.origin, replacement);
+    if (a.host && !tokenToReplacement.has(a.host)) tokenToReplacement.set(a.host, replacement);
+  }
+  if (tokenToReplacement.size === 0) return text;
+  const tokens = [...tokenToReplacement.keys()].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+  const pattern = new RegExp(`(?<![A-Za-z0-9._-])(?:${tokens.map(escapeRegex).join("|")})(?![A-Za-z0-9.:_-])`, "g");
+  return text.replace(pattern, (match) => tokenToReplacement.get(match) ?? match);
+}

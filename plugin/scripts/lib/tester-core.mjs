@@ -303,6 +303,25 @@ export function guardSecrets(guard) {
 }
 
 /**
+ * Verify that `note` still covers `guard.origin` via a `url:` match prefix so mid-run deletion
+ * of `.qa/access.local.md` cannot fall back to a shared note for a different origin.
+ * @param {import("./access-read.mjs").ShownAccessNote} note
+ * @param {string} origin
+ * @returns {boolean}
+ */
+function noteCoversOrigin(note, origin) {
+  if (!Array.isArray(note.match)) return false;
+  return note.match.some((m) => {
+    if (typeof m !== "string" || !m.startsWith("url:")) return false;
+    try {
+      return new URL(m.slice(4)).origin === origin;
+    } catch {
+      return false;
+    }
+  });
+}
+
+/**
  * Resolve the session's Access note and its optional header credentials from `guard.root` without spawning git.
  * @param {ExecutionGuard} guard
  * @param {ExecutionSession | undefined} session
@@ -310,8 +329,9 @@ export function guardSecrets(guard) {
  */
 function resolveSessionAccess(guard, session) {
   const root = guard.root;
-  const note = session?.acc && root ? accessNoteNamed(root, session.acc, { headerCredentials: true }) : null;
-  if ((session?.header && !root) || (root && session?.acc && (!note || note.withheld))) {
+  const resolved = session?.acc && root ? accessNoteNamed(root, session.acc, { headerCredentials: true }) : null;
+  const note = resolved && !resolved.withheld && noteCoversOrigin(resolved, guard.origin) ? resolved : null;
+  if ((session?.header && !root) || (root && session?.acc && !note)) {
     return {
       note,
       header: { refusal: { code: "header_note_missing", ...(session?.acc && { access: session.acc }) } },

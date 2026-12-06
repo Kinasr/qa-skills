@@ -3,9 +3,11 @@
 // diagnostics out. No I/O, and no project input, so a later per-file cache can wrap it. The block
 // grammar is Technical Plan §1 of docs/designs/v2-wave1-schema-index-impact.md.
 import { parseYaml } from "../dialect.mjs";
-import { splitFile } from "../markdown.mjs";
+import { normalizeText, splitFile } from "../markdown.mjs";
 import { CASE_KEYS, LINT_CODES, RULE_KEYS, V1_KEYS, fileKind, toPosix } from "./schema.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
+
+export { normalizeText };
 
 /**
  * A diagnostic: where it points (`path` relative to `.qa/` with `/`, 1-based `line`), the IDs it
@@ -20,16 +22,6 @@ import { CASE_ID, RULE_ID } from "./keys.mjs";
  * @typedef {{ type: "dependency" | "verifies" | "requires" | "observed_via", from: string, to: string }} GraphEdge
  * @typedef {{ nodes: GraphNode[], edges: GraphEdge[], diagnostics: Diagnostic[] }} Fragment
  */
-
-/**
- * Removes a leading byte-order mark and turns `\r\n` and a lone `\r` into `\n`, before any line is
- * split or any YAML is parsed (Technical Plan §1, "Text normalization").
- * @param {string} text
- * @returns {string}
- */
-export function normalizeText(text) {
-  return text.replace(/^﻿/, "").replace(/\r\n?/g, "\n");
-}
 
 /**
  * The form Rule text is stored and compared in: NFC, line endings normalized, every whitespace run

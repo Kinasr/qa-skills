@@ -37,14 +37,18 @@ import { usageError } from "./args.mjs";
 
 /** @import { WorkingGraph } from "./graph-index.mjs" */
 /** @import { ImpactDeps, PreparedRun, Refusal } from "./impact.mjs" */
+/** @import { LocalOverlayState } from "./local-overlay.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
 
 /**
  * @typedef {"required" | "optional"} ProjectPolicy
+ * @typedef {"required" | "report" | "skip"} LocalOverlayPolicy
  * @typedef {Record<string, "value" | "values" | "flag">} V2OptionSpec
  * @typedef {{
  *   root: string,
  *   project: Project,
+ *   sharedProject?: Project | null,
+ *   overlay?: LocalOverlayState,
  *   options: Record<string, string | string[] | boolean | undefined>,
  *   readInput: () => string,
  *   cwd: string,
@@ -53,6 +57,8 @@ import { usageError } from "./args.mjs";
  * @typedef {{
  *   root: string,
  *   project: Project | null,
+ *   sharedProject?: Project | null,
+ *   overlay?: LocalOverlayState,
  *   options: Record<string, string | string[] | boolean | undefined>,
  *   readInput: () => string,
  *   cwd: string,
@@ -65,6 +71,7 @@ import { usageError } from "./args.mjs";
  *   tailOptions?: readonly string[],
  *   positionals: { min: number, max: number },
  *   projectPolicy?: "required",
+ *   localOverlayPolicy?: LocalOverlayPolicy,
  *   run(args: string[], ctx: V2Context): V2Result | Promise<V2Result>,
  * }} V2RequiredProjectAction
  * @typedef {{
@@ -73,10 +80,11 @@ import { usageError } from "./args.mjs";
  *   tailOptions?: readonly string[],
  *   positionals: { min: number, max: number },
  *   projectPolicy: "optional",
+ *   localOverlayPolicy?: LocalOverlayPolicy,
  *   run(args: string[], ctx: V2OptionalProjectContext): V2Result | Promise<V2Result>,
  * }} V2OptionalProjectAction
  * @typedef {V2RequiredProjectAction | V2OptionalProjectAction} V2Action
- * @typedef {V2Action & { actions?: undefined, defaultAction?: undefined } | { usage: string, projectPolicy?: ProjectPolicy, defaultAction?: string, actions: Record<string, V2Action> }} V2Mode
+ * @typedef {V2Action & { actions?: undefined, defaultAction?: undefined } | { usage: string, projectPolicy?: ProjectPolicy, localOverlayPolicy?: LocalOverlayPolicy, defaultAction?: string, actions: Record<string, V2Action> }} V2Mode
  * @typedef {Record<string, V2Mode>} V2Registry
  */
 

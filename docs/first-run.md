@@ -5,7 +5,7 @@ quickstart is the short version of this walk. Set up first: a compatible agentic
 (Claude Code, Codex, Antigravity, Cursor, or another MCP/CLI host), **Node >= 22**,
 `playwright-cli` **0.1.22 or newer**, and a repository with at least one commit — see the README's
 prerequisites and the
-[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.16.0/docs/support.md). The walk
+[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md). The walk
 supports trackerless, story-only, and test-management workflows; the examples use a synthetic
 library-loans application at `https://staging.example.test`.
 
@@ -22,8 +22,16 @@ Before you start, prepare:
 
 Run `/qa-skills:qa-init` in your repository. It checks or scaffolds `.qa/project.md`
 (`schema_version: 8`) along with `.qa/features/`, `.qa/audits/`, `.qa/plans/`, `.qa/executions/`,
-`.qa/bugs/`, and `.qa/tracker/`. You confirm the proposed configuration before `qa.mjs init apply`
-writes `.qa/project.md`:
+`.qa/bugs/`, and `.qa/tracker/`. You confirm the proposed configuration before `qa.mjs init apply` writes `.qa/project.md`.
+
+Because `/qa-*` commands use `disable-model-invocation: true`, `/qa-init` also offers to write or
+upgrade the **Agent pointer** in `AGENTS.md` or `CLAUDE.md` (and an `@AGENTS.md` import in
+`CLAUDE.md` when needed) so coding agents know `.qa/` is managed by qa-skills and which `/qa-*`
+command to recommend. It writes or upgrades only the items you explicitly accept via
+`qa.mjs init pointer`; if you decline or a write is refused (such as an edited, malformed, or
+duplicate pointer), `/qa-init` prints the template block for pasting by hand.
+
+Key `.qa/project.md` fields:
 
 - `targets`: a map from target slug to the exact `http` or `https` origin of your non-production
   application (no path, trailing slash, query, fragment, or user information).
@@ -76,7 +84,7 @@ before anything opens a login or browser. After editing `.qa/` files, validate t
   configured.
 - **Test management.** Configure your tracker mapping in `.qa/project.md` so `/qa-sync` and
   `/qa-publish` can maintain per-feature `.qa/tracker/<feature>.json` sidecars (`published_digest`).
-  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.16.0/docs/support.md#trackers)).
+  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#trackers)).
 
 **YAML quoting.** `.qa/` files use a restricted YAML dialect. Use double-quoted strings where
 quoting is needed, as in the Jira pattern above; a single-quoted string inside a nested flow map is
@@ -244,7 +252,54 @@ Commit reviewed knowledge (`.qa/`), with login files ignored. From here:
   proofs, and archives closed releases under `.qa/audits/archive/<release-id>/`.
 - `/qa-skills:qa-ask` answers business questions from recorded Rules.
 
-The [support document](https://github.com/Kinasr/qa-skills/blob/v0.16.0/docs/support.md) documents
+### Local overrides
+
+To point an existing shared Target (such as `dev`) at another machine or port on this checkout
+without editing `.qa/project.md` or `.qa/access.md`, keep two git-ignored files beside them:
+
+```text
+# .gitignore (or .git/info/exclude to keep .gitignore clean)
+/.qa/project.local.md
+/.qa/access.local.md
+```
+
+```text
+# .qa/project.local.md (only `targets` for existing shared slugs)
+---
+targets:
+  dev: http://192.168.1.5:3000
+---
+```
+
+You can create or update local files through `/qa-skills:qa-init` (`qa.mjs init apply` with
+`project_local_md` and optional `gitignore_local: true`, omitting `project_md` when `.qa/project.md`
+already exists) and `/qa-skills:qa-access` (`qa.mjs access apply` with `access_local_md` and
+optional `gitignore_local: true`, which leaves `.qa/auth.example` untouched). Both `init apply` and
+`access apply` verify the local file is not tracked by Git and validate the payload before updating
+`.gitignore`, then re-check standing before writing. To avoid a `.gitignore` diff on an active
+branch, add the ignore lines to `.git/info/exclude` instead; if a local file was already staged or
+committed, untrack it with `git rm --cached -- <path>`.
+
+`init state`, `access check`, `probe open`, and `execute plan` report a `local` provenance block
+showing whether each Target and Access note is `shared`, `local`, or `local-replaces-shared`, any
+local-only `auth:` keys (`auth_keys_local_only`), and any `local_overlay_in_main_checkout` notice
+when a linked worktree has no local files while the main checkout does (worktrees never read local
+files from the main checkout). `/qa-skills:qa-execute` prints that provenance on the pre-run Card
+before spawning Testers.
+
+Because credentials never bridge across origins, add a matching note in `.qa/access.local.md` when
+the local origin needs login credentials (or pass `--unauthenticated` for Cases without a required
+Role). `.qa/access.local.md` cannot be combined with legacy `.qa/train/access.md` (migrate to
+`.qa/access.md` first), and `.qa/project.local.md` rejects non-`targets` keys, unknown shared slugs,
+or URL credentials.
+
+**Origin-redaction boundary:** committed `.qa/executions/<run-id>.md` records and generated
+`.qa/bugs/` drafts omit local-only `note_key` values, add `local_override: true` only when local
+overrides were active, and replace overridden local origins and hostnames with `<target:SLUG>`
+after stripping URL query parameters. Binary screenshots and traces stay in the OS temp directory,
+and freeform codegen/console output is outside the text-redaction boundary.
+
+The [support document](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md) documents
 the full data-handling statement, storage and lifecycle, and operational limits — including that
 application-data confidentiality is not guaranteed and that non-production targets with test accounts
 are the supported use.

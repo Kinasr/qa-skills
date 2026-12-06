@@ -4,9 +4,9 @@ Shared procedure for read-only live application observation (Tier 4) using `qa.m
 
 ## 1. Strictly Read-Only Scope
 
-- **Non-production targets only:** `probe open` pins the URL origin against `targets` configured in `.qa/project.md`.
+- **Non-production targets only:** `probe open` pins the URL origin against configured `targets` (shared `.qa/project.md` with any `.qa/project.local.md` override). Discover configured target URLs from CLI output (`qa.mjs init state` or `qa.mjs access check`) rather than reading `.qa/project.md` directly.
 - **No state mutations:** `qa-probe` never submits forms, never uploads files, never modifies browser routes interactively, and never accepts dialogs. State-mutating testing belongs in `/qa-execute`.
-- **No interactive login:** `--role <name>` resolves read-only `header_via` HTTP credentials and pre-saved `login_state` cookies from `.qa/access.md` (or `train/access.md`). If a role requires password/form sign-in without saved state, stop and instruct the engineer to save state with `/qa-access`; never ask the engineer for credentials or passwords.
+- **No interactive login:** `--role <name>` resolves read-only `header_via` HTTP credentials and pre-saved `login_state` cookies from `.qa/access.md` (with `.qa/access.local.md` applied on top, or standalone `.qa/access.local.md`; legacy `train/access.md` cannot be combined with `.qa/access.local.md`). If a role requires password/form sign-in without saved state, stop and instruct the engineer to save state with `/qa-access`; never ask the engineer for credentials or passwords.
 - **No `.qa/observations/`:** never read from or write to `.qa/observations/`. All probe evidence goes into `## Observed Facts` via `audit reconcile` (when orchestrated) or into chat (when standalone).
 
 ## 2. Shared 40-Action Budget and CLI Calls

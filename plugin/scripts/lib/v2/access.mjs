@@ -7,13 +7,16 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isHeaderOnly, isNoLogin, isRepoRelativePath } from "../access-note.mjs";
+import { readAccessSet } from "../access-read.mjs";
 import { authKeysNeeded, authTemplate, templateKeysWithValue } from "../auth-template.mjs";
 import {
   AUTH_TEMPLATE,
   authFiles,
   authKeysHeld,
   credentialEnvRefusal,
+  fileStanding,
   isGitRepoDir,
+  resetFileStandingCache,
   resolveAuthKey,
 } from "../credential-source.mjs";
 import { shownKey } from "../credentials.mjs";
@@ -24,13 +27,14 @@ import { appendIgnoreLine } from "../gitignore-line.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { resolveRepoQaPrefix } from "./init.mjs";
+import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
-import { validateAccessDocument, writeQaV2 } from "./write-qa.mjs";
+import { checkAccessCoherence, scanTextForSecrets, validateAccessDocument, writeQaV2 } from "./write-qa.mjs";
 
+/** @import { AccessCoherenceNote, ValidatedAccessNote } from "../access-validate.mjs" */
 /** @import { AuthLocation, CredentialSourceRefusal } from "../credential-source.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
-/** @import { ValidatedAccessNote } from "./write-qa.mjs" */
 
 /**
  * Refusal codes owned by `access` mode.
@@ -40,6 +44,14 @@ export const ACCESS_REFUSAL_CODES = Object.freeze([
   "target_required",
   "target_unknown",
   "access_invalid",
+  "access_local_invalid",
+  "access_local_requires_access_md",
+  "project_local_key_forbidden",
+  "project_local_target_unknown",
+  "project_local_invalid",
+  "local_overlay_tracked",
+  "local_overlay_not_ignored",
+  "local_overlay_symlink_outside",
   "auth_tracked_or_unignored",
   "secret_detected",
   "write_failed",
@@ -264,52 +276,49 @@ function resolveTarget(ctx) {
 }
 
 /**
- * Checks whether `rel` inside `repoTop` is tracked or unignored by git.
- * @param {AccessDeps} deps
- * @param {string} repoTop
- * @param {string} rel
- * @returns {{ tracked: boolean, ignored: boolean }}
- */
-function gitStanding(deps, repoTop, rel) {
-  const tracked = deps.git.runGit(repoTop, ["ls-files", "--error-unmatch", "--", rel]).status === 0;
-  const ignored = deps.git.runGit(repoTop, ["check-ignore", "--quiet", "--", rel]).status === 0;
-  return { tracked, ignored };
-}
-
-/**
  * Verifies gitignore standing for existing `.qa/auth`, `.env`, `file:` secrets, and `login_state` files.
+ * Keeps `.qa/auth.example` (`auth_example_*`) strictly bound to `sharedNotes` while inspecting
+ * `combinedNotes` for `.qa/auth`, `.env`, `file:`, `login_state`, and `auth_keys_missing`.
  * @param {AccessDeps} deps
  * @param {string} root
- * @param {readonly ValidatedAccessNote[]} parsedNotes
+ * @param {readonly ValidatedAccessNote[]} sharedNotes
+ * @param {readonly ValidatedAccessNote[]} combinedNotes
  * @param {string[]} warnings
  * @returns {AccessRefusal | null}
  */
-function checkSecretFileStanding(deps, root, parsedNotes, warnings) {
+function checkSecretFileStanding(deps, root, sharedNotes, combinedNotes, warnings) {
   const repoDir = dirname(resolve(root));
   const inGit = deps.git.isGitRepoDir(repoDir);
-  const neededAuthKeys = authKeysNeeded(parsedNotes);
+  const sharedAuthKeys = authKeysNeeded(sharedNotes);
+  const combinedAuthKeys = authKeysNeeded(combinedNotes);
 
   if (inGit) {
     for (const loc of deps.credentials.authFiles(root)) {
-      const standing = gitStanding(deps, loc.dir, loc.rel);
+      const standing = fileStanding(
+        loc.dir,
+        loc.rel,
+        { tracked: "credential_auth_tracked", notIgnored: "credential_auth_not_ignored" },
+        { skipOutsideRepo: false, checkout: loc.checkout },
+      );
       const exists = deps.fs.exists(loc.file);
-      if ((exists || standing.tracked) && (standing.tracked || !standing.ignored)) {
+      const tracked = standing?.code === "credential_auth_tracked";
+      if (standing !== null && (exists || tracked)) {
         return {
           code: "auth_tracked_or_unignored",
           file: loc.rel,
-          tracked: standing.tracked,
+          tracked,
           gitignore_line: `/${loc.rel}`,
-          hint: standing.tracked
+          hint: tracked
             ? `Git tracks \`${loc.rel}\`; run \`git rm --cached -- ${loc.rel}\` and add \`/${loc.rel}\` to \`.gitignore\`.`
             : `Git would track \`${loc.rel}\`; add \`/${loc.rel}\` to \`.gitignore\`.`,
         };
       }
-      if (!exists && neededAuthKeys.length > 0 && loc.checkout === "worktree" && !standing.ignored) {
+      if (!exists && combinedAuthKeys.length > 0 && loc.checkout === "worktree" && standing !== null) {
         warnings.push("auth_not_gitignored");
       }
     }
 
-    const usesEnv = parsedNotes.some((n) =>
+    const usesEnv = combinedNotes.some((n) =>
       ["via", "header_via", "expired_via"].some((f) => typeof n.data[f] === "string" && /^env:[A-Z_][A-Z0-9_]*$/.test(/** @type {string} */ (n.data[f]))),
     );
     if (usesEnv) {
@@ -330,7 +339,7 @@ function checkSecretFileStanding(deps, root, parsedNotes, warnings) {
       repositoryOf: deps.git.repositoryOf,
     });
     if (repoInfo !== null) {
-      for (const note of parsedNotes) {
+      for (const note of combinedNotes) {
         /** @type {string[]} */
         const paths = [];
         if (typeof note.data.via === "string" && note.data.via.startsWith("file:")) {
@@ -343,14 +352,20 @@ function checkSecretFileStanding(deps, root, parsedNotes, warnings) {
           if (!isRepoRelativePath(rel)) continue;
           const abs = resolve(repoInfo.top, rel);
           if (!deps.fs.exists(abs)) continue;
-          const standing = gitStanding(deps, repoInfo.top, rel);
-          if (standing.tracked || !standing.ignored) {
+          const standing = fileStanding(
+            repoInfo.top,
+            rel,
+            { tracked: "credential_auth_tracked", notIgnored: "credential_auth_not_ignored" },
+            { skipOutsideRepo: true },
+          );
+          if (standing !== null) {
+            const tracked = standing.code === "credential_auth_tracked";
             return {
               code: "auth_tracked_or_unignored",
               file: rel,
-              tracked: standing.tracked,
+              tracked,
               gitignore_line: `/${rel}`,
-              hint: standing.tracked
+              hint: tracked
                 ? `Git tracks \`${rel}\`; run \`git rm --cached -- ${rel}\` and add \`/${rel}\` to \`.gitignore\`.`
                 : `Git would track \`${rel}\`; add \`/${rel}\` to \`.gitignore\`.`,
             };
@@ -360,9 +375,9 @@ function checkSecretFileStanding(deps, root, parsedNotes, warnings) {
     }
   }
 
-  if (neededAuthKeys.length > 0) {
+  if (sharedAuthKeys.length > 0) {
     const templatePath = join(root, AUTH_TEMPLATE);
-    const expectedTemplate = authTemplate(parsedNotes, { accessPath: ".qa/access.md" });
+    const expectedTemplate = authTemplate(sharedNotes, { accessPath: ".qa/access.md" });
     if (!deps.fs.exists(templatePath)) {
       warnings.push("auth_example_missing");
     } else {
@@ -378,9 +393,11 @@ function checkSecretFileStanding(deps, root, parsedNotes, warnings) {
         warnings.push("auth_example_unreadable");
       }
     }
+  }
 
+  if (combinedAuthKeys.length > 0) {
     const held = deps.credentials.authKeysHeld(root);
-    const missing = neededAuthKeys.filter((k) => !held.has(k));
+    const missing = combinedAuthKeys.filter((k) => !held.has(k));
     if (missing.length > 0) {
       warnings.push(`auth_keys_missing:${missing.join(",")}`);
     }
@@ -396,12 +413,18 @@ function checkSecretFileStanding(deps, root, parsedNotes, warnings) {
  * @returns {V2Result}
  */
 function runCheck(deps, ctx) {
+  const overlay = ctx.overlay ?? emptyOverlayState(ctx.project);
+  if (overlay.project_local_refusal !== null) return refuse(overlay.project_local_refusal);
+  if (overlay.access_local_refusal !== null) return refuse(overlay.access_local_refusal);
+
   const targetRes = resolveTarget(ctx);
   if (!targetRes.ok) return refuse(targetRes.refusal);
 
   const knownSecrets = safeKnownSecrets(deps, ctx.root);
   /** @type {string | null} */
   let accessText = null;
+  /** @type {string | null} */
+  let stagedLocalText = null;
 
   if (ctx.options.input !== undefined) {
     if (typeof ctx.options.input !== "string" || ctx.options.input.trim() === "") {
@@ -413,16 +436,58 @@ function runCheck(deps, ctx) {
       parsedInput = JSON.parse(ctx.readInput());
     } catch (error) {
       if (isUsageError(error)) throw error;
-      return refuse({ code: "access_invalid", hint: "`--input` file must contain valid JSON `{ access_md }`." });
+      return refuse({ code: "access_invalid", hint: "`--input` file must contain valid JSON `{ access_md?, access_local_md? }`." });
     }
-    if (!isPlainObject(parsedInput) || typeof parsedInput.access_md !== "string") {
+    if (!isPlainObject(parsedInput)) {
       return refuse({
         code: "access_invalid",
         field: "access_md",
-        hint: "`--input` JSON must be an object with string `access_md`.",
+        hint: "`--input` JSON must be an object `{ access_md?, access_local_md? }`.",
       });
     }
-    accessText = parsedInput.access_md;
+    if (parsedInput.access_md !== undefined && typeof parsedInput.access_md !== "string") {
+      return refuse({
+        code: "access_invalid",
+        field: "access_md",
+        hint: "`access_md` must be a string when provided.",
+      });
+    }
+    if (parsedInput.access_local_md !== undefined && typeof parsedInput.access_local_md !== "string") {
+      return refuse({
+        code: "access_local_invalid",
+        field: "access_local_md",
+        hint: "`access_local_md` must be a string when provided.",
+      });
+    }
+    if (parsedInput.access_md === undefined && parsedInput.access_local_md === undefined) {
+      return refuse({
+        code: "access_invalid",
+        field: "access_md",
+        hint: "`--input` JSON must include string `access_md` and/or `access_local_md`.",
+      });
+    }
+    if (typeof parsedInput.access_md === "string") {
+      accessText = parsedInput.access_md;
+    } else {
+      const accessPath = join(ctx.root, "access.md");
+      if (deps.fs.exists(accessPath)) {
+        try {
+          accessText = deps.fs.readFile(accessPath, "utf8");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return refuse({ code: "access_invalid", path: "access.md", hint: `Cannot read \`.qa/access.md\`: ${msg}` });
+        }
+      } else if (deps.fs.exists(join(ctx.root, "train", "access.md"))) {
+        return refuse({
+          code: "access_local_requires_access_md",
+          path: "access.local.md",
+          hint: "Cannot combine `.qa/access.local.md` with legacy `.qa/train/access.md`; migrate `.qa/train/access.md` to `.qa/access.md` first.",
+        });
+      }
+    }
+    if (typeof parsedInput.access_local_md === "string") {
+      stagedLocalText = parsedInput.access_local_md;
+    }
   } else {
     const accessPath = join(ctx.root, "access.md");
     if (deps.fs.exists(accessPath)) {
@@ -438,24 +503,85 @@ function runCheck(deps, ctx) {
   /** @type {string[]} */
   const warnings = [];
   /** @type {ValidatedAccessNote[]} */
-  let parsedNotes = [];
-  /** @type {AccessNoteSummary[]} */
-  let summaries = [];
+  let sharedNotes = [];
 
   if (accessText === null) {
     warnings.push("access_md_missing");
   } else {
     const validated = validateAccessDocument("access.md", accessText, knownSecrets);
     if (!validated.ok) return refuse(validated.refusal);
-    parsedNotes = validated.notes;
-    summaries = parsedNotes.map((n) => summarizeAccessNote(n, targetRes.origin));
-    if (targetRes.origin !== null && summaries.length > 0 && !summaries.some((s) => s.matches_target === true)) {
-      warnings.push("no_notes_for_target");
+    sharedNotes = validated.notes;
+  }
+
+  const accessSet = readAccessSet(ctx.root, { checkStanding: false, validate: false });
+  if (accessSet.refusal !== null) return refuse(accessSet.refusal);
+
+  /** @type {ValidatedAccessNote[]} */
+  let localNotes = [];
+  if (stagedLocalText !== null) {
+    const localValidated = validateAccessDocument("access.local.md", stagedLocalText, knownSecrets);
+    if (!localValidated.ok) return refuse(localValidated.refusal);
+    localNotes = localValidated.notes;
+    const localKeySet = new Set(localNotes.map((n) => n.key));
+    /** @type {AccessCoherenceNote[]} */
+    const combinedCoherence = [
+      ...sharedNotes
+        .filter((n) => !localKeySet.has(n.key))
+        .map((n) => ({ key: n.key, rel: "access.md", line: n.line, data: n.data })),
+      ...localNotes.map((n) => ({ key: n.key, rel: "access.local.md", line: n.line, data: n.data })),
+    ];
+    const coherence = checkAccessCoherence(combinedCoherence);
+    if (coherence !== null) {
+      return refuse(coherence.code === "access_invalid" ? { ...coherence, code: "access_local_invalid" } : coherence);
+    }
+  } else {
+    const localEntries = accessSet.local?.access_notes ?? [];
+    localNotes = localEntries.map((e) => ({ key: e.key, title: e.statement ?? e.key, line: e.line, data: e.data }));
+    if (ctx.options.input !== undefined && localNotes.length > 0) {
+      const localKeySet = new Set(localNotes.map((n) => n.key));
+      /** @type {AccessCoherenceNote[]} */
+      const combinedCoherence = [
+        ...sharedNotes
+          .filter((n) => !localKeySet.has(n.key))
+          .map((n) => ({ key: n.key, rel: "access.md", line: n.line, data: n.data })),
+        ...localNotes.map((n) => ({ key: n.key, rel: "access.local.md", line: n.line, data: n.data })),
+      ];
+      const coherence = checkAccessCoherence(combinedCoherence);
+      if (coherence !== null) {
+        return refuse(coherence.code === "access_invalid" ? { ...coherence, code: "access_local_invalid" } : coherence);
+      }
     }
   }
 
-  const standingProblem = checkSecretFileStanding(deps, ctx.root, parsedNotes, warnings);
+  const localByKey = new Map(localNotes.map((n) => [n.key, n]));
+  /** @type {Set<string>} */
+  const replaced = new Set();
+  /** @type {ValidatedAccessNote[]} */
+  const combinedNotes = [];
+  for (const s of sharedNotes) {
+    const rep = localByKey.get(s.key);
+    if (rep) {
+      combinedNotes.push(rep);
+      replaced.add(s.key);
+    } else {
+      combinedNotes.push(s);
+    }
+  }
+  for (const note of localNotes) {
+    if (!replaced.has(note.key)) {
+      combinedNotes.push(note);
+    }
+  }
+
+  const summaries = combinedNotes.map((n) => summarizeAccessNote(n, targetRes.origin));
+  if (targetRes.origin !== null && summaries.length > 0 && !summaries.some((s) => s.matches_target === true)) {
+    warnings.push("no_notes_for_target");
+  }
+
+  const standingProblem = checkSecretFileStanding(deps, ctx.root, sharedNotes, combinedNotes, warnings);
   if (standingProblem !== null) return refuse(standingProblem);
+
+  const local = summarizeLocalState(ctx.root, overlay, accessSet);
 
   return {
     exit: 0,
@@ -466,6 +592,7 @@ function runCheck(deps, ctx) {
       target: targetRes.target,
       notes: summaries,
       warnings,
+      local,
     },
   };
 }
@@ -504,18 +631,21 @@ function runApply(deps, ctx) {
     if (isUsageError(error)) throw error;
     return refuse({
       code: "access_invalid",
-      hint: "`--input` file must contain valid JSON `{ access_md?, auth_example?, gitignore_auth? }`.",
+      hint: "`--input` file must contain valid JSON `{ access_md?, access_local_md?, auth_example?, gitignore_auth?, gitignore_local? }`.",
     });
   }
 
   if (!isPlainObject(payload)) {
     return refuse({
       code: "access_invalid",
-      hint: "`--input` JSON must be an object `{ access_md?, auth_example?, gitignore_auth? }`.",
+      hint: "`--input` JSON must be an object `{ access_md?, access_local_md?, auth_example?, gitignore_auth?, gitignore_local? }`.",
     });
   }
   if (payload.access_md !== undefined && typeof payload.access_md !== "string") {
     return refuse({ code: "access_invalid", field: "access_md", hint: "`access_md` must be a string." });
+  }
+  if (payload.access_local_md !== undefined && typeof payload.access_local_md !== "string") {
+    return refuse({ code: "access_local_invalid", field: "access_local_md", hint: "`access_local_md` must be a string." });
   }
   if (payload.auth_example !== undefined && typeof payload.auth_example !== "string") {
     return refuse({ code: "access_invalid", field: "auth_example", hint: "`auth_example` must be a string." });
@@ -523,51 +653,188 @@ function runApply(deps, ctx) {
   if (payload.gitignore_auth !== undefined && typeof payload.gitignore_auth !== "boolean") {
     return refuse({ code: "access_invalid", field: "gitignore_auth", hint: "`gitignore_auth` must be a boolean." });
   }
-
-  /** @type {Array<{ path: string, content: string }>} */
-  const writes = [];
-  if (typeof payload.access_md === "string") {
-    writes.push({ path: "access.md", content: payload.access_md });
-    if (payload.auth_example === undefined) {
-      const knownSecrets = safeKnownSecrets(deps, ctx.root);
-      const validated = validateAccessDocument("access.md", payload.access_md, knownSecrets);
-      if (!validated.ok) return refuse(validated.refusal);
-      const generated = authTemplate(validated.notes, { accessPath: ".qa/access.md" });
-      if (generated !== null) {
-        writes.push({ path: "auth.example", content: generated });
-      }
-    }
-  }
-  if (typeof payload.auth_example === "string") {
-    writes.push({ path: "auth.example", content: payload.auth_example });
+  if (payload.gitignore_local !== undefined && typeof payload.gitignore_local !== "boolean") {
+    return refuse({ code: "access_local_invalid", field: "gitignore_local", hint: "`gitignore_local` must be a boolean." });
   }
 
-  const wantsGitignore = payload.gitignore_auth === true;
-  if (writes.length === 0 && !wantsGitignore) {
+  const hasAccessMd = typeof payload.access_md === "string";
+  const hasAccessLocalMd = typeof payload.access_local_md === "string";
+  const hasAuthExample = typeof payload.auth_example === "string";
+  const wantsGitignoreAuth = payload.gitignore_auth === true;
+  const wantsGitignoreLocal = payload.gitignore_local === true;
+
+  if (!hasAccessMd && !hasAccessLocalMd && !hasAuthExample && !wantsGitignoreAuth && !wantsGitignoreLocal) {
     return refuse({
       code: "access_invalid",
-      hint: "Specify at least one of `access_md`, `auth_example`, or `gitignore_auth: true`.",
+      hint: "Specify at least one of `access_md`, `access_local_md`, `auth_example`, `gitignore_auth: true`, or `gitignore_local: true`.",
     });
   }
 
-  const repoInfo = wantsGitignore
+  const repoInfo = wantsGitignoreAuth || wantsGitignoreLocal || hasAccessLocalMd
     ? resolveRepoQaPrefix(ctx.root, {
       exists: deps.fs.exists,
       realpath: deps.fs.realpath,
       repositoryOf: deps.git.repositoryOf,
     })
     : null;
+
   if (repoInfo !== null) {
-    const authRel = `${repoInfo.relQa}/auth`;
-    const standing = gitStanding(deps, repoInfo.top, authRel);
-    if (standing.tracked) {
+    if (wantsGitignoreAuth) {
+      const authRel = `${repoInfo.relQa}/auth`;
+      const standing = fileStanding(
+        repoInfo.top,
+        authRel,
+        { tracked: "credential_auth_tracked", notIgnored: "credential_auth_not_ignored" },
+        { skipOutsideRepo: true },
+      );
+      if (standing?.code === "credential_auth_tracked") {
+        return refuse({
+          code: "auth_tracked_or_unignored",
+          file: authRel,
+          tracked: true,
+          gitignore_line: `/${authRel}`,
+          hint: `Git tracks \`${authRel}\`; run \`git rm --cached -- ${authRel}\` before relying on \`.gitignore\`.`,
+        });
+      }
+    }
+    if (hasAccessLocalMd || wantsGitignoreLocal) {
+      const localTargetsToCheck = hasAccessLocalMd
+        ? ["access.local.md"]
+        : ["project.local.md", "access.local.md"];
+      for (const localName of localTargetsToCheck) {
+        const localRel = `${repoInfo.relQa}/${localName}`;
+        const standing = fileStanding(
+          repoInfo.top,
+          localRel,
+          { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
+          { skipOutsideRepo: true },
+        );
+        if (standing?.code === "local_overlay_tracked") {
+          return refuse({ ...standing, path: localName, hint: standing.message });
+        }
+      }
+    }
+  }
+
+  const knownSecrets = safeKnownSecrets(deps, ctx.root);
+  /** @type {ValidatedAccessNote[]} */
+  let sharedNotes = [];
+  /** @type {Array<{ path: string, content: string }>} */
+  const writes = [];
+
+  if (hasAccessMd) {
+    const accessMd = /** @type {string} */ (payload.access_md);
+    const validated = validateAccessDocument("access.md", accessMd, knownSecrets);
+    if (!validated.ok) return refuse(validated.refusal);
+    sharedNotes = validated.notes;
+    writes.push({ path: "access.md", content: accessMd });
+    if (!hasAuthExample) {
+      const generated = authTemplate(validated.notes, { accessPath: ".qa/access.md" });
+      if (generated !== null) {
+        writes.push({ path: "auth.example", content: generated });
+      }
+    }
+  }
+
+  if (hasAuthExample) {
+    const authEx = /** @type {string} */ (payload.auth_example);
+    if (authEx.includes("\0")) {
       return refuse({
-        code: "auth_tracked_or_unignored",
-        file: authRel,
-        tracked: true,
-        gitignore_line: `/${authRel}`,
-        hint: `Git tracks \`${authRel}\`; run \`git rm --cached -- ${authRel}\` before relying on \`.gitignore\`.`,
+        code: "access_invalid",
+        path: "auth.example",
+        hint: "Template `auth.example` must be valid UTF-8 text without NUL bytes.",
       });
+    }
+    const exSecret = scanTextForSecrets("auth.example", authEx, knownSecrets);
+    if (exSecret !== null) return refuse(exSecret);
+    writes.push({ path: "auth.example", content: authEx });
+  }
+
+  if (hasAccessLocalMd) {
+    const accessLocalMd = /** @type {string} */ (payload.access_local_md);
+    if (!hasAccessMd) {
+      const sharedPath = join(ctx.root, "access.md");
+      if (!deps.fs.exists(sharedPath)) {
+        if (deps.fs.exists(join(ctx.root, "train", "access.md"))) {
+          return refuse({
+            code: "access_local_requires_access_md",
+            path: "access.local.md",
+            hint: "Cannot combine `.qa/access.local.md` with legacy `.qa/train/access.md`; migrate `.qa/train/access.md` to `.qa/access.md` first.",
+          });
+        }
+      } else {
+        /** @type {string} */
+        let existingAccessText;
+        try {
+          existingAccessText = deps.fs.readFile(sharedPath, "utf8");
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return refuse({ code: "access_invalid", path: "access.md", hint: `Cannot read \`.qa/access.md\`: ${msg}` });
+        }
+        const sharedVal = validateAccessDocument("access.md", existingAccessText, knownSecrets);
+        if (!sharedVal.ok) return refuse(sharedVal.refusal);
+        sharedNotes = sharedVal.notes;
+      }
+    }
+
+    const localVal = validateAccessDocument("access.local.md", accessLocalMd, knownSecrets);
+    if (!localVal.ok) return refuse(localVal.refusal);
+
+    const localKeySet = new Set(localVal.notes.map((n) => n.key));
+    /** @type {AccessCoherenceNote[]} */
+    const combinedCoherence = [
+      ...sharedNotes
+        .filter((n) => !localKeySet.has(n.key))
+        .map((n) => ({ key: n.key, rel: "access.md", line: n.line, data: n.data })),
+      ...localVal.notes.map((n) => ({ key: n.key, rel: "access.local.md", line: n.line, data: n.data })),
+    ];
+    const coherence = checkAccessCoherence(combinedCoherence);
+    if (coherence !== null) {
+      return refuse(coherence.code === "access_invalid" ? { ...coherence, code: "access_local_invalid" } : coherence);
+    }
+
+    writes.push({ path: "access.local.md", content: accessLocalMd });
+  }
+
+  let gitignoreUpdated = false;
+  if (repoInfo !== null) {
+    /** @type {string[]} */
+    const linesToAdd = [];
+    if (wantsGitignoreAuth) {
+      linesToAdd.push(`/${repoInfo.relQa}/auth`);
+    }
+    if (wantsGitignoreLocal) {
+      linesToAdd.push(`/${repoInfo.relQa}/project.local.md`, `/${repoInfo.relQa}/access.local.md`);
+    }
+    for (const line of linesToAdd) {
+      try {
+        const res = deps.git.appendIgnoreLine(repoInfo.top, line);
+        if (res.added) gitignoreUpdated = true;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return refuse({ code: "write_failed", path: ".gitignore", hint: `Could not update \`.gitignore\`: ${msg}` });
+      }
+    }
+    if (linesToAdd.length > 0) {
+      resetFileStandingCache(repoInfo.top);
+    }
+  }
+
+  if (repoInfo !== null && (hasAccessLocalMd || wantsGitignoreLocal)) {
+    const localTargetsToCheck = hasAccessLocalMd
+      ? ["access.local.md"]
+      : ["project.local.md", "access.local.md"];
+    for (const localName of localTargetsToCheck) {
+      const localRel = `${repoInfo.relQa}/${localName}`;
+      const standing = fileStanding(
+        repoInfo.top,
+        localRel,
+        { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
+        { skipOutsideRepo: true },
+      );
+      if (standing !== null) {
+        return refuse({ ...standing, path: localName, hint: standing.message });
+      }
     }
   }
 
@@ -577,17 +844,6 @@ function runApply(deps, ctx) {
     const writeRes = deps.fs.writeQa({ root: ctx.root, writes });
     if (!writeRes.ok) return refuse(mapWriteRefusal(writeRes.refusal));
     written = writeRes.written;
-  }
-
-  let gitignoreUpdated = false;
-  if (repoInfo !== null) {
-    try {
-      const res = deps.git.appendIgnoreLine(repoInfo.top, `/${repoInfo.relQa}/auth`);
-      gitignoreUpdated = res.added;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return refuse({ code: "write_failed", path: ".gitignore", hint: `Could not update \`.gitignore\`: ${msg}` });
-    }
   }
 
   return {
@@ -610,17 +866,20 @@ function runApply(deps, ctx) {
 export function accessMode(deps = ACCESS_DEFAULT_DEPS) {
   return {
     usage: "access <check [--target <name>] [--input <file>] | apply --input <file>>",
+    localOverlayPolicy: "report",
     actions: {
       check: {
         usage: "access check [--target <name>] [--input <file>]",
         options: { target: "value", input: "value" },
         positionals: { min: 0, max: 0 },
+        localOverlayPolicy: "report",
         run: (_args, ctx) => runCheck(deps, ctx),
       },
       apply: {
         usage: "access apply --input <file>",
         options: { input: "value" },
         positionals: { min: 0, max: 0 },
+        localOverlayPolicy: "report",
         run: (_args, ctx) => runApply(deps, ctx),
       },
     },

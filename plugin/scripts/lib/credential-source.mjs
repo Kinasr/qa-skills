@@ -3,8 +3,11 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isRepoRelativePath } from "./access-note.mjs";
+import { isMap } from "./dialect.mjs";
 import { runGit } from "./git.mjs";
 import { isContained, resolvesInside } from "./paths.mjs";
+
+/** @import { KnownSecretInput } from "./credentials.mjs" */
 
 /**
  * Safe to print: no credential values or file contents.
@@ -58,6 +61,170 @@ export function isGitRepoDir(dir) {
 }
 
 /**
+ * @typedef {{
+ *   status: "ok",
+ *   tracked: boolean,
+ *   ignored: boolean,
+ * } | {
+ *   status: "outside_repo",
+ * } | {
+ *   status: "missing_git",
+ * } | {
+ *   status: "error",
+ *   message: string,
+ * }} RawStanding
+ */
+
+/** @type {Map<string, RawStanding>} */
+const standingCache = new Map();
+
+/**
+ * Clear memoized Git standing results (e.g., after `.gitignore` updates or in tests).
+ * @param {string} [dir]
+ * @param {string} [rel]
+ * @returns {void}
+ */
+export function resetFileStandingCache(dir, rel) {
+  if (dir !== undefined && rel !== undefined) {
+    const posixRel = rel.split("\\").join("/");
+    standingCache.delete(`${dir}\0${posixRel}`);
+    standingCache.delete(`${dir}\0${rel}`);
+    return;
+  }
+  if (dir !== undefined) {
+    const prefix = `${dir}\0`;
+    for (const key of standingCache.keys()) {
+      if (key.startsWith(prefix)) standingCache.delete(key);
+    }
+    return;
+  }
+  standingCache.clear();
+}
+
+/**
+ * @param {string} dir
+ * @param {string} posixRel
+ * @returns {RawStanding}
+ */
+function rawFileStanding(dir, posixRel) {
+  const cacheKey = `${dir}\0${posixRel}`;
+  const cached = standingCache.get(cacheKey);
+  if (cached !== undefined) return cached;
+
+  const ls = runGit(dir, ["ls-files", "--error-unmatch", "--", posixRel]);
+  if (ls.error) {
+    /** @type {RawStanding} */
+    const res = /** @type {NodeJS.ErrnoException} */ (ls.error).code === "ENOENT"
+      ? { status: "missing_git" }
+      : { status: "error", message: ls.error.message || "git ls-files failed" };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  if (ls.status === 0) {
+    /** @type {RawStanding} */
+    const res = { status: "ok", tracked: true, ignored: false };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  if (ls.status === 128 && /not a git repository/i.test(ls.stderr ?? "")) {
+    /** @type {RawStanding} */
+    const res = { status: "outside_repo" };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  if (ls.status !== 1) {
+    /** @type {RawStanding} */
+    const res = { status: "error", message: (ls.stderr || `git ls-files exited ${ls.status}`).trim() };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+
+  const ig = runGit(dir, ["check-ignore", "--quiet", "--", posixRel]);
+  if (ig.error) {
+    /** @type {RawStanding} */
+    const res = /** @type {NodeJS.ErrnoException} */ (ig.error).code === "ENOENT"
+      ? { status: "missing_git" }
+      : { status: "error", message: ig.error.message || "git check-ignore failed" };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  if (ig.status === 0) {
+    /** @type {RawStanding} */
+    const res = { status: "ok", tracked: false, ignored: true };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  if (ig.status === 1) {
+    /** @type {RawStanding} */
+    const res = { status: "ok", tracked: false, ignored: false };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  if (ig.status === 128 && /not a git repository/i.test(ig.stderr ?? "")) {
+    /** @type {RawStanding} */
+    const res = { status: "outside_repo" };
+    standingCache.set(cacheKey, res);
+    return res;
+  }
+  /** @type {RawStanding} */
+  const res = { status: "error", message: (ig.stderr || `git check-ignore exited ${ig.status}`).trim() };
+  standingCache.set(cacheKey, res);
+  return res;
+}
+
+/**
+ * Check Git standing of `rel` inside `dir` without reading the file. Unconditionally queries Git
+ * (memoized per process by `${dir}\0${rel}`). Tracked files are refused even if an ignore pattern
+ * also matches them; genuine Git errors inside a repository fail closed.
+ * @param {string} dir
+ * @param {string} rel
+ * @param {{ tracked: string, notIgnored: string }} codes
+ * @param {{ skipOutsideRepo?: boolean, checkout?: string, label?: string }} [options]
+ * @returns {CredentialSourceRefusal | null}
+ */
+export function fileStanding(dir, rel, codes, { skipOutsideRepo = false, checkout, label } = {}) {
+  const posixRel = rel.split("\\").join("/");
+  const line = `/${posixRel}`;
+  const targetLabel = label ?? `\`${posixRel}\``;
+  const raw = rawFileStanding(dir, posixRel);
+
+  if (raw.status === "outside_repo" || raw.status === "missing_git") {
+    if (skipOutsideRepo) return null;
+    const whereGitignore = checkout ? "its checkout's `.gitignore`" : "the repo root's `.gitignore`";
+    return {
+      code: codes.notIgnored,
+      file: posixRel,
+      ...(checkout && { checkout }),
+      message: `Git would track ${targetLabel}: add this line to ${whereGitignore}: \`${line}\` before using it`,
+      gitignore_line: line,
+    };
+  }
+
+  if (raw.status === "error") {
+    return {
+      code: codes.notIgnored,
+      file: posixRel,
+      ...(checkout && { checkout }),
+      message: `Git could not verify standing for ${targetLabel} (${raw.message}); add \`${line}\` to \`.gitignore\` before using it`,
+      gitignore_line: line,
+    };
+  }
+
+  if (!raw.tracked && raw.ignored) return null;
+
+  const whereGitignore = checkout ? "its checkout's `.gitignore`" : "`.gitignore` (or `.git/info/exclude`)";
+  return {
+    code: raw.tracked ? codes.tracked : codes.notIgnored,
+    file: posixRel,
+    ...(checkout && { checkout }),
+    message: raw.tracked
+      ? `Git tracks ${targetLabel}: run \`git rm --cached -- ${posixRel}\` and add \`${line}\` to ${whereGitignore}`
+      : `Git would track ${targetLabel}: add \`${line}\` to ${whereGitignore}`,
+    gitignore_line: line,
+  };
+}
+
+/**
  * Check the existing repo-root .env without reading it. Git errors fail closed.
  * Tracked files are refused even when an ignore pattern also matches them.
  * @param {string} root The .qa directory.
@@ -66,15 +233,12 @@ export function isGitRepoDir(dir) {
 export function credentialEnvRefusal(root) {
   const repo = dirname(resolve(root));
   if (!existsSync(join(repo, ".env"))) return null;
-  const tracked = runGit(repo, ["ls-files", "--error-unmatch", "--", ".env"]).status === 0;
-  const ignored = runGit(repo, ["check-ignore", "--quiet", "--", ".env"]).status === 0;
-  if (!tracked && ignored) return null;
-  return {
-    code: tracked ? "credential_env_tracked" : "credential_env_not_ignored",
-    file: ".env",
-    message: `${tracked ? "Git tracks `.env`: run `git rm --cached -- .env` and add" : "Git would track `.env`: add"} this line to the repo root's \`.gitignore\`: \`/.env\` before using it for credentials`,
-    gitignore_line: "/.env",
-  };
+  return fileStanding(
+    repo,
+    ".env",
+    { tracked: "credential_env_tracked", notIgnored: "credential_env_not_ignored" },
+    { skipOutsideRepo: false },
+  );
 }
 
 /**
@@ -190,17 +354,12 @@ const where = (loc) => `${loc.checkout === "main" ? "the main checkout's" : "thi
  * @returns {CredentialSourceRefusal | null}
  */
 function authStanding(loc) {
-  const tracked = runGit(loc.dir, ["ls-files", "--error-unmatch", "--", loc.rel]).status === 0;
-  const ignored = runGit(loc.dir, ["check-ignore", "--quiet", "--", loc.rel]).status === 0;
-  if (!tracked && ignored) return null;
-  const line = `/${loc.rel}`;
-  return {
-    code: tracked ? "credential_auth_tracked" : "credential_auth_not_ignored",
-    file: loc.rel,
-    checkout: loc.checkout,
-    message: `${tracked ? `Git tracks ${where(loc)}: run \`git rm --cached -- ${loc.rel}\` and add` : `Git would track ${where(loc)}: add`} this line to its checkout's \`.gitignore\`: \`${line}\` before using it for credentials`,
-    gitignore_line: line,
-  };
+  return fileStanding(
+    loc.dir,
+    loc.rel,
+    { tracked: "credential_auth_tracked", notIgnored: "credential_auth_not_ignored" },
+    { skipOutsideRepo: false, checkout: loc.checkout, label: where(loc) },
+  );
 }
 
 /**
@@ -495,4 +654,77 @@ export function readSecret(root, note, { env, verifyIgnored = false } = {}) {
       message: "Access note has no password `via` source",
     },
   };
+}
+
+/**
+ * Resolve `.qa/auth` entries and all secrets referenced by `notes` (`via`, `header_via`,
+ * `expired_via`), returning `{ entries, headerNames }` for scrubbing and static validation.
+ * @param {string} root The `.qa` directory.
+ * @param {readonly { via?: unknown, header_via?: unknown, expired_via?: unknown, identifiers?: unknown }[]} notes
+ * @param {{ verifyIgnored?: boolean }} [options]
+ * @returns {{ entries: KnownSecretInput[], headerNames: string[] }}
+ */
+export function collectKnownSecrets(root, notes, { verifyIgnored = false } = {}) {
+  if (!root) return { entries: [], headerNames: [] };
+  const roots = checkoutRoots(root);
+  const inGit = verifyIgnored && isGitRepoDir(dirname(resolve(root)));
+  const authPairs = readAuthEntries(root, { verifyIgnored, roots });
+  /** @type {Map<string, string>} */
+  const authByKey = new Map();
+  /** @type {KnownSecretInput[]} */
+  const entries = [];
+  for (const [k, v] of authPairs) {
+    if (!authByKey.has(k)) authByKey.set(k, v);
+    entries.push(v);
+  }
+
+  /** @type {Set<string>} */
+  const headerNamesSet = new Set();
+
+  /**
+   * @param {string} source
+   * @returns {string | null}
+   */
+  const resolveRef = (source) => {
+    if (source.startsWith("auth:")) {
+      return authByKey.get(source.slice("auth:".length)) ?? null;
+    }
+    if (source.startsWith("env:")) {
+      const name = source.slice("env:".length);
+      const { value } = resolveCredential(root, name, { verifyIgnored: inGit });
+      return value ?? null;
+    }
+    return null;
+  };
+
+  for (const note of notes) {
+    const ids = isMap(note.identifiers) ? note.identifiers : {};
+    const user = typeof ids.user === "string" && ids.user ? ids.user : undefined;
+    const headerName = typeof ids.header === "string" && ids.header.trim() ? ids.header.trim().toLowerCase() : undefined;
+    const scheme = typeof ids.scheme === "string" && ids.scheme.trim() ? ids.scheme : undefined;
+
+    if (headerName && (note.header_via !== undefined || note.expired_via !== undefined)) {
+      headerNamesSet.add(headerName);
+    }
+
+    if (typeof note.via === "string") {
+      if (note.via.startsWith("file:")) {
+        const secret = readSecret(root, { via: note.via }, { verifyIgnored });
+        if (secret.value) entries.push(user ? { value: secret.value, user } : secret.value);
+      } else if (note.via.startsWith("env:") || note.via.startsWith("auth:")) {
+        const value = resolveRef(note.via);
+        if (value) entries.push(user ? { value, user } : value);
+      }
+    }
+
+    for (const src of [note.header_via, note.expired_via]) {
+      if (typeof src !== "string") continue;
+      if (src.startsWith("env:") || src.startsWith("auth:")) {
+        const value = resolveRef(src);
+        if (value) entries.push(scheme ? { value, scheme } : value);
+      }
+    }
+  }
+
+  return { entries, headerNames: [...headerNamesSet] };
 }

@@ -1,7 +1,7 @@
 // @ts-check
-// The one write `/qa-access` makes outside `.qa/`: the ignore line `access check` offers
-// for an Auth, password or login-state file, appended to the repository's `.gitignore` by the CLI so
-// no other line of that file is ever rewritten.
+// Appends one root-anchored ignore line to the repository's `.gitignore`, never rewriting
+// another line. Used by `/qa-access` (`access apply`, for the line `access check` offers) and by
+// `/qa-init` (`init apply`). (`/qa-access` is the skill that sets up login notes in `.qa/access.md`.)
 //
 //   appendIgnoreLine(top, line)  appends `line` to `<top>/.gitignore` unless a line equal to it is
 //                                there: `{added}`. Creates the file when it is missing, and ends

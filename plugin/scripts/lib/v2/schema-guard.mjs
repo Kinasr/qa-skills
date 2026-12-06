@@ -66,11 +66,11 @@ export function readProject(projectText) {
 }
 
 /**
- * Parses optional `targets` map from `project.md` without emitting unregistered `LINT_CODES`.
+ * Parses optional `targets` map from `project.md` or `project.local.md` without emitting unregistered `LINT_CODES`.
  * @param {unknown} raw
  * @returns {{ targets: Record<string, string>, invalidTargets: Array<{ key: string, reason: string }> }}
  */
-function parseTargets(raw) {
+export function parseTargets(raw) {
   /** @type {Record<string, string>} */
   const targets = {};
   /** @type {Array<{ key: string, reason: string }>} */
@@ -144,4 +144,113 @@ function v1(declared) {
  */
 function malformed(declared, hint) {
   return { code: "schema_malformed", declared, hint };
+}
+
+/**
+ * Parses `.qa/project.local.md` front matter. Accepts only `targets` (no `schema_version` or
+ * other keys); an empty `targets: {}` map is valid.
+ * @param {string} text
+ * @returns {{ targets: Record<string, unknown> } | { refusal: SchemaRefusal }}
+ */
+export function parseLocalProject(text) {
+  const lines = normalizeText(text).split("\n");
+  const close = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
+  if (close < 0) {
+    return {
+      refusal: {
+        code: "project_local_invalid",
+        path: "project.local.md",
+        hint: "`.qa/project.local.md` must start with a closed `---` YAML front-matter block.",
+      },
+    };
+  }
+  const { data, errors } = parseYaml(lines.slice(1, close).join("\n"), 2);
+  if (errors.length > 0) {
+    return {
+      refusal: {
+        code: "project_local_invalid",
+        path: "project.local.md",
+        line: errors[0].line,
+        hint: `The \`.qa/project.local.md\` front matter is not valid YAML: ${errors[0].message}`,
+      },
+    };
+  }
+  const forbidden = Object.keys(data).filter((k) => k !== "targets");
+  if (forbidden.length > 0) {
+    return {
+      refusal: {
+        code: "project_local_key_forbidden",
+        path: "project.local.md",
+        keys: forbidden,
+        hint: `\`.qa/project.local.md\` may declare only \`targets\`; disallowed key(s): ${forbidden.join(", ")}.`,
+      },
+    };
+  }
+  if (!Object.hasOwn(data, "targets") || !isMap(data.targets)) {
+    return {
+      refusal: {
+        code: "project_local_invalid",
+        path: "project.local.md",
+        field: "targets",
+        hint: "`.qa/project.local.md` must define `targets` as a map of Target slug to HTTP(S) URL.",
+      },
+    };
+  }
+  return { targets: data.targets };
+}
+
+/**
+ * Validates `localTargets` against `sharedProject.targets` and merges overrides while preserving
+ * shared key order. Refuses unknown slugs (`project_local_target_unknown`) and malformed URLs
+ * (`project_local_invalid`) before merging.
+ * @param {Project} sharedProject
+ * @param {Record<string, unknown>} localTargets
+ * @returns {{ project: Project, sources: Record<string, "shared" | "local"> } | { refusal: SchemaRefusal }}
+ */
+export function overlayTargets(sharedProject, localTargets) {
+  const knownTargets = Object.keys(sharedProject.targets);
+  for (const slug of Object.keys(localTargets)) {
+    if (!Object.hasOwn(sharedProject.targets, slug)) {
+      return {
+        refusal: {
+          code: "project_local_target_unknown",
+          path: "project.local.md",
+          target: slug,
+          known_targets: knownTargets,
+          hint: `Local Target \`${slug}\` in \`.qa/project.local.md\` is not a valid shared Target in \`.qa/project.md\` (${knownTargets.length ? knownTargets.join(", ") : "none"}).`,
+        },
+      };
+    }
+  }
+  const parsed = parseTargets(localTargets);
+  if (parsed.invalidTargets.length > 0) {
+    const first = parsed.invalidTargets[0];
+    return {
+      refusal: {
+        code: "project_local_invalid",
+        path: "project.local.md",
+        target: first.key,
+        invalid_targets: parsed.invalidTargets,
+        hint: `Invalid local Target \`${first.key}\` in \`.qa/project.local.md\`: ${first.reason}`,
+      },
+    };
+  }
+
+  /** @type {Record<string, string>} */
+  const targets = {};
+  /** @type {Record<string, "shared" | "local">} */
+  const sources = {};
+  for (const [slug, url] of Object.entries(sharedProject.targets)) {
+    if (Object.hasOwn(parsed.targets, slug)) {
+      targets[slug] = parsed.targets[slug];
+      sources[slug] = "local";
+    } else {
+      targets[slug] = url;
+      sources[slug] = "shared";
+    }
+  }
+  return {
+    project: { ...sharedProject, targets },
+    sources,
+  };
 }

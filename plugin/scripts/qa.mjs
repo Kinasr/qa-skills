@@ -13,6 +13,7 @@ import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isUsageError, parseCall, usageError } from "./lib/v2/args.mjs";
 import { resolveDefaultQaRoot } from "./lib/v2/init.mjs";
+import { emptyOverlayState, gateAccessOverlay, loadProjectOverlay } from "./lib/v2/local-overlay.mjs";
 import { MODES } from "./lib/v2/modes.mjs";
 import { normalizeText } from "./lib/v2/parse.mjs";
 import { readProject } from "./lib/v2/schema-guard.mjs";
@@ -63,6 +64,7 @@ async function main(argv) {
     ({ mode, action } = call);
     const modeDef = MODES[mode];
     const projectPolicy = call.entry.projectPolicy ?? ("actions" in modeDef && modeDef.actions ? modeDef.projectPolicy : undefined) ?? "required";
+    const localOverlayPolicy = call.entry.localOverlayPolicy ?? ("actions" in modeDef && modeDef.actions ? modeDef.localOverlayPolicy : undefined) ?? "required";
     root = call.root === undefined
       ? (findRoot(cwd) ?? (projectPolicy === "optional" ? resolveDefaultQaRoot(cwd) : null))
       : resolve(cwd, call.root);
@@ -70,10 +72,48 @@ async function main(argv) {
     if ("refusal" in read && !(projectPolicy === "optional" && read.refusal.code === "qa_missing")) {
       return { exit: 1, json: { mode, ...(action && { action }), ok: false, refusals: [read.refusal] } };
     }
-    const project = "refusal" in read ? null : read.project;
+    const sharedProject = "refusal" in read ? null : read.project;
+    let project = sharedProject;
+    let overlay = emptyOverlayState(sharedProject);
+
+    if (localOverlayPolicy === "required") {
+      if (sharedProject !== null) {
+        const overlayRes = loadProjectOverlay(root, sharedProject);
+        if (overlayRes.refusal !== null) {
+          return { exit: 1, json: { mode, ...(action && { action }), ok: false, refusals: [overlayRes.refusal] } };
+        }
+        project = overlayRes.project;
+        overlay = overlayRes.overlay;
+      }
+      if (root !== null) {
+        const accessSet = gateAccessOverlay(root);
+        if (accessSet.refusal !== null) {
+          return { exit: 1, json: { mode, ...(action && { action }), ok: false, refusals: [accessSet.refusal] } };
+        }
+        overlay = { ...overlay, access_local: accessSet.local !== null };
+      }
+    } else if (localOverlayPolicy === "report" && root !== null) {
+      const overlayRes = loadProjectOverlay(root, sharedProject);
+      if (overlayRes.refusal !== null) {
+        project = sharedProject;
+        overlay = overlayRes.overlay;
+      } else {
+        project = overlayRes.project;
+        overlay = overlayRes.overlay;
+      }
+      const accessSet = gateAccessOverlay(root);
+      overlay = {
+        ...overlay,
+        access_local: accessSet.local !== null || accessSet.refusal?.code === "access_local_invalid" || accessSet.refusal?.code === "access_local_requires_access_md" || accessSet.refusal?.path === "access.local.md",
+        access_local_refusal: accessSet.refusal,
+      };
+    }
+
     const input = call.options.input;
     const baseCtx = {
       root: /** @type {string} */ (root),
+      sharedProject,
+      overlay,
       options: call.options,
       cwd,
       env: process.env,

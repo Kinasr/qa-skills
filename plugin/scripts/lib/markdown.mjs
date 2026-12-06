@@ -191,3 +191,13 @@ export function table(headers, rows, { empty = "none" } = {}) {
 export function list(xs, joiner = "and") {
   return xs.length < 2 ? xs.join("") : `${xs.slice(0, -1).join(", ")} ${joiner} ${xs.at(-1)}`;
 }
+
+/**
+ * Removes a leading byte-order mark and turns `\r\n` and a lone `\r` into `\n`, before any line is
+ * split or any YAML is parsed.
+ * @param {string} text
+ * @returns {string}
+ */
+export function normalizeText(text) {
+  return text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+}

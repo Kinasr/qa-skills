@@ -74,8 +74,7 @@ failed and how to proceed without citing internal refusal codes, and stop.
    - **Code lens (Tier 3):** reads [the audit format contract](../references/audit-format.md) and
      [the code audit procedure](../references/audit-code.md), returning findings and inspected
      1-hop file paths.
-   - **Live probe lens (Tier 4, optional):** when a non-production target is configured in
-     `.qa/project.md` and reachable, reads [the audit format contract](../references/audit-format.md)
+   - **Live probe lens (Tier 4, optional):** when a non-production target is configured (read the active Target origin from `qa.mjs` CLI output rather than reading `.qa/project.md` directly so `.qa/project.local.md` overrides apply) and reachable, reads [the audit format contract](../references/audit-format.md)
      and [the live probe procedure](../references/audit-probe.md), using read-only `qa.mjs probe`
      within the 40-action cap and returning scrubbed single-line observed facts plus findings.
 5. **Reconcile findings and digests.** If the code lens read 1-hop repository files outside the diff,

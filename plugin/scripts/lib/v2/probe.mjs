@@ -6,7 +6,7 @@
 import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { cliLoginUser, headerCredential, isHeaderOnly, isNoLogin, isRepoRelativePath } from "../access-note.mjs";
-import { matchAccessNotes, readAccessNotes } from "../access-read.mjs";
+import { matchAccessNotes, readAccessNotes, readAccessSet } from "../access-read.mjs";
 import { authFiles, checkoutRoots, credentialEnvRefusal, isGitRepoDir, resolveAuthKey } from "../credential-source.mjs";
 import { credentialIn, scrubJsonValue, scrubPageText, scrubText, secretsIn, stripUrlQueries } from "../credentials.mjs";
 import { isMap } from "../dialect.mjs";
@@ -39,7 +39,10 @@ import { newRunDir, newRunId } from "../run-dir.mjs";
 import { parseProbeCommand } from "../tester-command.mjs";
 import { errorLine, inlineBody, parseTesterRequest, responseOf } from "../tester-request.mjs";
 import { usageError } from "./args.mjs";
+import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
+import { filterNotesByOrigin } from "./role-resolve.mjs";
 
+/** @import { ParsedAccessNote } from "../access-read.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { ExecutionGuard, ExecutionGuardStop, ExecutionSession, GuardUnreadableError } from "../execution-guard.mjs" */
 /** @import { ResolvedHeaderCredential } from "../header-credential.mjs" */
@@ -60,6 +63,15 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
   "no_targets",
   "target_malformed",
   "off_target_url",
+  "target_origin_no_access_note",
+  "project_local_key_forbidden",
+  "project_local_target_unknown",
+  "project_local_invalid",
+  "access_local_invalid",
+  "access_local_requires_access_md",
+  "local_overlay_tracked",
+  "local_overlay_not_ignored",
+  "local_overlay_symlink_outside",
   "not_open",
   "closed",
   "stopped",
@@ -128,6 +140,7 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
  *   loadKnownSecrets: typeof loadKnownSecrets,
  *   readHeaderCredential: typeof readHeaderCredential,
  *   readAccessNotes: typeof readAccessNotes,
+ *   readAccessSet: typeof readAccessSet,
  *   matchAccessNotes: typeof matchAccessNotes,
  *   checkoutRoots: typeof checkoutRoots,
  *   platformContext?: PlatformContext,
@@ -161,6 +174,7 @@ export const PROBE_DEFAULT_DEPS = {
   loadKnownSecrets,
   readHeaderCredential,
   readAccessNotes,
+  readAccessSet,
   matchAccessNotes,
   checkoutRoots,
 };
@@ -389,9 +403,10 @@ function resolveSavedLoginState(deps, root, named, accessKey) {
  * @param {string} urlHref
  * @param {string | undefined} roleOption
  * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {readonly ParsedAccessNote[]} [loadedNotes]
  * @returns {{ role: string, acc: string | null, loginStatePath: string | null, hasHeader: boolean, loginUrl: string | null, refusal?: never } | { refusal: V2Result, role?: never, acc?: never, loginStatePath?: never, hasHeader?: never, loginUrl?: never }}
  */
-function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets) {
+function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedNotes = undefined) {
   if (roleOption === undefined) {
     return { role: "-", acc: null, loginStatePath: null, hasHeader: false, loginUrl: null };
   }
@@ -399,7 +414,7 @@ function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets) {
   if (!role || role === "-") {
     return { refusal: refuse("probe_login_required", "`--role` requires a non-empty Role name configured in `.qa/access.md`.") };
   }
-  const notes = deps.readAccessNotes(root);
+  const notes = loadedNotes ?? deps.readAccessNotes(root);
   const uri = `url:${urlHref}`;
   const matched = deps.matchAccessNotes([uri], notes, { role })[uri];
   if (!matched) {
@@ -540,12 +555,20 @@ function runOpen(deps, [rawUrl], ctx) {
   }
   const origin = parsedUrl.origin;
   if (!targetOrigins.includes(origin)) {
-    return refuse("off_target_url", `Target URL origin \`${origin}\` is not listed in \`.qa/project.md\` \`targets\`.`, {
+    const targetSourceText = ctx.overlay?.project_local
+      ? "`.qa/project.md` or `.qa/project.local.md`"
+      : "`.qa/project.md`";
+    return refuse("off_target_url", `Target URL origin \`${origin}\` is not listed in ${targetSourceText} \`targets\`.`, {
       origin,
       targets: targetOrigins,
     });
   }
   const allowedOrigins = targetOrigins.filter((o) => o !== origin);
+
+  const accessSet = deps.readAccessSet(ctx.root, { checkStanding: false, validate: false });
+  if (accessSet.refusal !== null) {
+    return refuse(accessSet.refusal.code, accessSet.refusal.hint, accessSet.refusal);
+  }
 
   const secretsCheck = verifyAndLoadSecrets(deps, ctx.root);
   if (secretsCheck.refusal) return secretsCheck.refusal;
@@ -553,7 +576,70 @@ function runOpen(deps, [rawUrl], ctx) {
   const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
 
   const roleOpt = typeof ctx.options.role === "string" ? ctx.options.role : undefined;
-  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets);
+  if (roleOpt !== undefined) {
+    const localMatchingTargets = Object.entries(ctx.project.targets)
+      .filter(([, url]) => new URL(url).origin === origin)
+      .filter(([slug]) => (ctx.overlay?.target_sources?.[slug] ?? "shared") === "local")
+      .map(([slug]) => slug);
+    if (localMatchingTargets.length > 0 && filterNotesByOrigin(accessSet.notes, origin).length === 0) {
+      const sharedTargets = (ctx.sharedProject ?? ctx.project).targets;
+      const sharedNotes = (accessSet.shared?.access_notes ?? []).map((e) => ({
+        ...e.data,
+        key: e.key,
+        rel: e.rel,
+        source: e.source,
+        line: e.line,
+      }));
+      /** @type {string | null} */
+      let sharedOrigin = null;
+      /** @type {ParsedAccessNote | null} */
+      let sharedNote = null;
+      for (const slug of localMatchingTargets) {
+        const sharedUrl = sharedTargets[slug];
+        if (!sharedUrl) continue;
+        try {
+          const candidateOrigin = new URL(sharedUrl).origin;
+          if (sharedOrigin === null) sharedOrigin = candidateOrigin;
+          const hit = filterNotesByOrigin(sharedNotes, candidateOrigin)[0] ?? null;
+          if (hit) {
+            sharedOrigin = candidateOrigin;
+            sharedNote = /** @type {ParsedAccessNote} */ (hit);
+            break;
+          }
+        } catch {
+          // Ignore invalid shared URL.
+        }
+      }
+      const trimmedRole = roleOpt.trim();
+      const skeleton = [
+        `### acc_${localMatchingTargets[0].replace(/_/g, "-")}-local: Local login for ${localMatchingTargets[0]}`,
+        "```yaml",
+        `match: ["url:${origin}/"]`,
+        ...(trimmedRole && trimmedRole !== "-" ? [`role: ${trimmedRole}`] : []),
+        "via: cli:playwright-cli",
+        `identifiers: {login_state: .qa/.auth/${localMatchingTargets[0]}.json}`,
+        "```",
+      ].join("\n");
+      return safe(refuse(
+        "target_origin_no_access_note",
+        [
+          `Local target(s) \`${localMatchingTargets.join(", ")}\` resolve to \`${origin}\` (from \`.qa/project.local.md\`), and no Access note matches that origin.`,
+          ...(sharedNote && sharedOrigin
+            ? [`Shared note \`${sharedNote.key}\` (for \`${sharedOrigin}\`) is not used because credentials are never carried across origins.`]
+            : []),
+          `Add a note to \`.qa/access.local.md\`, for example:\n${skeleton}`,
+        ].join(" "),
+        {
+          targets: localMatchingTargets,
+          origin,
+          origin_file: ".qa/project.local.md",
+          ...(sharedNote && sharedOrigin ? { shared_note: sharedNote.key, shared_origin: sharedOrigin } : {}),
+        },
+      ));
+    }
+  }
+
+  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets, accessSet.notes);
   if (roleRes.refusal) return safe(roleRes.refusal);
 
   const dirOpt = typeof ctx.options.dir === "string" && ctx.options.dir !== "" ? resolve(ctx.cwd, ctx.options.dir) : undefined;
@@ -697,6 +783,7 @@ function runOpen(deps, [rawUrl], ctx) {
       run_id: runId,
       origin,
       allowed_origins: allowedOrigins,
+      local: summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), accessSet),
       guard: guardTelemetry(guard),
     },
   });
@@ -1132,18 +1219,21 @@ export function probeMode(deps = PROBE_DEFAULT_DEPS) {
         usage: "probe do <command> [<arg>...] --dir <run-dir>",
         options: { dir: "value" },
         tailOptions: ["dir", "root"],
+        localOverlayPolicy: "skip",
         positionals: { min: 1, max: Infinity },
         run: (args, ctx) => runDo(deps, args, ctx),
       },
       request: {
         usage: "probe request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>",
         options: { dir: "value", query: "values", header: "values" },
+        localOverlayPolicy: "skip",
         positionals: { min: 2, max: 2 },
         run: (args, ctx) => runRequest(deps, args, ctx),
       },
       close: {
         usage: "probe close --dir <run-dir>",
         options: { dir: "value" },
+        localOverlayPolicy: "skip",
         positionals: { min: 0, max: 0 },
         run: (_args, ctx) => runClose(deps, ctx),
       },

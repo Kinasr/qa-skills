@@ -85,8 +85,8 @@ failed and how to proceed without citing internal refusal codes, and stop.
 3. **Batch-mint `tc_<8>` IDs and fan out `qa-filler` subagents.** Once the engineer confirms the
    split (or limits `<scenario>` scope), estimate the needed Test Cases and call
    `mint case --count <n>` (`1`–`100`). Spawn one read-only `qa-filler` subagent per target scenario
-   file (using the `.qa/project.md` `tiers.standard` model label when configured, otherwise
-   `inherit`), passing its assigned `tc_<8>` IDs, the relevant Rule texts, relevant Conventions
+   file (using the `tiers.standard` model label from `.qa/project.md` when configured, otherwise
+   `inherit`; never read Target origins directly from `.qa/project.md`—use CLI output when needed), passing its assigned `tc_<8>` IDs, the relevant Rule texts, relevant Conventions
    (`## General` and `## Test Design`), sibling Case summaries, and any confirmed remarks. Never
    assign two concurrent `qa-filler` subagents to the same scenario file.
 4. **Check sibling duplicates inline and stage writes.** Collect each `qa-filler` subagent's

@@ -18,9 +18,9 @@ import {
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { cliLoginUser, isHeaderOnly } from "../access-note.mjs";
-import { readAccessNotes } from "../access-read.mjs";
+import { readAccessNotes, readAccessSet } from "../access-read.mjs";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
-import { scrubText, stripUrlQueries } from "../credentials.mjs";
+import { aliasOrigins, scrubText, stripUrlQueries } from "../credentials.mjs";
 import { isMap, parseYaml } from "../dialect.mjs";
 import { inFlight, launch, settle } from "../dispatch.mjs";
 import { isExecuteStateError, loadState, newRunState, saveState } from "../execute-state.mjs";
@@ -45,18 +45,19 @@ import { byCodeUnit, collectUpstreamRuleAncestors, lookup, outbound } from "./gr
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { checkComplete } from "./impact.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
+import { emptyOverlayState, localOriginAliases, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { PLAN_DEFAULT_DEPS, planMode } from "./plan.mjs";
 import { PRIORITIES } from "./plan-schema.mjs";
 import { mergeExecutionProofs } from "./proof-merge.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
-import { resolveCaseRole } from "./role-resolve.mjs";
+import { filterNotesByOrigin, resolveCaseRole } from "./role-resolve.mjs";
 import { inGraph, toPosix } from "./schema.mjs";
 import { validateTesterReportContent } from "./tester.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ParsedAccessNote } from "../access-read.mjs" */
-/** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { KnownSecretInput, OriginAlias } from "../credentials.mjs" */
 /** @import { ExecuteDispatchState } from "../execute-state.mjs" */
 /** @import { ExecutionGuard } from "../execution-guard.mjs" */
 /** @import { PlatformContext } from "../platform.mjs" */
@@ -79,6 +80,15 @@ import { writeQaV2 } from "./write-qa.mjs";
 export const EXECUTE_REFUSAL_CODES = Object.freeze([
   "target_required",
   "target_unknown",
+  "target_origin_no_access_note",
+  "project_local_key_forbidden",
+  "project_local_target_unknown",
+  "project_local_invalid",
+  "access_local_invalid",
+  "access_local_requires_access_md",
+  "local_overlay_tracked",
+  "local_overlay_not_ignored",
+  "local_overlay_symlink_outside",
   "role_required",
   "role_unknown",
   "role_ambiguous",
@@ -153,6 +163,7 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   playwrightCliVersion: typeof playwrightCliVersion,
  *   runSelection: typeof runSelection,
  *   readAccessNotes: typeof readAccessNotes,
+ *   readAccessSet: typeof readAccessSet,
  *   loadWorkingGraph: typeof loadWorkingGraph,
  *   scrub: ExecuteScrubDeps,
  *   platformContext?: PlatformContext,
@@ -173,6 +184,7 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   mode: "browser" | "api",
  *   role: string | null,
  *   note_key: string | null,
+ *   note_in_shared?: boolean,
  *   resolution_tier: string,
  *   kind: "role" | "default_note" | "unauthenticated",
  *   cap: number,
@@ -195,6 +207,9 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   dirty: boolean,
  *   warnings: string[],
  *   target: { slug: string, origin: string },
+ *   target_source?: "shared" | "local",
+ *   local_override?: boolean,
+ *   local_origin_aliases?: readonly OriginAlias[],
  *   allowed_origins: string[],
  *   mode: ExecutionMode,
  *   plan_id: string | null,
@@ -237,6 +252,7 @@ export const EXECUTE_DEFAULT_DEPS = {
   playwrightCliVersion,
   runSelection,
   readAccessNotes,
+  readAccessSet,
   loadWorkingGraph,
   scrub: {
     loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
@@ -567,18 +583,19 @@ function collectCaseRuleContext(graph, caseId) {
  * @param {ExecuteProjectConfig} execConfig
  * @param {readonly string[]} scheduledFeatures
  * @param {string | undefined} explicitTarget
- * @returns {{ ok: true, slug: string, origin: string, allowedOrigins: string[] } | { ok: false, refusal: ExecuteRefusal }}
+ * @returns {{ ok: true, slug: string, origin: string, allowedOrigins: string[], source: "shared" | "local" } | { ok: false, refusal: ExecuteRefusal }}
  */
 function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget) {
   const targets = ctx.project.targets;
   const targetNames = Object.keys(targets);
-  /** @type {(name: string) => { slug: string, origin: string, allowedOrigins: string[] }} */
+  /** @type {(name: string) => { slug: string, origin: string, allowedOrigins: string[], source: "shared" | "local" }} */
   const buildTarget = (name) => {
     const origin = new URL(targets[name]).origin;
     const allowedOrigins = [...new Set(Object.values(targets).map((u) => new URL(u).origin))].filter(
       (o) => o !== origin,
     );
-    return { slug: name, origin, allowedOrigins };
+    const source = ctx.overlay?.target_sources?.[name] ?? "shared";
+    return { slug: name, origin, allowedOrigins, source };
   };
 
   if (explicitTarget !== undefined) {
@@ -659,9 +676,96 @@ function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget
       code: "target_required",
       known_targets: targetNames,
       hint: targetNames.length === 0
-        ? "No `targets` are configured in `.qa/project.md`; configure one with `/qa-init`."
+        ? `No \`targets\` are configured in \`${ctx.overlay?.project_local ? ".qa/project.md` / `.qa/project.local.md" : ".qa/project.md"}\`; configure one with \`/qa-init\`.`
         : `Multiple targets are configured (${targetNames.join(", ")}); pass \`--target <name>\`.`,
     },
+  };
+}
+
+/**
+ * Checks whether a local Target's overridden origin lacks any covering Access note in use and,
+ * if so, returns `target_origin_no_access_note` (refusing credential bridging across origins).
+ * @param {{
+ *   target: { slug: string, origin: string, source: "shared" | "local" },
+ *   sharedOrigin: string | null,
+ *   accessNotes: readonly ParsedAccessNote[],
+ *   sharedAccessNotes: readonly ParsedAccessNote[],
+ *   rawBlock: string,
+ *   caseTitle: string,
+ *   verifiesRules: readonly VerifiesRuleContext[],
+ *   optRole: string | undefined,
+ *   optDefaultRole: string | undefined,
+ *   optUnauthenticated: boolean,
+ * }} input
+ * @returns {ExecuteRefusal | null}
+ */
+function buildLocalNoAccessNoteRefusal({
+  target,
+  sharedOrigin,
+  accessNotes,
+  sharedAccessNotes,
+  rawBlock,
+  caseTitle,
+  verifiesRules,
+  optRole,
+  optDefaultRole,
+  optUnauthenticated,
+}) {
+  if (target.source !== "local") return null;
+  if (filterNotesByOrigin(accessNotes, target.origin).length > 0) return null;
+
+  const sharedRes = sharedOrigin
+    ? resolveCaseRole({
+        notes: sharedAccessNotes,
+        targetOrigin: sharedOrigin,
+        caseText: rawBlock,
+        caseTitle,
+        verifiesRules,
+      })
+    : null;
+
+  if (optRole === undefined && optDefaultRole === undefined && sharedRes?.ok && sharedRes.resolution.tier === "case_unauthenticated") {
+    return null;
+  }
+
+  const roleBound =
+    optRole !== undefined ||
+    optDefaultRole !== undefined ||
+    (sharedRes !== null &&
+      (sharedRes.ok
+        ? ["flag_role", "case_actor_lead", "case_prose", "rule_prose", "flag_default_role"].includes(sharedRes.resolution.tier)
+        : sharedRes.refusal.code === "role_ambiguous"));
+
+  if (optUnauthenticated && !roleBound) return null;
+
+  const sharedNote = sharedOrigin
+    ? ((sharedRes?.ok ? sharedRes.resolution.note : null) ?? filterNotesByOrigin(sharedAccessNotes, sharedOrigin)[0] ?? null)
+    : null;
+  const skeletonRole = optRole ?? optDefaultRole ?? (sharedRes?.ok ? sharedRes.resolution.role : null);
+  const skeleton = [
+    `### acc_${target.slug.replace(/_/g, "-")}-local: Local login for ${target.slug}`,
+    "```yaml",
+    `match: ["url:${target.origin}/"]`,
+    ...(skeletonRole ? [`role: ${skeletonRole}`] : []),
+    "via: env:LOCAL_PASSWORD",
+    "identifiers: {user: local-user}",
+    "```",
+  ].join("\n");
+
+  return {
+    code: "target_origin_no_access_note",
+    target: target.slug,
+    origin: target.origin,
+    origin_file: ".qa/project.local.md",
+    ...(sharedNote && sharedOrigin ? { shared_note: sharedNote.key, shared_origin: sharedOrigin } : {}),
+    hint: [
+      `Target \`${target.slug}\` resolves to \`${target.origin}\` (from \`.qa/project.local.md\`), and no Access note matches that origin.`,
+      ...(sharedNote && sharedOrigin
+        ? [`Shared note \`${sharedNote.key}\` (for \`${sharedOrigin}\`) is not used because credentials are never carried across origins.`]
+        : []),
+      `Add a note to \`.qa/access.local.md\`, for example:\n${skeleton}`,
+      ...(!roleBound ? ["If this Case requires no login, re-run with `--unauthenticated`."] : []),
+    ].join(" "),
   };
 }
 
@@ -874,7 +978,27 @@ async function runPlan(deps, positionals, ctx) {
   if (!targetRes.ok) return refuse("plan", targetRes.refusal);
   const target = targetRes;
 
-  const accessNotes = deps.readAccessNotes(ctx.root);
+  const accessSet = deps.readAccessSet(ctx.root, { checkStanding: false, validate: false });
+  if (accessSet.refusal !== null) return refuse("plan", accessSet.refusal);
+  const accessNotes = accessSet.notes;
+  const sharedAccessNotes = (accessSet.shared?.access_notes ?? []).map((e) => ({
+    ...e.data,
+    key: e.key,
+    rel: e.rel,
+    source: e.source,
+    line: e.line,
+  }));
+  const sharedNoteKeys = new Set(sharedAccessNotes.map((n) => n.key));
+  const localNoteKeys = new Set((accessSet.local?.access_notes ?? []).map((e) => e.key));
+  const sharedTargetUrl = (ctx.sharedProject ?? ctx.project).targets[target.slug];
+  let sharedOrigin = null;
+  if (sharedTargetUrl) {
+    try {
+      sharedOrigin = new URL(sharedTargetUrl).origin;
+    } catch {
+      sharedOrigin = null;
+    }
+  }
   /** @type {Map<string, Map<string, { rawBlock: string }>>} */
   const rawBlockCache = new Map();
   /** @param {string} relPath @param {string} caseId @returns {string} */
@@ -897,11 +1021,27 @@ async function runPlan(deps, positionals, ctx) {
 
   /** @type {ManualQueueItem[]} */
   const manualQueue = [];
+  let usedLocalManualNote = false;
   for (let i = 0; i < manualEntries.length; i++) {
     const entry = manualEntries[i];
     const c = entry.node;
     const rawBlock = getRawCaseBlock(c.path, c.id);
     const { verifiesRules, ruleFeatures } = collectCaseRuleContext(working.graph, c.id);
+    const noNoteRefusal = buildLocalNoAccessNoteRefusal({
+      target,
+      sharedOrigin,
+      accessNotes,
+      sharedAccessNotes,
+      rawBlock,
+      caseTitle: c.title,
+      verifiesRules,
+      optRole,
+      optDefaultRole,
+      optUnauthenticated,
+    });
+    if (noNoteRefusal !== null) {
+      return refuse("plan", { ...noNoteRefusal, case_id: c.id });
+    }
     const roleRes = resolveCaseRole({
       notes: accessNotes,
       targetOrigin: target.origin,
@@ -916,6 +1056,9 @@ async function runPlan(deps, positionals, ctx) {
       return refuse("plan", { ...roleRes.refusal, case_id: c.id });
     }
     const { resolution } = roleRes;
+    if (resolution.note !== null && localNoteKeys.has(resolution.note.key)) {
+      usedLocalManualNote = true;
+    }
     const noteIsHeaderOnly = resolution.note !== null && isHeaderOnly(resolution.note);
     const targetMode = execConfig.execute.target_modes[target.slug];
     const resolvedCaseMode = requestedMode === "browser"
@@ -936,6 +1079,7 @@ async function runPlan(deps, positionals, ctx) {
       mode: resolvedCaseMode,
       role: resolution.role,
       note_key: resolution.note?.key ?? null,
+      ...(resolution.note !== null && { note_in_shared: sharedNoteKeys.has(resolution.note.key) }),
       resolution_tier: resolution.tier,
       kind: resolution.kind,
       cap: 10 + 5 * countActionCapUnits(rawBlock),
@@ -988,6 +1132,7 @@ async function runPlan(deps, positionals, ctx) {
   const automatedResults = [];
   /** @type {Set<string>} */
   const failedCaseIds = new Set();
+  let ranAnySelection = false;
 
   if (automatedEntries.length > 0) {
     /** @type {Map<string, Set<string>>} */
@@ -1064,6 +1209,7 @@ async function runPlan(deps, positionals, ctx) {
       };
       const outDir = join(runDir, "automation", String(invocation++));
       deps.fs.mkdir(outDir, { recursive: true });
+      ranAnySelection = true;
       const outcome = deps.runSelection({
         selection,
         runner: runnerConfig.test_runner,
@@ -1108,6 +1254,11 @@ async function runPlan(deps, positionals, ctx) {
   });
   saveState(runDir, dispatchState);
 
+  const usedLocalAutoNote = ranAnySelection && filterNotesByOrigin(accessNotes, target.origin).some((n) => n.source === "local");
+  const localOverride = target.source === "local" || usedLocalManualNote || usedLocalAutoNote;
+  const originAliases = localOriginAliases(ctx.sharedProject ?? ctx.project, ctx.project);
+  const localSummary = summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), accessSet);
+
   /** @type {ExecuteRunManifest} */
   const runManifest = {
     version: 2,
@@ -1117,6 +1268,9 @@ async function runPlan(deps, positionals, ctx) {
     dirty,
     warnings,
     target: { slug: target.slug, origin: target.origin },
+    target_source: target.source,
+    ...(localOverride && { local_override: true }),
+    ...(originAliases.length > 0 && { local_origin_aliases: originAliases }),
     allowed_origins: target.allowedOrigins,
     mode: requestedMode,
     plan_id: planId ?? null,
@@ -1140,6 +1294,8 @@ async function runPlan(deps, positionals, ctx) {
       commit_sha: headCommit,
       dirty,
       warnings,
+      target: { slug: target.slug, origin: target.origin },
+      local: localSummary,
       automated: automatedResults,
       manual_queue: manualQueue.map((item) => ({
         id: item.id,
@@ -1401,6 +1557,8 @@ function runNext(deps, ctx) {
   }
 
   const item = /** @type {ManualQueueItem} */ (byId.get(candidate.id));
+  const accessSet = deps.readAccessSet(manifest.root, { checkStanding: false, validate: false });
+  if (accessSet.refusal !== null) return refuse("next", accessSet.refusal);
   if (item.note_key !== null) {
     state.locks[item.note_key] = { mode: "exclusive", holders: [item.id] };
   }
@@ -1411,7 +1569,7 @@ function runNext(deps, ctx) {
   writeJsonAtomic(join(runDir, RUN_FILE), manifest);
 
   // Initialize `<run-dir>/executions/<id>/guard.json` so `qa.mjs tester` works immediately.
-  const notes = deps.readAccessNotes(manifest.root);
+  const notes = accessSet.notes;
   /** @type {ParsedAccessNote | null} */
   const note = item.note_key ? notes.find((n) => n.key === item.note_key) ?? null : null;
   const loginUser = cliLoginUser(note);
@@ -1712,28 +1870,33 @@ function runIngest(deps, ctx) {
   const finalDirty = Boolean(manifest.dirty || dirtyNow);
 
   const scrub = makeScrubber(deps, ctx.root);
+  const aliases = manifest.local_origin_aliases ?? [];
+  const scrubCommitted = (/** @type {unknown} */ text) => aliasOrigins(scrub(text), aliases);
   const finishedAt = deps.now().toISOString();
 
   /** @type {ExecutionAutomationEntry[]} */
   const automations = manifest.automated.map((a) => ({
-    key: scrub(a.key),
+    key: scrubCommitted(a.key),
     status: a.status,
     finished_at: a.finished_at,
-    diagnostics: a.diagnostics.map((d) => scrub(d)).filter(Boolean),
+    diagnostics: a.diagnostics.map((d) => scrubCommitted(d)).filter(Boolean),
   }));
 
   /** @type {ExecutionCaseEntry[]} */
   const cases = [];
   for (const item of manifest.manual_queue) {
+    const committedNoteKey = item.note_in_shared === false || item.note_key === null
+      ? null
+      : scrubCommitted(item.note_key);
     if (item.status === "recorded" && item.recorded_cases && item.recorded_cases.length > 0) {
       for (const rc of item.recorded_cases) {
         cases.push({
           id: rc.id,
           status: rc.status,
           finished_at: item.finished_at ?? finishedAt,
-          note_key: item.note_key === null ? null : scrub(item.note_key),
-          seen: rc.seen === null ? null : scrub(rc.seen),
-          actual: rc.actual === null ? null : scrub(rc.actual),
+          note_key: committedNoteKey,
+          seen: rc.seen === null ? null : scrubCommitted(rc.seen),
+          actual: rc.actual === null ? null : scrubCommitted(rc.actual),
         });
       }
     } else {
@@ -1741,7 +1904,7 @@ function runIngest(deps, ctx) {
         id: item.case_id,
         status: "incomplete",
         finished_at: finishedAt,
-        note_key: item.note_key === null ? null : scrub(item.note_key),
+        note_key: committedNoteKey,
         seen: null,
         actual: null,
       });
@@ -1752,10 +1915,11 @@ function runIngest(deps, ctx) {
     run_id: manifest.run_id,
     commit_sha: manifest.commit_sha,
     finished_at: finishedAt,
-    target: scrub(manifest.target.slug),
+    target: scrubCommitted(manifest.target.slug),
     mode: manifest.mode,
     dirty: finalDirty,
-    plan_id: manifest.plan_id === null ? null : scrub(manifest.plan_id),
+    plan_id: manifest.plan_id === null ? null : scrubCommitted(manifest.plan_id),
+    ...(manifest.local_override === true && { local_override: true }),
     automations,
     cases,
   });

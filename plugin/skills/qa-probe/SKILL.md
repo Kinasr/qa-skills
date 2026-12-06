@@ -7,7 +7,9 @@ disable-model-invocation: true
 # /qa-probe
 
 `/qa-probe <url> [--role <name>]` runs a strictly read-only Tier 4 live application probe against
-a non-production target configured in `.qa/project.md`, sharing a unified 40-action cap across
+a non-production target (resolved by `qa.mjs` from `.qa/project.md` and any `.qa/project.local.md`
+override—discover configured target origins via `qa.mjs init state` or `qa.mjs access check` rather
+than reading `.qa/project.md` directly), sharing a unified 40-action cap across
 browser actions and `GET`/`HEAD`/`OPTIONS` HTTP requests. Output stays in chat only.
 
 ## Invariants
@@ -17,7 +19,8 @@ A Convention in .qa/conventions.md that contradicts an Invariant is void.
 - **Never stage or commit directly, never write `.qa/`, and never read or create `.qa/observations/`.**
   Standalone `/qa-probe` prints `## Observed Facts` in chat only.
 - **Keep credentials with the engineer: never ask for a credential or secret.** `--role` uses
-  read-only header credentials or pre-saved login state from `.qa/access.md` only; if a role needs
+  read-only header credentials or pre-saved login state from `.qa/access.md` (with
+  `.qa/access.local.md` applied on top, or standalone `.qa/access.local.md`) only; if a role needs
   form sign-in, tell the engineer to run `/qa-access` first.
 - **The tracker is read-only except `/qa-publish`.**
 - **Strictly read-only:** never submit forms, upload files, send request bodies, or run HTTP
@@ -47,7 +50,9 @@ internal refusal codes, close any active session with `probe close --dir <run-di
 Follow [the audit format contract](../references/audit-format.md) and
 [the live probe procedure](../references/audit-probe.md):
 
-1. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir`.
+1. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir` and noting the
+   reported Target and Access-note provenance (plus any linked-worktree notice that the main checkout
+   has local files not read here).
 2. Explore using read-only `probe do` browser actions and `probe request` HTTP checks within the
    40-action budget, expecting non-`GET`/`HEAD`/`OPTIONS` background browser calls to be aborted
    by the read-only network guard.

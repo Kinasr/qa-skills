@@ -1,20 +1,34 @@
 // @ts-check
 // Private CLI credential resolution and `loadKnownSecrets` loader. Only metadata, safe refusals,
 // and scrubber inputs stay inside CLI callers; never emit resolved values.
-import { ACCESS_TRAIN_KEY, credentialSource, headerCredential, isHeaderCredentialSource } from "./access-note.mjs";
-import { readAccessNotes } from "./access-read.mjs";
+import { credentialSource, headerCredential, isHeaderCredentialSource } from "./access-note.mjs";
+import { readAccessSet, readAllAccessNotes } from "./access-read.mjs";
 import { authKeyOf } from "./auth-template.mjs";
-import { scrubJsonValue, scrubText } from "./credentials.mjs";
-import { authFiles, checkoutRoots, isGitRepoDir, readAuthEntries, readSecret, resolveAuthKey, resolveCredential } from "./credential-source.mjs";
-import { isMap } from "./dialect.mjs";
-import { dirname, resolve } from "node:path";
+import { authFiles, collectKnownSecrets, resolveAuthKey, resolveCredential } from "./credential-source.mjs";
 
 /** @import { AccessNote } from "./access-note.mjs" */
-/** @import { AccessEntry, AccessFile, ParsedAccessNote } from "./access-read.mjs" */
+/** @import { ParsedAccessNote } from "./access-read.mjs" */
 /** @import { KnownSecretInput } from "./credentials.mjs" */
 /** @import { CredentialSourceRefusal } from "./credential-source.mjs" */
 
 /** @typedef {{ header: string, scheme?: string, value: string }} ResolvedHeaderCredential */
+
+/**
+ * Refusal returned by `resolveAuthHeaderEnv`, covering both credential-source refusals and
+ * `readAccessSet` local-overlay refusals while carrying `message` for runner diagnostics.
+ * @typedef {{
+ *   code: string,
+ *   message: string,
+ *   hint?: string,
+ *   gitignore_line?: string,
+ *   file?: string,
+ *   checkout?: string,
+ *   key?: string,
+ *   env?: string,
+ *   access?: string,
+ *   [fact: string]: unknown,
+ * }} AuthHeaderEnvRefusal
+ */
 
 /**
  * @typedef {{
@@ -121,28 +135,11 @@ export function readExpiredHeaderCredential(root, note, options = {}) {
 }
 
 /**
- * Resolve Access notes from a `.qa/` root string (index-free) or a pre-built `KeyIndex`.
- * @param {string | Record<string, unknown> | null | undefined} source
- * @returns {ParsedAccessNote[]}
- */
-function notesFrom(source) {
-  if (!source) return [];
-  if (typeof source === "string") return readAccessNotes(source);
-  const index = /** @type {{ access?: AccessFile | null, train?: Map<string, readonly { file: AccessFile }[]> }} */ (source);
-  /** @type {AccessFile | null | undefined} */
-  let file = index.access;
-  if (!file && index.train instanceof Map) {
-    const declared = index.train.get(ACCESS_TRAIN_KEY) ?? [];
-    file = (declared.find(({ file: candidate }) => candidate.data?.key === ACCESS_TRAIN_KEY) ?? declared[0])?.file;
-  }
-  return (/** @type {readonly AccessEntry[]} */ (file?.access_notes ?? [])).map((e) => ({ ...e.data, key: e.key, line: e.line }));
-}
-
-/**
- * Load all `.qa/auth` secrets and Access-note-referenced secrets (`via` including `file:` and
- * `env:NAME` paired with `identifiers.user`, `header_via` with `header`/`scheme`, and
- * `expired_via`), returning `{ entries, headerNames }`. Unrelated `.env` variables are never read.
- * Pass `{ verifyIgnored: false }` on hot runtime steps to avoid spawning `git ls-files`/`check-ignore`.
+ * Load all `.qa/auth` secrets and Access-note-referenced secrets across both shared and local
+ * Access files (`via` including `file:` and `env:NAME` paired with `identifiers.user`,
+ * `header_via` with `header`/`scheme`, and `expired_via`), returning `{ entries, headerNames }`.
+ * Unrelated `.env` variables are never read. Pass `{ verifyIgnored: false }` on hot runtime steps
+ * to avoid spawning `git ls-files`/`check-ignore`.
  * @param {string} root The `.qa` directory.
  * @param {readonly (ParsedAccessNote | AccessNote | string)[]} [notesOrKeys]
  * @param {{ verifyIgnored?: boolean }} [options]
@@ -150,32 +147,21 @@ function notesFrom(source) {
  */
 export function loadKnownSecrets(root, notesOrKeys = undefined, { verifyIgnored = false } = {}) {
   if (!root) return { entries: [], headerNames: [] };
-  const roots = checkoutRoots(root);
-  const inGit = verifyIgnored && isGitRepoDir(dirname(resolve(root)));
-  const authPairs = readAuthEntries(root, { verifyIgnored, roots });
-  /** @type {Map<string, string>} */
-  const authByKey = new Map();
-  /** @type {KnownSecretInput[]} */
-  const entries = [];
-  for (const [k, v] of authPairs) {
-    if (!authByKey.has(k)) authByKey.set(k, v);
-    entries.push(v);
-  }
 
   /** @type {readonly (ParsedAccessNote | AccessNote)[]} */
   let notes;
   if (notesOrKeys === undefined) {
-    notes = notesFrom(root);
+    notes = readAllAccessNotes(root);
   } else {
     const needLookup = notesOrKeys.some((item) => typeof item === "string");
-    const allNotes = needLookup ? notesFrom(root) : [];
-    const byKey = new Map(allNotes.map((n) => [n.key, n]));
+    const allNotes = needLookup ? readAllAccessNotes(root) : [];
     /** @type {Array<ParsedAccessNote | AccessNote>} */
     const selected = [];
     for (const item of notesOrKeys) {
       if (typeof item === "string") {
-        const found = byKey.get(item);
-        if (found) selected.push(found);
+        for (const candidate of allNotes) {
+          if (candidate.key === item) selected.push(candidate);
+        }
       } else if (item && typeof item === "object") {
         selected.push(item);
       }
@@ -183,56 +169,7 @@ export function loadKnownSecrets(root, notesOrKeys = undefined, { verifyIgnored 
     notes = selected;
   }
 
-  /** @type {Set<string>} */
-  const headerNamesSet = new Set();
-
-  /**
-   * @param {string} source
-   * @returns {string | null}
-   */
-  const resolveRef = (source) => {
-    if (source.startsWith("auth:")) {
-      return authByKey.get(source.slice("auth:".length)) ?? null;
-    }
-    if (source.startsWith("env:")) {
-      const name = source.slice("env:".length);
-      const { value } = resolveCredential(root, name, { verifyIgnored: inGit });
-      return value ?? null;
-    }
-    return null;
-  };
-
-  for (const note of notes) {
-    const ids = isMap(note.identifiers) ? note.identifiers : {};
-    const user = typeof ids.user === "string" && ids.user ? ids.user : undefined;
-    const headerName = typeof ids.header === "string" && ids.header.trim() ? ids.header.trim().toLowerCase() : undefined;
-    const scheme = typeof ids.scheme === "string" && ids.scheme.trim() ? ids.scheme : undefined;
-
-    if (headerName && (note.header_via !== undefined || note.expired_via !== undefined)) {
-      headerNamesSet.add(headerName);
-    }
-
-    if (typeof note.via === "string") {
-      if (note.via.startsWith("file:")) {
-        const secret = readSecret(root, { via: note.via }, { verifyIgnored });
-        if (secret.value) entries.push(user ? { value: secret.value, user } : secret.value);
-      } else if (note.via.startsWith("env:") || note.via.startsWith("auth:")) {
-        const value = resolveRef(note.via);
-        if (value) entries.push(user ? { value, user } : value);
-      }
-    }
-
-    for (const field of ["header_via", "expired_via"]) {
-      const src = note[field];
-      if (typeof src !== "string") continue;
-      if (src.startsWith("env:") || src.startsWith("auth:")) {
-        const value = resolveRef(src);
-        if (value) entries.push(scheme ? { value, scheme } : value);
-      }
-    }
-  }
-
-  return { entries, headerNames: [...headerNamesSet] };
+  return collectKnownSecrets(root, notes, { verifyIgnored });
 }
 
 /**
@@ -257,18 +194,20 @@ export function injectHeader(headers, credential) {
 /**
  * The environment an Automation runs in: `env`, plus each Header credential the target's Access notes
  * name as `auth:KEY` (`header_via`, `expired_via`), resolved from the Auth file without overwriting
- * existing CI secrets, alongside any `.qa/auth` refusal encountered so callers fail closed.
+ * existing CI secrets, alongside any `.qa/auth` or local Access overlay refusal encountered so callers fail closed.
  * @param {string} root The `.qa` directory.
  * @param {string} origin The Run's target origin.
  * @param {Record<string, string | undefined>} env
- * @returns {{ env: Record<string, string | undefined>, refusal: CredentialSourceRefusal | null }}
+ * @returns {{ env: Record<string, string | undefined>, refusal: AuthHeaderEnvRefusal | null }}
  */
 export function resolveAuthHeaderEnv(root, origin, env) {
+  const set = readAccessSet(root, { checkStanding: true, validate: true });
+  if (set.refusal) return { env: { ...env }, refusal: set.refusal };
   const sameOrigin = (/** @type {unknown} */ m) => {
     if (typeof m !== "string" || !m.startsWith("url:")) return false;
     try { return new URL(m.slice(4)).origin === origin; } catch { return false; }
   };
-  const keys = notesFrom(root).filter((note) => Array.isArray(note.match) && note.match.some(sameOrigin))
+  const keys = set.notes.filter((note) => Array.isArray(note.match) && note.match.some(sameOrigin))
     .flatMap((note) => [authKeyOf(note.header_via), authKeyOf(note.expired_via)]);
   /** @type {Record<string, string | undefined>} */
   const out = { ...env };

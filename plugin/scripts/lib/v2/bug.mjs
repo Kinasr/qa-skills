@@ -7,7 +7,7 @@
 // transactional `.qa/bugs/<bg_8>.md` persistence via `writeQaV2`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { scrubText, stripUrlQueries } from "../credentials.mjs";
+import { aliasOrigins, scrubText, stripUrlQueries } from "../credentials.mjs";
 import { withTrimmedSecrets } from "../execution-guard.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { readRunFile } from "../run-dir.mjs";
@@ -21,11 +21,12 @@ import { byCodeUnit, lookup } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
 import { BUG_ID, CASE_ID, drawId } from "./keys.mjs";
+import { localOriginAliases } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
-/** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { KnownSecretInput, OriginAlias } from "../credentials.mjs" */
 /** @import { AuditDoc, AuditFinding } from "./audit-parse.mjs" */
 /** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc } from "./execution-schema.mjs" */
 /** @import { Graph } from "./graph.mjs" */
@@ -95,6 +96,7 @@ export const BUG_REFUSAL_CODES = Object.freeze([
  *   defaultExpected: string,
  *   defaultActual: string,
  *   defaultObservedFacts: string[],
+ *   localOriginAliases?: readonly OriginAlias[],
  * }} BugSourceContext
  */
 
@@ -173,12 +175,13 @@ function readOptionalStringOption(ctx, name, action) {
 }
 
 /**
- * Safely creates a scrubber backed by `loadKnownSecrets` + `scrubText` + `stripUrlQueries`.
+ * Safely creates a scrubber backed by `loadKnownSecrets` + `scrubText` + `stripUrlQueries` + `aliasOrigins`.
  * @param {BugDeps} deps
  * @param {string} root
+ * @param {readonly OriginAlias[]} [originAliases]
  * @returns {(text: unknown) => string}
  */
-function makeScrubber(deps, root) {
+function makeScrubber(deps, root, originAliases = []) {
   /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
   let bundle = { entries: [], headerNames: [] };
   try {
@@ -187,7 +190,7 @@ function makeScrubber(deps, root) {
     // Fall back to baseline 7-pattern and auth-header scrubbing when `.qa/auth` is absent.
   }
   const entries = withTrimmedSecrets(bundle.entries);
-  return (text) => stripUrlQueries(deps.scrub.scrubText(text ?? "", entries, bundle.headerNames));
+  return (text) => aliasOrigins(stripUrlQueries(deps.scrub.scrubText(text ?? "", entries, bundle.headerNames)), originAliases);
 }
 
 /**
@@ -648,7 +651,14 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
   const caseTitle = (manualMatch && typeof manualMatch.title === "string" ? manualMatch.title : null) ?? graphCase.title;
   const defaultSummary = caseTitle ? `${caseTitle} (${caseId}) failed` : `Case ${caseId} failed in run ${runId}`;
 
-  const noteKey = manualMatch && typeof manualMatch.note_key === "string" ? manualMatch.note_key : null;
+  const noteKey = manualMatch && typeof manualMatch.note_key === "string" && manualMatch.note_in_shared !== false
+    ? manualMatch.note_key
+    : null;
+  const runOriginAliases = Array.isArray(manifest.local_origin_aliases)
+    ? /** @type {OriginAlias[]} */ (manifest.local_origin_aliases)
+    : manifest.target_source !== undefined
+      ? []
+      : undefined;
   const stepContextParts = [
     `Run \`${runId}\` for \`${caseId}\` (target: ${targetSlug}, mode: ${execMode}${noteKey ? `, access: ${noteKey}` : ""}).`,
   ];
@@ -701,6 +711,7 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
       defaultExpected: `Case \`${caseId}\` passes without error.`,
       defaultActual: actualParts.length > 0 ? actualParts.join("\n") : `Case \`${caseId}\` failed in run \`${runId}\`.`,
       defaultObservedFacts: facts,
+      ...(runOriginAliases !== undefined && { localOriginAliases: runOriginAliases }),
     },
   };
 }
@@ -1041,7 +1052,8 @@ function runDraft(deps, ctx) {
     });
   }
 
-  const scrub = makeScrubber(deps, ctx.root);
+  const originAliases = src.localOriginAliases ?? localOriginAliases(ctx.sharedProject ?? ctx.project, ctx.project);
+  const scrub = makeScrubber(deps, ctx.root, originAliases);
   const cleanSection = (/** @type {string} */ text) => sanitizeMarkdownSectionText(scrub(text));
 
   const summary = cleanSection(overrides.summary ?? src.defaultSummary);

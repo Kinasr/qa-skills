@@ -1,23 +1,41 @@
 // @ts-check
-// Bootstrap and configuration `init` mode engine for `qa.mjs` (Wave 4 PR 1): exports
-// `resolveDefaultQaRoot(cwd)` for `qa.mjs` (`projectPolicy: "optional"`), inspects `.qa/project.md`
-// via `init state`, and materializes v2 `.qa/` trees via `init apply --input <file>` through
-// `writeQaV2` and `gitignore-line.mjs`.
+// Bootstrap and configuration `init` mode engine for `qa.mjs`: exports `resolveDefaultQaRoot(cwd)`
+// for `qa.mjs` (`projectPolicy: "optional"`), inspects `.qa/project.md` and the Agent pointer via
+// `init state`, materializes v2 `.qa/` trees via `init apply --input <file>` through `writeQaV2`
+// and `gitignore-line.mjs`, and writes or upgrades the Agent pointer in `AGENTS.md` and
+// `CLAUDE.md` via `init pointer --input <file>` through `changeset.mjs:writeAll`.
+import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { writeAll } from "../changeset.mjs";
+import { readAccessSet } from "../access-read.mjs";
+import { fileStanding, resetFileStandingCache } from "../credential-source.mjs";
 import { parseYaml } from "../dialect.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
 import { appendIgnoreLine, ignoreLineProblem } from "../gitignore-line.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { splitFile } from "../markdown.mjs";
 import { isContained, resolvesInside } from "../paths.mjs";
+import {
+  appendBlock,
+  appendImport,
+  detectPointer,
+  hasImportLine,
+  refusalForWrite,
+  renderBlock,
+  replaceBlock,
+} from "./agent-pointer.mjs";
 import { isUsageError, usageError } from "./args.mjs";
+import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { toPosix } from "./schema.mjs";
-import { readProject } from "./schema-guard.mjs";
+import { overlayTargets, parseLocalProject, readProject } from "./schema-guard.mjs";
 import { scanTextForSecrets, writeQaV2 } from "./write-qa.mjs";
 
+/** @import { ChangesetWrite } from "../changeset.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { PointerDetection, PointerFile, PointerFileName } from "./agent-pointer.mjs" */
 /** @import { V2Mode, V2OptionalProjectContext, V2Result } from "./modes.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
 
@@ -30,9 +48,46 @@ export const INIT_REFUSAL_CODES = Object.freeze([
   "schema_malformed",
   "schema_newer",
   "init_invalid_payload",
+  "project_local_key_forbidden",
+  "project_local_target_unknown",
+  "project_local_invalid",
+  "access_local_invalid",
+  "access_local_requires_access_md",
+  "local_overlay_tracked",
+  "local_overlay_not_ignored",
+  "local_overlay_symlink_outside",
   "secret_detected",
   "write_failed",
+  "pointer_invalid_payload",
+  "pointer_file_changed",
+  "pointer_not_writable",
 ]);
+
+/**
+ * Agent pointer status reported by `init state`.
+ * @typedef {{
+ *   status: "missing" | "present" | "outdated" | "edited" | "conflict",
+ *   reason: "malformed_pointer" | "duplicate" | null,
+ *   writable: boolean,
+ *   not_writable_reason: "no_repository" | "qa_outside_repo" | "home_directory" | "outside_repo" | "unreadable" | null,
+ *   target: PointerFileName | null,
+ *   pointer: { file: PointerFileName, line: number, marked: boolean } | null,
+ *   import: "not_needed" | "present" | "missing",
+ *   files: Partial<Record<PointerFileName, string | null>>,
+ *   package_scope: boolean,
+ *   template_block: string,
+ * }} AgentPointerState
+ */
+
+/**
+ * Input payload accepted by `init pointer --input <file>`.
+ * @typedef {{
+ *   target: PointerFileName,
+ *   write_pointer: boolean,
+ *   add_import: boolean,
+ *   expect: Partial<Record<PointerFileName, string | null>>,
+ * }} PointerPayload
+ */
 
 /**
  * Structured refusal returned by `init` operations.
@@ -290,6 +345,260 @@ function mapWriteRefusal(refusal) {
   return { ...refusal, code: "write_failed" };
 }
 
+const SHA256_HEX = /^[0-9a-f]{64}$/;
+const POINTER_PAYLOAD_KEYS = ["target", "write_pointer", "add_import", "expect"];
+const CASE_INSENSITIVE_FS = process.platform === "win32" || process.platform === "darwin";
+
+/**
+ * Compares two real paths, ignoring case on Windows and macOS.
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function sameRealPath(a, b) {
+  return CASE_INSENSITIVE_FS ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+/**
+ * @typedef {{
+ *   name: PointerFileName,
+ *   state: "absent" | "readable" | "unreadable" | "outside_repo",
+ *   realPath: string | null,
+ *   sha256: string | null,
+ *   body: string,
+ *   hasBom: boolean,
+ * }} ScannedGuidanceFile
+ */
+
+/**
+ * Reads one guidance file (`AGENTS.md` or `CLAUDE.md`) inside `guidanceReal` per the spec's
+ * containment, UTF-8, and BOM rules.
+ * @param {string | null} guidanceReal
+ * @param {PointerFileName} name
+ * @param {string | null} repoTopReal
+ * @returns {ScannedGuidanceFile}
+ */
+function readGuidanceFile(guidanceReal, name, repoTopReal) {
+  if (guidanceReal === null) {
+    return { name, state: "absent", realPath: null, sha256: null, body: "", hasBom: false };
+  }
+  const candidate = join(guidanceReal, name);
+  /** @type {import("node:fs").Stats} */
+  let st;
+  try {
+    st = lstatSync(candidate);
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err).code;
+    return {
+      name,
+      state: code === "ENOENT" ? "absent" : "unreadable",
+      realPath: null,
+      sha256: null,
+      body: "",
+      hasBom: false,
+    };
+  }
+
+  let realPath = candidate;
+  if (st.isSymbolicLink()) {
+    try {
+      realPath = canonicalPath(candidate);
+    } catch {
+      return { name, state: "unreadable", realPath: null, sha256: null, body: "", hasBom: false };
+    }
+    if (repoTopReal !== null && !isContained(repoTopReal, realPath)) {
+      return { name, state: "outside_repo", realPath, sha256: null, body: "", hasBom: false };
+    }
+  }
+
+  /** @type {Buffer} */
+  let rawBytes;
+  try {
+    rawBytes = readFileSync(realPath);
+  } catch {
+    return { name, state: "unreadable", realPath, sha256: null, body: "", hasBom: false };
+  }
+
+  const sha256 = createHash("sha256").update(rawBytes).digest("hex");
+  /** @type {string} */
+  let decoded;
+  try {
+    decoded = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(rawBytes);
+  } catch {
+    return { name, state: "unreadable", realPath, sha256, body: "", hasBom: false };
+  }
+
+  const hasBom = decoded.startsWith("\uFEFF");
+  const body = hasBom ? decoded.slice(1) : decoded;
+  return { name, state: "readable", realPath, sha256, body, hasBom };
+}
+
+/**
+ * Scans the guidance folder and builds both `AgentPointerState` and the raw file metadata used by
+ * `runPointer`.
+ * @param {string} qaRoot
+ * @returns {{
+ *   state: AgentPointerState,
+ *   repoTop: string | null,
+ *   guidanceReal: string | null,
+ *   rawFiles: Record<PointerFileName, ScannedGuidanceFile>,
+ *   detection: PointerDetection,
+ * }}
+ */
+function scanAgentPointer(qaRoot) {
+  const absQa = resolve(qaRoot);
+  const guidanceDir = dirname(absQa);
+  const prefix = resolveRepoQaPrefix(absQa);
+
+  /** @type {string | null} */
+  let repoTop = prefix ? prefix.top : null;
+  /** @type {"no_repository" | "qa_outside_repo" | null} */
+  let repoProblem = null;
+  if (prefix === null) {
+    const repo = existsSync(guidanceDir) ? repositoryOf(guidanceDir) : null;
+    if (repo === null) {
+      repoProblem = "no_repository";
+    } else {
+      repoTop = canonicalPath(repo.top);
+      repoProblem = "qa_outside_repo";
+    }
+  }
+
+  /** @type {string | null} */
+  let guidanceReal = null;
+  if (existsSync(guidanceDir)) {
+    try {
+      guidanceReal = canonicalPath(guidanceDir);
+    } catch {
+      guidanceReal = null;
+    }
+  }
+
+  /** @type {string | null} */
+  let homeReal = null;
+  try {
+    homeReal = canonicalPath(homedir());
+  } catch {
+    homeReal = null;
+  }
+  const isHomeDir = guidanceReal !== null && homeReal !== null && sameRealPath(guidanceReal, homeReal);
+
+  const agents = readGuidanceFile(guidanceReal, "AGENTS.md", repoTop);
+  const claudeRaw = readGuidanceFile(guidanceReal, "CLAUDE.md", repoTop);
+  const sameRealFile =
+    agents.realPath !== null &&
+    claudeRaw.realPath !== null &&
+    sameRealPath(agents.realPath, claudeRaw.realPath);
+
+  /** @type {PointerFile[]} */
+  const scanInputs = [];
+  if (agents.state === "readable") scanInputs.push({ name: "AGENTS.md", body: agents.body });
+  if (!sameRealFile && claudeRaw.state === "readable") scanInputs.push({ name: "CLAUDE.md", body: claudeRaw.body });
+
+  const detection = detectPointer(scanInputs);
+
+  /** @type {PointerFileName | null} */
+  let target = null;
+  if (detection.status !== "conflict" && detection.found !== null) {
+    target = detection.found.file;
+  } else if (agents.state !== "absent") {
+    target = "AGENTS.md";
+  } else if (!sameRealFile && claudeRaw.state !== "absent") {
+    target = "CLAUDE.md";
+  }
+
+  /** @type {"not_needed" | "present" | "missing"} */
+  let importStatus;
+  if (target === "CLAUDE.md" || sameRealFile) {
+    importStatus = "not_needed";
+  } else if (claudeRaw.state === "readable" && hasImportLine(claudeRaw.body)) {
+    importStatus = "present";
+  } else {
+    importStatus = "missing";
+  }
+
+  /** @type {Partial<Record<PointerFileName, string | null>>} */
+  const files = {};
+  if (target === null) {
+    files["AGENTS.md"] = agents.sha256;
+    files["CLAUDE.md"] = claudeRaw.sha256;
+  } else if (target === "AGENTS.md" && importStatus === "missing") {
+    files["AGENTS.md"] = agents.sha256;
+    files["CLAUDE.md"] = claudeRaw.sha256;
+  } else if (target === "AGENTS.md") {
+    files["AGENTS.md"] = agents.sha256;
+  } else {
+    files["CLAUDE.md"] = claudeRaw.sha256;
+  }
+
+  /** @type {AgentPointerState["not_writable_reason"]} */
+  let notWritableReason = null;
+  if (repoProblem !== null) {
+    notWritableReason = repoProblem;
+  } else if (isHomeDir) {
+    notWritableReason = "home_directory";
+  } else {
+    const fileKeys = /** @type {PointerFileName[]} */ (Object.keys(files));
+    const rawMap = { "AGENTS.md": agents, "CLAUDE.md": claudeRaw };
+    if (fileKeys.some((name) => rawMap[name].state === "outside_repo")) {
+      notWritableReason = "outside_repo";
+    } else if (
+      fileKeys.some((name) => rawMap[name].state === "unreadable") ||
+      agents.state === "unreadable" ||
+      (!sameRealFile && claudeRaw.state === "unreadable")
+    ) {
+      notWritableReason = "unreadable";
+    }
+  }
+
+  /** @type {AgentPointerState["pointer"]} */
+  let pointer = null;
+  if (detection.status === "conflict" && detection.reason === "malformed_pointer" && detection.malformedAt !== null) {
+    pointer = {
+      file: detection.malformedAt.file,
+      line: detection.malformedAt.line,
+      marked: detection.malformedAt.marked,
+    };
+  } else if (detection.found !== null) {
+    pointer = {
+      file: detection.found.file,
+      line: detection.found.firstLine,
+      marked: detection.found.marked,
+    };
+  }
+
+  /** @type {AgentPointerState} */
+  const state = {
+    status: detection.status,
+    reason: detection.reason,
+    writable: notWritableReason === null,
+    not_writable_reason: notWritableReason,
+    target,
+    pointer,
+    import: importStatus,
+    files,
+    package_scope: repoTop !== null && guidanceReal !== null && !sameRealPath(guidanceReal, repoTop),
+    template_block: renderBlock("\n"),
+  };
+
+  return {
+    state,
+    repoTop,
+    guidanceReal,
+    rawFiles: { "AGENTS.md": agents, "CLAUDE.md": claudeRaw },
+    detection,
+  };
+}
+
+/**
+ * Builds the `AgentPointerState` object reported by `init state` and validated by `init pointer`.
+ * @param {string} qaRoot
+ * @returns {AgentPointerState}
+ */
+function buildAgentPointer(qaRoot) {
+  return scanAgentPointer(qaRoot).state;
+}
+
 /**
  * Executes `qa.mjs init state [--root <dir>]`.
  * @param {InitDeps} deps
@@ -327,6 +636,10 @@ function runState(deps, ctx) {
     }
   }
 
+  const overlay = ctx.overlay ?? emptyOverlayState(project);
+  const accessSet = readAccessSet(ctx.root, { checkStanding: false, validate: false });
+  const local = summarizeLocalState(ctx.root, overlay, accessSet);
+
   return {
     exit: 0,
     json: {
@@ -337,6 +650,10 @@ function runState(deps, ctx) {
       existing_version: project ? project.version : null,
       qa_root: ctx.root,
       project: project ? buildProjectSummary(project, fmData) : null,
+      agent_pointer: buildAgentPointer(ctx.root),
+      local,
+      ...(overlay.project_local_refusal !== null && { project_local_refusal: overlay.project_local_refusal }),
+      ...(overlay.access_local_refusal !== null && { access_local_refusal: overlay.access_local_refusal }),
     },
   };
 }
@@ -364,15 +681,33 @@ function runApply(deps, ctx) {
     if (isUsageError(error)) throw error;
     return refuse({
       code: "init_invalid_payload",
-      hint: "`--input` file must contain valid JSON `{ project_md, conventions_md?, gitignore_lines? }`.",
+      hint: "`--input` file must contain valid JSON `{ project_md?, project_local_md?, conventions_md?, gitignore_lines?, gitignore_local? }`.",
     });
   }
 
-  if (!isPlainObject(payload) || typeof payload.project_md !== "string" || payload.project_md.trim() === "") {
+  if (!isPlainObject(payload)) {
     return refuse({
       code: "init_invalid_payload",
       field: "project_md",
-      hint: "`--input` JSON must include a non-empty string `project_md`.",
+      hint: "`--input` JSON must be an object `{ project_md?, project_local_md?, conventions_md?, gitignore_lines?, gitignore_local? }`.",
+    });
+  }
+
+  const hasProjectMd = payload.project_md !== undefined;
+  if (hasProjectMd && (typeof payload.project_md !== "string" || payload.project_md.trim() === "")) {
+    return refuse({
+      code: "init_invalid_payload",
+      field: "project_md",
+      hint: "`project_md` must be a non-empty string when provided.",
+    });
+  }
+
+  const hasProjectLocalMd = payload.project_local_md !== undefined;
+  if (hasProjectLocalMd && typeof payload.project_local_md !== "string") {
+    return refuse({
+      code: "init_invalid_payload",
+      field: "project_local_md",
+      hint: "`project_local_md` must be a string when provided.",
     });
   }
 
@@ -381,6 +716,23 @@ function runApply(deps, ctx) {
       code: "init_invalid_payload",
       field: "conventions_md",
       hint: "`conventions_md` must be a string when provided.",
+    });
+  }
+
+  if (payload.gitignore_local !== undefined && typeof payload.gitignore_local !== "boolean") {
+    return refuse({
+      code: "init_invalid_payload",
+      field: "gitignore_local",
+      hint: "`gitignore_local` must be a boolean when provided.",
+    });
+  }
+  const wantsGitignoreLocal = payload.gitignore_local === true;
+
+  if (!hasProjectMd && !hasProjectLocalMd && !wantsGitignoreLocal) {
+    return refuse({
+      code: "init_invalid_payload",
+      field: "project_md",
+      hint: "`--input` JSON must include `project_md`, `project_local_md`, or `gitignore_local: true`.",
     });
   }
 
@@ -408,87 +760,124 @@ function runApply(deps, ctx) {
     extraGitignoreLines = payload.gitignore_lines;
   }
 
-  const knownSecrets = safeKnownSecrets(deps, ctx.root);
-  const rawProjectSecret = scanTextForSecrets(
-    "project.md",
-    payload.project_md,
-    knownSecrets,
-    readFrontmatterMap(payload.project_md),
-  );
-  if (rawProjectSecret !== null) return refuse(rawProjectSecret);
-
-  const rawRead = readProject(payload.project_md);
-  if ("refusal" in rawRead) {
-    return refuse({ ...rawRead.refusal, path: "project.md" });
-  }
-  if (rawRead.project.invalidTargets.length > 0) {
-    return refuse({
-      code: "schema_malformed",
-      path: "project.md",
-      invalid_targets: rawRead.project.invalidTargets,
-      hint: `Invalid \`targets\` in \`project.md\`: ${rawRead.project.invalidTargets.map((t) => `${t.key} (${t.reason})`).join("; ")}.`,
-    });
-  }
-
-  const cleanedProjectMd = dropV1KeysFromProjectMd(payload.project_md);
-  /** @type {Array<{ path: string, content: string }>} */
-  const writes = [{ path: "project.md", content: cleanedProjectMd }];
-
-  const conventionsPath = join(ctx.root, "conventions.md");
-  if (typeof payload.conventions_md === "string") {
-    writes.push({ path: "conventions.md", content: payload.conventions_md });
-  } else if (!deps.fs.exists(conventionsPath)) {
-    writes.push({ path: "conventions.md", content: DEFAULT_CONVENTIONS_MD });
-  }
-
-  const writeRes = deps.fs.writeQa({ root: ctx.root, writes });
-  if (!writeRes.ok) {
-    return refuse(mapWriteRefusal(writeRes.refusal));
-  }
-
-  for (const dirName of SCAFFOLD_DIRS) {
-    const absDir = join(ctx.root, dirName);
-    if (!resolvesInside(ctx.root, dirName)) {
-      return refuse({
-        code: "write_failed",
-        path: dirName,
-        hint: `Scaffold directory \`${dirName}/\` resolves outside \`.qa/\`.`,
-      });
-    }
-    if (deps.fs.exists(absDir)) {
-      const stat = deps.fs.lstat(absDir);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        return refuse({
-          code: "write_failed",
-          path: dirName,
-          hint: `Scaffold path \`.qa/${dirName}\` exists and is not a real directory.`,
-        });
-      }
-      continue;
-    }
-    try {
-      deps.fs.mkdir(absDir, { recursive: true });
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return refuse({
-        code: "write_failed",
-        path: dirName,
-        hint: `Could not create \`.qa/${dirName}/\`: ${msg}`,
-      });
-    }
-  }
-
-  let gitignoreUpdated = false;
   const repoInfo = resolveRepoQaPrefix(ctx.root, {
     exists: deps.fs.exists,
     realpath: deps.fs.realpath,
     repositoryOf: deps.git.repositoryOf,
   });
+
+  if (repoInfo !== null && (hasProjectLocalMd || wantsGitignoreLocal)) {
+    const localTargetsToCheck = hasProjectLocalMd
+      ? ["project.local.md"]
+      : ["project.local.md", "access.local.md"];
+    for (const localName of localTargetsToCheck) {
+      const relPath = `${repoInfo.relQa}/${localName}`;
+      const standing = fileStanding(
+        repoInfo.top,
+        relPath,
+        { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
+        { skipOutsideRepo: true },
+      );
+      if (standing?.code === "local_overlay_tracked") {
+        return refuse({ ...standing, path: localName, hint: standing.message });
+      }
+    }
+  }
+
+  const knownSecrets = safeKnownSecrets(deps, ctx.root);
+  /** @type {Project | null} */
+  let sharedProject = null;
+  /** @type {Array<{ path: string, content: string }>} */
+  const writes = [];
+
+  if (hasProjectMd) {
+    const projectMd = /** @type {string} */ (payload.project_md);
+    const rawProjectSecret = scanTextForSecrets(
+      "project.md",
+      projectMd,
+      knownSecrets,
+      readFrontmatterMap(projectMd),
+    );
+    if (rawProjectSecret !== null) return refuse(rawProjectSecret);
+
+    const rawRead = readProject(projectMd);
+    if ("refusal" in rawRead) {
+      return refuse({ ...rawRead.refusal, path: "project.md" });
+    }
+    if (rawRead.project.invalidTargets.length > 0) {
+      return refuse({
+        code: "schema_malformed",
+        path: "project.md",
+        invalid_targets: rawRead.project.invalidTargets,
+        hint: `Invalid \`targets\` in \`project.md\`: ${rawRead.project.invalidTargets.map((t) => `${t.key} (${t.reason})`).join("; ")}.`,
+      });
+    }
+    sharedProject = rawRead.project;
+    writes.push({ path: "project.md", content: dropV1KeysFromProjectMd(projectMd) });
+  } else if (hasProjectLocalMd) {
+    const projectPath = join(ctx.root, "project.md");
+    if (!deps.fs.exists(projectPath)) {
+      const missing = readProject(null);
+      if ("refusal" in missing) return refuse(missing.refusal);
+    }
+    /** @type {string} */
+    let existingProjectText;
+    try {
+      existingProjectText = deps.fs.readFile(projectPath, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return refuse({ code: "write_failed", path: "project.md", hint: `Cannot read \`.qa/project.md\`: ${msg}` });
+    }
+    const existingRead = readProject(existingProjectText);
+    if ("refusal" in existingRead) return refuse(existingRead.refusal);
+    sharedProject = existingRead.project;
+  }
+
+  const conventionsPath = join(ctx.root, "conventions.md");
+  if (typeof payload.conventions_md === "string") {
+    const convSecret = scanTextForSecrets("conventions.md", payload.conventions_md, knownSecrets);
+    if (convSecret !== null) return refuse(convSecret);
+    writes.push({ path: "conventions.md", content: payload.conventions_md });
+  } else if (hasProjectMd && !deps.fs.exists(conventionsPath)) {
+    writes.push({ path: "conventions.md", content: DEFAULT_CONVENTIONS_MD });
+  }
+
+  if (hasProjectLocalMd) {
+    const localMd = /** @type {string} */ (payload.project_local_md);
+    const localTextSecret = scanTextForSecrets("project.local.md", localMd, knownSecrets);
+    if (localTextSecret !== null) return refuse(localTextSecret);
+
+    const parsedLocal = parseLocalProject(localMd);
+    if ("refusal" in parsedLocal) return refuse(parsedLocal.refusal);
+
+    const localFmSecret = scanTextForSecrets(
+      "project.local.md",
+      "",
+      knownSecrets,
+      readFrontmatterMap(localMd),
+    );
+    if (localFmSecret !== null) return refuse(localFmSecret);
+
+    const merged = overlayTargets(/** @type {Project} */ (sharedProject), parsedLocal.targets);
+    if ("refusal" in merged) return refuse(merged.refusal);
+
+    writes.push({ path: "project.local.md", content: localMd });
+  }
+
+  let gitignoreUpdated = false;
   if (repoInfo !== null) {
-    const defaultLines = [`/${repoInfo.relQa}/auth`, `/${repoInfo.relQa}/.cache/`];
-    const allLines = extraGitignoreLines === undefined
-      ? defaultLines
-      : [...new Set([...defaultLines, ...extraGitignoreLines])];
+    /** @type {string[]} */
+    const lines = [];
+    if (hasProjectMd) {
+      lines.push(`/${repoInfo.relQa}/auth`, `/${repoInfo.relQa}/.cache/`);
+    }
+    if (extraGitignoreLines !== undefined) {
+      lines.push(...extraGitignoreLines);
+    }
+    if (wantsGitignoreLocal) {
+      lines.push(`/${repoInfo.relQa}/project.local.md`, `/${repoInfo.relQa}/access.local.md`);
+    }
+    const allLines = [...new Set(lines)];
     for (const line of allLines) {
       try {
         const res = deps.git.appendIgnoreLine(repoInfo.top, line);
@@ -502,6 +891,71 @@ function runApply(deps, ctx) {
         });
       }
     }
+    if (allLines.length > 0) {
+      resetFileStandingCache(repoInfo.top);
+    }
+  }
+
+  if (repoInfo !== null && (hasProjectLocalMd || wantsGitignoreLocal)) {
+    const localTargetsToCheck = hasProjectLocalMd
+      ? ["project.local.md"]
+      : ["project.local.md", "access.local.md"];
+    for (const localName of localTargetsToCheck) {
+      const relPath = `${repoInfo.relQa}/${localName}`;
+      const standing = fileStanding(
+        repoInfo.top,
+        relPath,
+        { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
+        { skipOutsideRepo: true },
+      );
+      if (standing !== null) {
+        return refuse({ ...standing, path: localName, hint: standing.message });
+      }
+    }
+  }
+
+  /** @type {string[]} */
+  let written = [];
+  if (writes.length > 0) {
+    const writeRes = deps.fs.writeQa({ root: ctx.root, writes });
+    if (!writeRes.ok) {
+      return refuse(mapWriteRefusal(writeRes.refusal));
+    }
+    written = writeRes.written;
+  }
+
+  if (hasProjectMd || writes.length > 0) {
+    for (const dirName of SCAFFOLD_DIRS) {
+      const absDir = join(ctx.root, dirName);
+      if (!resolvesInside(ctx.root, dirName)) {
+        return refuse({
+          code: "write_failed",
+          path: dirName,
+          hint: `Scaffold directory \`${dirName}/\` resolves outside \`.qa/\`.`,
+        });
+      }
+      if (deps.fs.exists(absDir)) {
+        const stat = deps.fs.lstat(absDir);
+        if (stat.isSymbolicLink() || !stat.isDirectory()) {
+          return refuse({
+            code: "write_failed",
+            path: dirName,
+            hint: `Scaffold path \`.qa/${dirName}\` exists and is not a real directory.`,
+          });
+        }
+        continue;
+      }
+      try {
+        deps.fs.mkdir(absDir, { recursive: true });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return refuse({
+          code: "write_failed",
+          path: dirName,
+          hint: `Could not create \`.qa/${dirName}/\`: ${msg}`,
+        });
+      }
+    }
   }
 
   return {
@@ -511,27 +965,303 @@ function runApply(deps, ctx) {
       action: "apply",
       ok: true,
       qa_root: ctx.root,
-      written: writeRes.written,
+      written,
       gitignore_updated: gitignoreUpdated,
     },
   };
 }
 
 /**
- * The `init` mode for `qa.mjs` (`state`, `apply`).
+ * Validates the `init pointer --input <file>` payload shape before checking filesystem state.
+ * @param {unknown} raw
+ * @returns {{ ok: true, payload: PointerPayload } | { ok: false, refusal: InitRefusal }}
+ */
+function parsePointerPayload(raw) {
+  if (!isPlainObject(raw)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "pointer_invalid_payload",
+        field: "input",
+        hint: "`--input` JSON must be an object `{ target, write_pointer, add_import, expect }`.",
+      },
+    };
+  }
+
+  for (const key of Object.keys(raw)) {
+    if (!POINTER_PAYLOAD_KEYS.includes(key)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "pointer_invalid_payload",
+          field: key,
+          hint: `Unknown key \`${key}\` in \`init pointer\` payload.`,
+        },
+      };
+    }
+  }
+
+  if (raw.target !== "AGENTS.md" && raw.target !== "CLAUDE.md") {
+    return {
+      ok: false,
+      refusal: {
+        code: "pointer_invalid_payload",
+        field: "target",
+        hint: '`target` must be `"AGENTS.md"` or `"CLAUDE.md"`.',
+      },
+    };
+  }
+
+  if (typeof raw.write_pointer !== "boolean") {
+    return {
+      ok: false,
+      refusal: {
+        code: "pointer_invalid_payload",
+        field: "write_pointer",
+        hint: "`write_pointer` must be a boolean.",
+      },
+    };
+  }
+
+  if (typeof raw.add_import !== "boolean") {
+    return {
+      ok: false,
+      refusal: {
+        code: "pointer_invalid_payload",
+        field: "add_import",
+        hint: "`add_import` must be a boolean.",
+      },
+    };
+  }
+
+  if (!raw.write_pointer && !raw.add_import) {
+    return {
+      ok: false,
+      refusal: {
+        code: "pointer_invalid_payload",
+        field: "write_pointer",
+        hint: "At least one of `write_pointer` or `add_import` must be true.",
+      },
+    };
+  }
+
+  if (!isPlainObject(raw.expect)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "pointer_invalid_payload",
+        field: "expect",
+        hint: "`expect` must be an object mapping file names to SHA-256 hex strings or `null`.",
+      },
+    };
+  }
+
+  for (const val of Object.values(raw.expect)) {
+    if (val !== null && (typeof val !== "string" || !SHA256_HEX.test(val))) {
+      return {
+        ok: false,
+        refusal: {
+          code: "pointer_invalid_payload",
+          field: "expect",
+          hint: "`expect` values must be 64-character lowercase SHA-256 hex strings or `null`.",
+        },
+      };
+    }
+  }
+
+  return { ok: true, payload: /** @type {PointerPayload} */ (raw) };
+}
+
+/**
+ * Executes `qa.mjs init pointer --input <file>`.
+ * @param {InitDeps} deps
+ * @param {V2OptionalProjectContext} ctx
+ * @returns {V2Result}
+ */
+function runPointer(deps, ctx) {
+  const rawInputOpt = ctx.options.input;
+  if (typeof rawInputOpt !== "string" || rawInputOpt.trim() === "") {
+    throw usageError("`--input <file>` is required and must be a non-empty file path.", {
+      mode: "init",
+      action: "pointer",
+    });
+  }
+
+  /** @type {unknown} */
+  let rawPayload;
+  try {
+    rawPayload = JSON.parse(ctx.readInput());
+  } catch {
+    return refuse({
+      code: "pointer_invalid_payload",
+      field: "input",
+      hint: "`--input` file must be readable JSON `{ target, write_pointer, add_import, expect }`.",
+    });
+  }
+
+  const parsed = parsePointerPayload(rawPayload);
+  if (!parsed.ok) return refuse(parsed.refusal);
+  const { payload } = parsed;
+
+  if (!deps.fs.exists(join(ctx.root, "project.md"))) {
+    return refuse({
+      code: "pointer_not_writable",
+      reason: "qa_missing",
+      hint: "`.qa/project.md` does not exist; run `init apply` first.",
+    });
+  }
+
+  const scan = scanAgentPointer(ctx.root);
+  const { state } = scan;
+
+  if (!state.writable) {
+    return refuse({
+      code: "pointer_not_writable",
+      reason: state.not_writable_reason,
+      hint: `Cannot write Agent pointer here (${state.not_writable_reason}).`,
+    });
+  }
+
+  if (state.status === "conflict") {
+    return refuse({
+      code: "pointer_not_writable",
+      reason: state.reason,
+      hint: `Cannot write Agent pointer while status is \`conflict\` (${state.reason}).`,
+    });
+  }
+
+  if (state.target !== null && state.target !== payload.target) {
+    return refuse({
+      code: "pointer_invalid_payload",
+      field: "target",
+      hint: `\`target\` must match the detected target \`${state.target}\`.`,
+    });
+  }
+
+  if (payload.write_pointer && state.status === "edited") {
+    return refuse({
+      code: "pointer_not_writable",
+      reason: "edited",
+      hint: "Existing Agent pointer was edited by hand; merge or remove it manually and rerun `init state`.",
+    });
+  }
+
+  if (payload.add_import && (payload.target !== "AGENTS.md" || state.import !== "missing")) {
+    return refuse({
+      code: "pointer_invalid_payload",
+      field: "add_import",
+      hint: "`add_import` requires `target: \"AGENTS.md\"` and `import: \"missing\"`.",
+    });
+  }
+
+  /** @type {PointerFileName[]} */
+  const writeTargets = [];
+  if (payload.write_pointer) writeTargets.push(payload.target);
+  if (payload.add_import) writeTargets.push("CLAUDE.md");
+
+  const expectKeys = Object.keys(payload.expect).sort();
+  const expectedKeys = [...writeTargets].sort();
+  if (expectKeys.length !== expectedKeys.length || expectKeys.some((k, i) => k !== expectedKeys[i])) {
+    return refuse({
+      code: "pointer_invalid_payload",
+      field: "expect",
+      hint: "`expect` keys must match exactly the files this call writes.",
+    });
+  }
+
+  const repoTop = /** @type {string} */ (scan.repoTop);
+  const guidanceReal = /** @type {string} */ (scan.guidanceReal);
+  const relFor = (/** @type {PointerFileName} */ name) => {
+    const info = scan.rawFiles[name];
+    return toPosix(relative(repoTop, info.realPath ?? join(guidanceReal, name)));
+  };
+
+  for (const name of writeTargets) {
+    const info = scan.rawFiles[name];
+    if (payload.expect[name] !== info.sha256) {
+      return refuse({
+        code: "pointer_file_changed",
+        path: relFor(name),
+        hint: `\`${relFor(name)}\` changed after \`init state\`; rerun \`init state\` and confirm again.`,
+      });
+    }
+  }
+
+  /** @type {ChangesetWrite[]} */
+  const writes = [];
+  if (payload.write_pointer) {
+    const info = scan.rawFiles[payload.target];
+    const relPath = relFor(payload.target);
+    if (state.status === "missing") {
+      if (info.state === "absent") {
+        writes.push({ path: relPath, text: renderBlock("\n"), absent: true });
+      } else {
+        const nextBody = appendBlock(info.body);
+        writes.push({ path: relPath, text: (info.hasBom ? "\uFEFF" : "") + nextBody });
+      }
+    } else if (state.status === "outdated" && scan.detection.found !== null) {
+      const nextBody = replaceBlock(info.body, scan.detection.found);
+      writes.push({ path: relPath, text: (info.hasBom ? "\uFEFF" : "") + nextBody });
+    }
+  }
+
+  if (payload.add_import) {
+    const info = scan.rawFiles["CLAUDE.md"];
+    const relPath = relFor("CLAUDE.md");
+    if (info.state === "absent") {
+      writes.push({ path: relPath, text: appendImport(null), absent: true });
+    } else {
+      const nextBody = appendImport(info.body);
+      writes.push({ path: relPath, text: (info.hasBom ? "\uFEFF" : "") + nextBody });
+    }
+  }
+
+  if (writes.length === 0) {
+    return {
+      exit: 0,
+      json: {
+        mode: "init",
+        action: "pointer",
+        ok: true,
+        written: [],
+        agent_pointer: state,
+      },
+    };
+  }
+
+  const writeRes = writeAll(repoTop, { writes });
+  const writeRefusal = refusalForWrite(writeRes);
+  if (writeRefusal !== null) return refuse(writeRefusal);
+
+  return {
+    exit: 0,
+    json: {
+      mode: "init",
+      action: "pointer",
+      ok: true,
+      written: writes.map((w) => w.path),
+      agent_pointer: buildAgentPointer(ctx.root),
+    },
+  };
+}
+
+/**
+ * The `init` mode for `qa.mjs` (`state`, `apply`, `pointer`).
  * @param {InitDeps} [deps]
  * @returns {V2Mode}
  */
 export function initMode(deps = INIT_DEFAULT_DEPS) {
   return {
-    usage: "init <state | apply --input <file>>",
+    usage: "init <state | apply --input <file> | pointer --input <file>>",
     projectPolicy: "optional",
+    localOverlayPolicy: "report",
     actions: {
       state: {
         usage: "init state [--root <dir>]",
         options: {},
         positionals: { min: 0, max: 0 },
         projectPolicy: "optional",
+        localOverlayPolicy: "report",
         run: (_args, ctx) => runState(deps, ctx),
       },
       apply: {
@@ -539,7 +1269,16 @@ export function initMode(deps = INIT_DEFAULT_DEPS) {
         options: { input: "value" },
         positionals: { min: 0, max: 0 },
         projectPolicy: "optional",
+        localOverlayPolicy: "report",
         run: (_args, ctx) => runApply(deps, ctx),
+      },
+      pointer: {
+        usage: "init pointer --input <file>",
+        options: { input: "value" },
+        positionals: { min: 0, max: 0 },
+        projectPolicy: "optional",
+        localOverlayPolicy: "report",
+        run: (_args, ctx) => runPointer(deps, ctx),
       },
     },
   };

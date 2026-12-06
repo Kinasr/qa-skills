@@ -243,10 +243,12 @@ _Avoid_: soft rule, guideline, prompt rule
 
 **Access note**:
 How to reach one Application target that sits behind a login, held in
-`.qa/access.md` (managed by `/qa-access`, or legacy `train/access.md` prior to Schema 7) — its
-host, its auth method, which Auth file key, environment variable, or git-ignored file carries the
-credential, non-secret identifiers, and where a person gets the credential. Never the credential
-itself; matched to URL prefixes declared in `.qa/project.md` `targets`.
+`.qa/access.md` (shared across the team, managed by `/qa-access`, or legacy `train/access.md` prior
+to Schema 7) with optional checkout-local overrides or additions in git-ignored `.qa/access.local.md`
+(ADR-0083) — its host, its auth method, which Auth file key, environment variable, or git-ignored
+file carries the credential, non-secret identifiers, and where a person gets the credential. Never
+the credential itself; matched to URL prefixes declared in `.qa/project.md` `targets` (or their
+local overrides in `.qa/project.local.md`).
 For the application under test, a saved login state or a user and password the CLI logs in with
 (ADR-0019), a Header credential (ADR-0058), a login together with a Header credential, or, tagged
 with a Role, `via: none` to log in as nobody: a Test Case carrying that Role opens with no login
@@ -257,13 +259,15 @@ _Avoid_: credentials, secrets, connection, environment, auto-login
 
 **Auth file**:
 One engineer's own, never-committed file of every test-account secret a project's Access notes name,
-one key each; two notes may share a key. Filled in by hand from the Auth template, once per clone,
-and shared by all its worktrees: a worktree's own Auth file wins for the keys it sets (ADR-0060).
+one key each; two notes may share a key. Filled in by hand from the Auth template (and any local
+Access notes in `.qa/access.local.md`), once per clone, and shared by all its worktrees: a
+worktree's own Auth file wins for the keys it sets (ADR-0060).
 _Avoid_: secrets file, password file, .env
 
 **Auth template**:
-The committed copy of the Auth file with every value blank, listing each key the Access notes need,
-the accounts it belongs to and where to get its secret. Written by the CLI, never by hand.
+The committed copy of the Auth file with every value blank, listing each key the shared Access notes
+in `.qa/access.md` need, the accounts it belongs to, and where to get its secret. Written by the
+CLI from shared notes only (ADR-0083), never by hand.
 _Avoid_: auth example, sample env
 
 **Header credential**:
@@ -785,8 +789,18 @@ _Avoid_: executor, runner, agent, UI scout
 
 **Target**:
 One entry of the project's `targets` map: the slug that names an Application target, with the exact
-origin a Run reaches it at. Commands and Cards name the slug; an origin is never a name.
+origin a Run reaches it at. Shared defaults live in `.qa/project.md`, and a checkout may override a
+shared slug's origin in git-ignored `.qa/project.local.md` (ADR-0083). Commands and Cards name the
+slug; an origin is never a name.
 _Avoid_: environment, host, base URL
+
+**Local override**:
+A git-ignored, checkout-scoped `.qa/project.local.md` Target origin or `.qa/access.local.md` Access
+note layered on top of committed `.qa/project.md` and `.qa/access.md` for runtime commands on the
+current checkout (ADR-0083). Never bridges credentials across origins, never alters `.qa/auth.example`
+or the knowledge graph, and marks committed Execution records with `local_override: true` while
+aliasing overridden local origins to `<target:SLUG>`.
+_Avoid_: local profile, host override, personal target
 
 **Level target**:
 The Target a project names as serving one Test level, such as the API origin for `api` cases. A
@@ -880,13 +894,12 @@ and validated like any other.
 _Avoid_: report, review page (a Review is something else), artifact, form
 
 **Agent pointer**:
-A short note `/qa-init` reports for the engineer to paste into the repository's own agent guidance,
-never written by the framework. It tells any agent that `.qa/` is managed by qa-skills and changed
-only when the engineer or a `/qa-*` command asks (with `.qa/conventions.md` directly editable by
-humans), and which `/qa-*` command to recommend to the user for a request; the agent keeps doing
-the user's task and recommends the command, never starts it. `/qa-init` compares the existing
-pointer section's whitespace-normalized text against the current template and flags outdated
-pointers for replacement.
+A short note `/qa-init` reports for the engineer to paste into the repository's own agent guidance.
+It tells any agent that `.qa/` is managed by qa-skills and changed only when the engineer or a
+`/qa-*` command asks (with `.qa/conventions.md` directly editable by humans), and which `/qa-*`
+command to recommend to the user for a request; the agent keeps doing the user's task and
+recommends the command, never starts it. `qa.mjs init state` reports it as missing, present, outdated, edited or conflict. `/qa-init` offers to
+write or upgrade it, and writes only what the engineer accepts.
 _Avoid_: notice, guidance line, agent guidance entry
 
 **Next step**:
