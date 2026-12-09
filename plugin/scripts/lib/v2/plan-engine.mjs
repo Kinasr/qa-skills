@@ -10,16 +10,92 @@ import {
   outbound,
   union,
 } from "./graph.mjs";
+import { checkP0Inflation } from "./graph-lint.mjs";
+import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { compareRules } from "./rule-compare.mjs";
-import { EDGE_ACTION } from "./schema.mjs";
-import { implicatesMatchesCase } from "./audit-schema.mjs";
+import { EDGE_ACTION, LINT_CODES } from "./schema.mjs";
+import {
+  IMPACT_TIERS,
+  compareFindingsForDisplay,
+  derivePendingSettlements,
+  FINDING_PRIORITIES,
+  implicatesMatchesCase,
+} from "./audit-schema.mjs";
 import { normalizeTouchedCodePath } from "./audit-parse.mjs";
 import { canonicalText } from "./parse.mjs";
+import { sortAndCountPlanCases } from "./plan-schema.mjs";
 
-/** @import { Graph } from "./graph.mjs" */
+/** @import { Graph, Reach } from "./graph.mjs" */
+/** @import { CaseNode } from "./parse.mjs" */
 /** @import { ImpactAction } from "./schema.mjs" */
-/** @import { AuditDoc } from "./audit-parse.mjs" */
-/** @import { Disposition, Priority, RiskTier } from "./plan-schema.mjs" */
+/** @import { AuditDoc, AuditImpactItem } from "./audit-parse.mjs" */
+/** @import { FindingPrefix, FindingPriority, ImpactTier } from "./audit-schema.mjs" */
+/** @import { BaselineMode, Disposition, InclusionSource, PlanCaseRow, PlanCounts, RiskTier } from "./plan-schema.mjs" */
+
+/**
+ * @param {FindingPriority | null | undefined} priority
+ * @returns {number}
+ */
+function hintPriorityRank(priority) {
+  const idx = priority == null ? -1 : FINDING_PRIORITIES.indexOf(priority);
+  return idx === -1 ? FINDING_PRIORITIES.length : idx;
+}
+
+/**
+ * Hint order: finding priority `P0 -> P3 -> null`, then `task_id`, then `finding_id`.
+ * @param {PlanTestHint} a
+ * @param {PlanTestHint} b
+ * @returns {number}
+ */
+export function comparePlanTestHints(a, b) {
+  return (
+    hintPriorityRank(a.finding_priority) - hintPriorityRank(b.finding_priority) ||
+    byCodeUnit(a.task_id, b.task_id) ||
+    byCodeUnit(a.finding_id, b.finding_id)
+  );
+}
+
+/**
+ * Open findings and pending settlements across audits, for `plan view`.
+ * @param {readonly (Pick<AuditDoc, "task_id" | "findings"> & { verified?: AuditDoc["verified"] })[]} audits
+ * @returns {PlanAuditFinding[]}
+ */
+export function collectPlanAuditFindings(audits) {
+  /** @type {PlanAuditFinding[]} */
+  const rows = [];
+  for (const audit of audits) {
+    const verified = audit.verified ?? [];
+    const pendingIds = new Set(derivePendingSettlements(audit.findings, verified).map((p) => p.id));
+    for (const f of audit.findings) {
+      const pending = pendingIds.has(f.id);
+      if (f.status === "open" || pending) {
+        rows.push({
+          task_id: audit.task_id,
+          id: f.id,
+          prefix: f.prefix,
+          priority: f.priority ?? null,
+          status: f.status,
+          summary: f.summary,
+          pending_settlement: pending,
+        });
+      }
+    }
+    for (const v of verified) {
+      if (pendingIds.has(v.id)) {
+        rows.push({
+          task_id: audit.task_id,
+          id: v.id,
+          prefix: "V",
+          priority: null,
+          status: v.status,
+          summary: v.summary,
+          pending_settlement: true,
+        });
+      }
+    }
+  }
+  return rows.sort(compareFindingsForDisplay);
+}
 
 /**
  * Rule closure and Feature set surrounding a candidate Test Case.
@@ -34,6 +110,8 @@ import { canonicalText } from "./parse.mjs";
  * @typedef {{
  *   reasonCode: string,
  *   findingId: string,
+ *   task_id: string,
+ *   unscoped: boolean,
  * }} BlockingAuditRegression
  */
 
@@ -62,7 +140,6 @@ import { canonicalText } from "./parse.mjs";
  * @typedef {{
  *   risk_tier: RiskTier,
  *   disposition: Disposition,
- *   priority: Priority,
  *   open_regressions: boolean,
  *   proof_rejection_reasons: string[],
  * }} PlanCaseClassification
@@ -70,7 +147,7 @@ import { canonicalText } from "./parse.mjs";
 
 /**
  * Status of optional `--base <ref>` graph loading passed into `synthesizePlan`.
- * @typedef {{ status: "none" | "ok" } | { status: "base_graph_absent", ref: string, hint?: string }} BaseGraphStatus
+ * @typedef {{ status: "none" | "ok" } | { status: "base_graph_absent", ref: string, cause?: string, declared?: number | null, hint?: string }} BaseGraphStatus
  */
 
 /**
@@ -83,45 +160,27 @@ import { canonicalText } from "./parse.mjs";
  */
 
 /**
- * One prioritized Test Case row in `SynthesizedPlan.cases`.
- * @typedef {{
- *   id: string,
- *   feature: string,
- *   path: string,
- *   priority: Priority,
- *   risk_tier: RiskTier,
- *   disposition: Disposition,
- *   actions: ImpactAction[],
- *   min_hop: number | null,
- *   collision: boolean,
- *   collision_reasons: string[],
- *   automates: string[],
- *   source_tasks: string[],
- *   proof_rejection_reasons: string[],
- * }} PlanCaseRow
- */
-
-/**
- * Priority and disposition counts for a synthesized release plan.
- * @typedef {{
- *   total: number,
- *   P0: number,
- *   P1: number,
- *   P2: number,
- *   manual_required: number,
- *   automated_conditional: number,
- *   verified_skip: number,
- * }} PlanCounts
- */
-
-/**
  * White-box test hint aggregated from `[resolved:test-hint]` findings.
  * @typedef {{
  *   task_id: string,
  *   finding_id: string,
  *   features: string[],
  *   text: string,
+ *   finding_priority: FindingPriority | null,
  * }} PlanTestHint
+ */
+
+/**
+ * Open finding or pending settlement row surfaced by `plan view` only (never part of `SynthesizedPlan`).
+ * @typedef {{
+ *   task_id: string,
+ *   id: string,
+ *   prefix: FindingPrefix | "V",
+ *   priority: FindingPriority | null,
+ *   status: string,
+ *   summary: string,
+ *   pending_settlement: boolean,
+ * }} PlanAuditFinding
  */
 
 /**
@@ -150,6 +209,93 @@ import { canonicalText } from "./parse.mjs";
  * }} UnauditedRule
  */
 
+/** @typedef {"feature_not_modeled" | "feature_has_no_cases" | "rule_not_found" | "rule_uncovered" | "target_case_missing" | "no_affects_specified"} UncoveredImpactReason */
+
+/** @type {readonly UncoveredImpactReason[]} */
+export const UNCOVERED_IMPACT_REASONS = Object.freeze([
+  "feature_not_modeled",
+  "feature_has_no_cases",
+  "rule_not_found",
+  "rule_uncovered",
+  "target_case_missing",
+  "no_affects_specified",
+]);
+
+/**
+ * Options for `resolveImpactTargets`.
+ * @typedef {{
+ *   targetGraph?: Graph,
+ *   tiers?: readonly ImpactTier[],
+ *   directOnly?: boolean,
+ *   forwardClosureCache?: Map<string, Map<string, Map<string, Reach>>>,
+ * }} ResolveImpactTargetsOptions
+ */
+
+/**
+ * One resolved Test Case hit emitted by `resolveImpactTargets`.
+ * @typedef {{
+ *   tcId: string,
+ *   tier: ImpactTier,
+ *   riskTier: RiskTier,
+ *   minHop: number | null,
+ *   action: ImpactAction | null,
+ *   viaRule: string | null,
+ *   triggerRule: string | null,
+ *   impactId: string,
+ *   target: string,
+ * }} ResolvedImpactHit
+ */
+
+/**
+ * One uncovered or unmodeled impact entry emitted by `resolveImpactTargets` or `synthesizeTaskPlan`.
+ * @typedef {{
+ *   impact_id: string | null,
+ *   tier: ImpactTier,
+ *   reason: UncoveredImpactReason,
+ *   target: string | null,
+ *   feature: string | null,
+ *   summary: string,
+ *   next_step: string,
+ * }} UncoveredImpactItem
+ */
+
+/**
+ * Result of `resolveImpactTargets`.
+ * @typedef {{
+ *   hits: ResolvedImpactHit[],
+ *   uncovered: UncoveredImpactItem[],
+ *   excludedByTierCount: number,
+ * }} ResolveImpactTargetsResult
+ */
+
+/**
+ * Mutable per-case accumulator shared by `synthesizePlan` and `task-plan.mjs`.
+ * @typedef {{
+ *   riskTier: RiskTier,
+ *   inclusionSources: Set<InclusionSource>,
+ *   minHop: number | null,
+ *   actions: Set<ImpactAction>,
+ *   sourceTasks: Set<string>,
+ *   edgeSourceTasks: Set<string>,
+ *   viaRules: Set<string>,
+ *   collisionViaRules: Set<string>,
+ * }} PlanCandidateAccumulator
+ */
+
+/**
+ * Input hit recorded onto a shared `PlanCandidateAccumulator`.
+ * @typedef {{
+ *   caseId: string,
+ *   riskTier: RiskTier,
+ *   hop: number | null,
+ *   action: ImpactAction | null,
+ *   taskId: string | null,
+ *   viaRule: string | null,
+ *   inclusionSource: InclusionSource,
+ *   trackEdgeCollision?: boolean,
+ * }} PlanCandidateHitInput
+ */
+
 /**
  * Structured warning emitted during plan risk synthesis.
  * @typedef {{
@@ -160,6 +306,16 @@ import { canonicalText } from "./parse.mjs";
  *   rule_id?: string,
  *   feature?: string,
  *   case_id?: string,
+ *   impact_id?: string,
+ *   target?: string,
+ *   path?: string,
+ *   cause?: string,
+ *   declared?: number | null,
+ *   count?: number,
+ *   case_ids?: string[],
+ *   finding_ids?: string[],
+ *   unscoped?: boolean,
+ *   release_id?: string,
  * }} PlanSynthesisWarning
  */
 
@@ -170,6 +326,7 @@ import { canonicalText } from "./parse.mjs";
  *   baseGraph?: Graph | null,
  *   baseStatus?: BaseGraphStatus | null,
  *   audits: readonly AuditDoc[],
+ *   baselineMode?: BaselineMode,
  *   includeCases?: readonly string[],
  *   includeFeatures?: readonly string[],
  *   unauditedFiles?: readonly string[],
@@ -194,8 +351,305 @@ import { canonicalText } from "./parse.mjs";
  * }} SynthesizedPlan
  */
 
-/** @type {Readonly<Record<Priority, number>>} */
-const PRIORITY_RANK = Object.freeze({ P0: 0, P1: 1, P2: 2 });
+/** @type {Readonly<Record<InclusionSource, number>>} */
+export const INCLUSION_SOURCE_RANK = Object.freeze({
+  impact: 0,
+  audit_impact: 1,
+  explicit_include: 2,
+  baseline_p0: 3,
+});
+
+/**
+ * Ensures a `PlanCandidateAccumulator` entry exists for `caseId`.
+ * @param {Map<string, PlanCandidateAccumulator>} candidates
+ * @param {string} caseId
+ * @returns {PlanCandidateAccumulator}
+ */
+export function ensurePlanCandidate(candidates, caseId) {
+  let entry = candidates.get(caseId);
+  if (!entry) {
+    entry = {
+      riskTier: "baseline",
+      inclusionSources: new Set(),
+      minHop: null,
+      actions: new Set(),
+      sourceTasks: new Set(),
+      edgeSourceTasks: new Set(),
+      viaRules: new Set(),
+      collisionViaRules: new Set(),
+    };
+    candidates.set(caseId, entry);
+  }
+  return entry;
+}
+
+/**
+ * Merges one candidate hit into `candidates` using monotonic Risk Tier and min-hop semantics.
+ * @param {Map<string, PlanCandidateAccumulator>} candidates
+ * @param {PlanCandidateHitInput} hit
+ * @returns {PlanCandidateAccumulator}
+ */
+export function recordPlanCandidateHit(candidates, {
+  caseId,
+  riskTier,
+  hop,
+  action,
+  taskId,
+  viaRule,
+  inclusionSource,
+  trackEdgeCollision = true,
+}) {
+  const entry = ensurePlanCandidate(candidates, caseId);
+  if (riskTier === "high") entry.riskTier = "high";
+  else if (riskTier === "medium" && entry.riskTier === "baseline") entry.riskTier = "medium";
+  entry.inclusionSources.add(inclusionSource);
+  if (hop !== null && (entry.minHop === null || hop < entry.minHop)) entry.minHop = hop;
+  if (action !== null) entry.actions.add(action);
+  if (taskId !== null) entry.sourceTasks.add(taskId);
+  if (viaRule !== null) {
+    entry.viaRules.add(viaRule);
+    if (trackEdgeCollision) {
+      entry.collisionViaRules.add(viaRule);
+      if (taskId !== null) entry.edgeSourceTasks.add(taskId);
+    }
+  }
+  return entry;
+}
+
+/**
+ * Whether `graph` models `slug` via at least one node or declared feature file.
+ * @param {Graph} graph
+ * @param {string} slug
+ * @returns {boolean}
+ */
+export function hasModeledFeature(graph, slug) {
+  return (
+    graph.nodes.some((n) => n.feature === slug)
+    || (graph.rule_features?.includes(slug) ?? false)
+    || (graph.case_features?.includes(slug) ?? false)
+  );
+}
+
+/**
+ * @param {ImpactTier} tier
+ * @param {"rule" | "case" | "feature"} kind
+ * @param {string | null} edge
+ * @param {number | null} hop
+ * @returns {RiskTier}
+ */
+function riskTierForImpactHit(tier, kind, edge, hop) {
+  if (tier === "sanity_check") return "baseline";
+  if (tier === "cross_feature_regression") return "medium";
+  if (kind === "case") return "high";
+  if (kind === "feature") return "medium";
+  return edge === "verifies" && hop === 0 ? "high" : "medium";
+}
+
+/**
+ * Pure impact-resolution kernel shared by release plan synthesis and single-task execution plans.
+ * Resolves active `audit.impacts` entries (`feature:<slug>`, `rule_<8>`, `tc_<8>`) against
+ * `analysisGraph` (closure) and `targetGraph` (modeled existence and target filtering).
+ * @param {Graph} analysisGraph
+ * @param {{ impacts?: readonly AuditImpactItem[] }} audit
+ * @param {ResolveImpactTargetsOptions} [options]
+ * @returns {ResolveImpactTargetsResult}
+ */
+export function resolveImpactTargets(analysisGraph, audit, options = {}) {
+  const targetGraph = options.targetGraph ?? analysisGraph;
+  const tierSet = new Set(options.tiers ?? IMPACT_TIERS);
+  const directOnly = options.directOnly ?? false;
+  const closureCache = options.forwardClosureCache ?? new Map();
+  const impacts = [...(audit.impacts ?? [])].sort(
+    (a, b) => (a.number ?? 0) - (b.number ?? 0) || byCodeUnit(a.id, b.id),
+  );
+
+  /** @type {ResolvedImpactHit[]} */
+  const hits = [];
+  /** @type {UncoveredImpactItem[]} */
+  const uncovered = [];
+  let excludedByTierCount = 0;
+
+  for (const impact of impacts) {
+    if (impact.dismissed) continue;
+    if (!tierSet.has(impact.tier)) {
+      excludedByTierCount++;
+      continue;
+    }
+
+    const affects = [...new Set(impact.affects ?? [])].sort(byCodeUnit);
+    if (affects.length === 0) {
+      uncovered.push({
+        impact_id: impact.id,
+        tier: impact.tier,
+        reason: "no_affects_specified",
+        target: null,
+        feature: null,
+        summary: impact.summary,
+        next_step: `Add \`Affects:\` targets or dismiss \`${impact.id}\` via \`/qa-audit\`, or run an exploratory check.`,
+      });
+      continue;
+    }
+
+    for (const target of affects) {
+      if (target.startsWith("feature:")) {
+        const slug = target.slice("feature:".length);
+        if (!hasModeledFeature(targetGraph, slug)) {
+          uncovered.push({
+            impact_id: impact.id,
+            tier: impact.tier,
+            reason: "feature_not_modeled",
+            target,
+            feature: slug,
+            summary: impact.summary,
+            next_step: `Model \`${slug}\` via \`/qa-deep-dive\` (or run an exploratory check) and re-audit.`,
+          });
+          continue;
+        }
+        const featureCases = targetGraph.nodes
+          .filter((n) => n.kind === "case" && n.feature === slug)
+          .sort((a, b) => byCodeUnit(a.id, b.id));
+        if (featureCases.length === 0) {
+          uncovered.push({
+            impact_id: impact.id,
+            tier: impact.tier,
+            reason: "feature_has_no_cases",
+            target,
+            feature: slug,
+            summary: impact.summary,
+            next_step: `Design Test Cases for \`${slug}\` via \`/qa-design ${slug}\`.`,
+          });
+          continue;
+        }
+        const riskTier = riskTierForImpactHit(impact.tier, "feature", null, null);
+        for (const tc of featureCases) {
+          hits.push({
+            tcId: tc.id,
+            tier: impact.tier,
+            riskTier,
+            minHop: null,
+            action: null,
+            viaRule: null,
+            triggerRule: null,
+            impactId: impact.id,
+            target,
+          });
+        }
+        continue;
+      }
+
+      if (CASE_ID.test(target)) {
+        const targetNode = lookup(targetGraph, target);
+        if (targetNode?.kind !== "case") {
+          const analysisNode = lookup(analysisGraph, target);
+          const knownFeature = analysisNode?.kind === "case" ? analysisNode.feature : null;
+          uncovered.push({
+            impact_id: impact.id,
+            tier: impact.tier,
+            reason: "target_case_missing",
+            target,
+            feature: knownFeature,
+            summary: impact.summary,
+            next_step: `Update or remove missing Test Case \`${target}\` in \`${impact.id}\` via \`/qa-audit\`.`,
+          });
+          continue;
+        }
+        hits.push({
+          tcId: targetNode.id,
+          tier: impact.tier,
+          riskTier: riskTierForImpactHit(impact.tier, "case", null, 0),
+          minHop: 0,
+          action: null,
+          viaRule: null,
+          triggerRule: null,
+          impactId: impact.id,
+          target,
+        });
+        continue;
+      }
+
+      if (RULE_ID.test(target)) {
+        const analysisNode = lookup(analysisGraph, target);
+        if (analysisNode?.kind !== "rule") {
+          uncovered.push({
+            impact_id: impact.id,
+            tier: impact.tier,
+            reason: "rule_not_found",
+            target,
+            feature: null,
+            summary: impact.summary,
+            next_step: `Verify \`${target}\` in \`.qa/features/\` or update \`${impact.id}\` via \`/qa-audit\`.`,
+          });
+          continue;
+        }
+        let closure = closureCache.get(target);
+        if (!closure) {
+          closure = forwardClosure(analysisGraph, [target]);
+          closureCache.set(target, closure);
+        }
+        const { reasonsByCase } = collectImpactedCases(analysisGraph, targetGraph, closure);
+        const targetNode = lookup(targetGraph, target);
+        const ruleFeature = targetNode?.kind === "rule" ? targetNode.feature : analysisNode.feature;
+        let resolvedForRule = 0;
+        for (const [caseId, reasons] of [...reasonsByCase.entries()].sort(([a], [b]) => byCodeUnit(a, b))) {
+          const orderedReasons = [...reasons].sort(
+            (a, b) => a.hop - b.hop || byCodeUnit(a.edge, b.edge) || byCodeUnit(a.via_rule, b.via_rule),
+          );
+          for (const reason of orderedReasons) {
+            if (directOnly && !(reason.edge === "verifies" && reason.hop === 0)) continue;
+            resolvedForRule++;
+            hits.push({
+              tcId: caseId,
+              tier: impact.tier,
+              riskTier: riskTierForImpactHit(impact.tier, "rule", reason.edge, reason.hop),
+              minHop: reason.hop,
+              action: reason.action,
+              viaRule: reason.via_rule,
+              triggerRule: target,
+              impactId: impact.id,
+              target,
+            });
+          }
+        }
+        if (resolvedForRule === 0) {
+          if (targetNode?.kind !== "rule") {
+            uncovered.push({
+              impact_id: impact.id,
+              tier: impact.tier,
+              reason: "rule_not_found",
+              target,
+              feature: ruleFeature,
+              summary: impact.summary,
+              next_step: `Verify \`${target}\` in \`.qa/features/\` or update \`${impact.id}\` via \`/qa-audit\`.`,
+            });
+          } else {
+            uncovered.push({
+              impact_id: impact.id,
+              tier: impact.tier,
+              reason: "rule_uncovered",
+              target,
+              feature: ruleFeature,
+              summary: impact.summary,
+              next_step: `Design covering Test Cases for \`${target}\` via \`/qa-design ${ruleFeature}\`.`,
+            });
+          }
+        }
+        continue;
+      }
+
+      uncovered.push({
+        impact_id: impact.id,
+        tier: impact.tier,
+        reason: "rule_not_found",
+        target,
+        feature: null,
+        summary: impact.summary,
+        next_step: `Verify \`${target}\` in \`.qa/features/\` or update \`${impact.id}\` via \`/qa-audit\`.`,
+      });
+    }
+  }
+
+  return { hits, uncovered, excludedByTierCount };
+}
 
 /**
  * Collects the inclusive `verifies`/`requires`/`observed_via` Rule targets plus their transitive
@@ -239,26 +693,32 @@ export function findBlockingAuditRegressions(tc, neighborhood, audits) {
   const found = new Map();
 
   for (const audit of audits) {
+    const unscoped = audit.features_touched.length === 0 && audit.rules_touched.length === 0;
     const scopeMatches = auditScopeMatchesCase(audit, tc.feature, ruleIds, ruleFeatures);
     for (const finding of audit.findings) {
       if (finding.status === "open") {
         if (finding.prefix === "C") {
           if (implicatesMatchesCase(finding, tc.feature, ruleIds, ruleFeatures)) {
             const reasonCode = `conflict_open:${finding.id}`;
-            if (!found.has(reasonCode)) found.set(reasonCode, { reasonCode, findingId: finding.id });
+            const key = `${audit.task_id}\0${reasonCode}`;
+            if (!found.has(key)) found.set(key, { reasonCode, findingId: finding.id, task_id: audit.task_id, unscoped });
           }
         } else if (scopeMatches) {
           const reasonCode = `regression_open:${finding.id}`;
-          if (!found.has(reasonCode)) found.set(reasonCode, { reasonCode, findingId: finding.id });
+          const key = `${audit.task_id}\0${reasonCode}`;
+          if (!found.has(key)) found.set(key, { reasonCode, findingId: finding.id, task_id: audit.task_id, unscoped });
         }
       } else if (finding.prefix === "W" && finding.status === "resolved:defect" && scopeMatches) {
         const reasonCode = `unfixed_defect:${finding.id}`;
-        if (!found.has(reasonCode)) found.set(reasonCode, { reasonCode, findingId: finding.id });
+        const key = `${audit.task_id}\0${reasonCode}`;
+        if (!found.has(key)) found.set(key, { reasonCode, findingId: finding.id, task_id: audit.task_id, unscoped });
       }
     }
   }
 
-  return [...found.values()].sort((a, b) => byCodeUnit(a.reasonCode, b.reasonCode));
+  return [...found.values()].sort(
+    (a, b) => byCodeUnit(a.reasonCode, b.reasonCode) || byCodeUnit(a.task_id, b.task_id),
+  );
 }
 
 /**
@@ -273,23 +733,14 @@ export function hasBlockingAuditRegression(tc, neighborhood, audits) {
 }
 
 /**
- * Derives final priority (`P0 | P1 | P2`) from `(risk_tier, disposition)`.
- * @param {RiskTier} riskTier
- * @param {Disposition} disposition
- * @returns {Priority}
- */
-export function derivePriority(riskTier, disposition) {
-  return disposition === "manual_required" ? riskTier : "P2";
-}
-
-/**
  * Classifies one candidate Test Case using the single truth table, calling
  * `hasBlockingAuditRegression` unconditionally so static `automates` cannot mask regressions.
  * @param {ClassifyPlanCaseInput} input
  * @returns {PlanCaseClassification}
  */
 export function classifyPlanCase({ tc, risk_tier, collision, neighborhood, audits, proofVerdict = null }) {
-  const open_regressions = hasBlockingAuditRegression(tc, neighborhood, audits);
+  const regressions = findBlockingAuditRegressions(tc, neighborhood, audits);
+  const open_regressions = regressions.length > 0;
   const proofQualified = Boolean(proofVerdict?.qualified) && !open_regressions;
   const hasAutomates = (tc.automates?.length ?? 0) > 0;
 
@@ -306,7 +757,7 @@ export function classifyPlanCase({ tc, risk_tier, collision, neighborhood, audit
   /** @type {Set<string>} */
   const rejectionReasons = new Set(proofVerdict?.proof_rejection_reasons ?? []);
   if (proofVerdict && open_regressions) {
-    for (const reg of findBlockingAuditRegressions(tc, neighborhood, audits)) {
+    for (const reg of regressions) {
       rejectionReasons.add(reg.reasonCode);
     }
   }
@@ -314,7 +765,6 @@ export function classifyPlanCase({ tc, risk_tier, collision, neighborhood, audit
   return {
     risk_tier,
     disposition,
-    priority: derivePriority(risk_tier, disposition),
     open_regressions,
     proof_rejection_reasons: [...rejectionReasons].sort(byCodeUnit),
   };
@@ -331,6 +781,7 @@ export function synthesizePlan({
   baseGraph = null,
   baseStatus = null,
   audits,
+  baselineMode = "all",
   includeCases = [],
   includeFeatures = [],
   unauditedFiles = [],
@@ -346,60 +797,18 @@ export function synthesizePlan({
     warnings.push({
       code: "base_graph_absent",
       ref: baseStatus.ref,
+      ...(baseStatus.cause !== undefined && { cause: baseStatus.cause }),
+      ...(baseStatus.declared !== undefined && { declared: baseStatus.declared }),
       hint: baseStatus.hint ?? `\`${baseStatus.ref}\` has no v2 .qa/ tree; falling back to target graph without base comparison.`,
     });
   }
 
-  /** @type {Map<string, {
-   *   riskTier: RiskTier,
-   *   minHop: number | null,
-   *   actions: Set<ImpactAction>,
-   *   sourceTasks: Set<string>,
-   *   edgeSourceTasks: Map<string, Set<string>>,
-   *   viaRules: Set<string>,
-   * }>} */
+  /** @type {Map<string, PlanCandidateAccumulator>} */
   const candidates = new Map();
   /** @type {Set<string>} */
   const uncoveredAffectedRules = new Set();
-
-  /**
-   * @param {string} caseId
-   */
-  const ensureCandidate = (caseId) => {
-    let entry = candidates.get(caseId);
-    if (!entry) {
-      entry = {
-        riskTier: "P1",
-        minHop: null,
-        actions: new Set(),
-        sourceTasks: new Set(),
-        edgeSourceTasks: new Map(),
-        viaRules: new Set(),
-      };
-      candidates.set(caseId, entry);
-    }
-    return entry;
-  };
-
-  /**
-   * @param {string} caseId
-   * @param {RiskTier} riskTier
-   * @param {number | null} hop
-   * @param {ImpactAction | null} action
-   * @param {string | null} taskId
-   * @param {string | null} viaRule
-   */
-  const recordCaseHit = (caseId, riskTier, hop, action, taskId, viaRule) => {
-    const entry = ensureCandidate(caseId);
-    if (riskTier === "P0") entry.riskTier = "P0";
-    if (hop !== null && (entry.minHop === null || hop < entry.minHop)) entry.minHop = hop;
-    if (action !== null) entry.actions.add(action);
-    if (taskId !== null) entry.sourceTasks.add(taskId);
-    if (viaRule !== null) {
-      entry.viaRules.add(viaRule);
-      if (taskId !== null) addToSetMap(entry.edgeSourceTasks, caseId, taskId);
-    }
-  };
+  /** @type {Map<string, Map<string, Map<string, Reach>>>} */
+  const forwardClosureCache = new Map();
 
   // 1. Optional --base unaudited Rule diff & separate closure seeding (no synthetic Collision Rule 1).
   /** @type {UnauditedRule[]} */
@@ -427,14 +836,15 @@ export function synthesizePlan({
       for (const r of uncovered) uncoveredAffectedRules.add(r);
       for (const [caseId, reasons] of reasonsByCase) {
         for (const reason of reasons) {
-          recordCaseHit(
+          recordPlanCandidateHit(candidates, {
             caseId,
-            reason.hop === 0 ? "P0" : "P1",
-            reason.hop,
-            reason.action,
-            null,
-            reason.via_rule,
-          );
+            riskTier: reason.hop === 0 ? "high" : "medium",
+            hop: reason.hop,
+            action: reason.action,
+            taskId: null,
+            viaRule: reason.via_rule,
+            inclusionSource: "impact",
+          });
         }
       }
     }
@@ -495,8 +905,16 @@ export function synthesizePlan({
       for (const r of uncovered) uncoveredAffectedRules.add(r);
       for (const [caseId, reasons] of reasonsByCase) {
         for (const reason of reasons) {
-          const baseTier = reason.edge === "verifies" && reason.hop === 0 ? "P0" : "P1";
-          recordCaseHit(caseId, baseTier, reason.hop, reason.action, audit.task_id, reason.via_rule);
+          const baseTier = reason.edge === "verifies" && reason.hop === 0 ? "high" : "medium";
+          recordPlanCandidateHit(candidates, {
+            caseId,
+            riskTier: baseTier,
+            hop: reason.hop,
+            action: reason.action,
+            taskId: audit.task_id,
+            viaRule: reason.via_rule,
+            inclusionSource: "impact",
+          });
         }
       }
     }
@@ -521,10 +939,51 @@ export function synthesizePlan({
         });
         for (const node of targetGraph.nodes) {
           if (node.kind === "case" && node.feature === feature) {
-            recordCaseHit(node.id, "P1", null, null, audit.task_id, null);
+            recordPlanCandidateHit(candidates, {
+              caseId: node.id,
+              riskTier: "medium",
+              hop: null,
+              action: null,
+              taskId: audit.task_id,
+              viaRule: null,
+              inclusionSource: "impact",
+            });
           }
         }
       }
+    }
+
+    // 2b. Modeled ## Impact (I-xx) ingestion under InclusionSource "audit_impact",
+    // exempt from Collision Rules 1-3 and uncoveredAffectedRules[]; ignores sanity_check & [dismissed].
+    const resolvedImpact = resolveImpactTargets(analysisGraph, audit, {
+      targetGraph,
+      tiers: ["direct_change", "cross_feature_regression"],
+      directOnly: false,
+      forwardClosureCache,
+    });
+    for (const hit of resolvedImpact.hits) {
+      recordPlanCandidateHit(candidates, {
+        caseId: hit.tcId,
+        riskTier: hit.riskTier,
+        hop: hit.minHop,
+        action: hit.action,
+        taskId: audit.task_id,
+        viaRule: hit.viaRule,
+        inclusionSource: "audit_impact",
+        trackEdgeCollision: false,
+      });
+    }
+    for (const item of resolvedImpact.uncovered) {
+      if (item.target === null) continue;
+      warnings.push({
+        code: "unresolved_audit_impact",
+        task_id: audit.task_id,
+        ...(item.impact_id !== null && { impact_id: item.impact_id }),
+        target: item.target,
+        ...(item.feature !== null && { feature: item.feature }),
+        cause: item.reason,
+        hint: `Audit \`${audit.task_id}\` impact \`${item.impact_id ?? "impact"}\` (\`${item.target}\`) could not be resolved (${item.reason}). ${item.next_step}`,
+      });
     }
 
     for (const rawPath of audit.code_touched) {
@@ -542,6 +1001,7 @@ export function synthesizePlan({
           finding_id: finding.id,
           features: hintFeatures,
           text: formatHintText(finding.summary, finding.body),
+          finding_priority: finding.priority ?? null,
         });
       }
     }
@@ -557,7 +1017,15 @@ export function synthesizePlan({
         hint: `Included case \`${caseId}\` was not found in the target graph.`,
       });
     } else {
-      recordCaseHit(caseId, "P1", null, null, null, null);
+      recordPlanCandidateHit(candidates, {
+        caseId,
+        riskTier: "medium",
+        hop: null,
+        action: null,
+        taskId: null,
+        viaRule: null,
+        inclusionSource: "explicit_include",
+      });
     }
   }
 
@@ -572,7 +1040,15 @@ export function synthesizePlan({
     } else {
       for (const node of targetGraph.nodes) {
         if (node.kind === "case" && node.feature === slug) {
-          recordCaseHit(node.id, "P1", null, null, null, null);
+          recordPlanCandidateHit(candidates, {
+            caseId: node.id,
+            riskTier: "medium",
+            hop: null,
+            action: null,
+            taskId: null,
+            viaRule: null,
+            inclusionSource: "explicit_include",
+          });
         }
       }
     }
@@ -597,14 +1073,97 @@ export function synthesizePlan({
   for (const feature of unscopedOverlappingFeatures) {
     for (const node of targetGraph.nodes) {
       if (node.kind === "case" && node.feature === feature) {
-        ensureCandidate(node.id);
+        ensurePlanCandidate(candidates, node.id).inclusionSources.add("impact");
       }
+    }
+  }
+
+  // 4b. Automatic P0 baseline selection & baseline debt/inflation warnings.
+  const p0Cases = targetGraph.nodes
+    .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case" && n.priority === "P0")
+    .sort((a, b) => byCodeUnit(a.id, b.id));
+
+  let unautomatedBaselineP0 = 0;
+  if (baselineMode !== "none") {
+    /** @type {string[]} */
+    const excludedUnautomatedP0Ids = [];
+    for (const node of p0Cases) {
+      if (baselineMode === "all") {
+        if (node.automates.length === 0) unautomatedBaselineP0++;
+        recordPlanCandidateHit(candidates, {
+          caseId: node.id,
+          riskTier: "baseline",
+          hop: null,
+          action: null,
+          taskId: null,
+          viaRule: null,
+          inclusionSource: "baseline_p0",
+        });
+      } else if (baselineMode === "automated") {
+        if (node.automates.length > 0) {
+          recordPlanCandidateHit(candidates, {
+            caseId: node.id,
+            riskTier: "baseline",
+            hop: null,
+            action: null,
+            taskId: null,
+            viaRule: null,
+            inclusionSource: "baseline_p0",
+          });
+        } else {
+          unautomatedBaselineP0++;
+          excludedUnautomatedP0Ids.push(node.id);
+        }
+      } else if (baselineMode === "impacted") {
+        if (tasksTouchingFeature.has(node.feature)) {
+          if (node.automates.length === 0) unautomatedBaselineP0++;
+          recordPlanCandidateHit(candidates, {
+            caseId: node.id,
+            riskTier: "baseline",
+            hop: null,
+            action: null,
+            taskId: null,
+            viaRule: null,
+            inclusionSource: "baseline_p0",
+          });
+        }
+      }
+    }
+
+    if (excludedUnautomatedP0Ids.length > 0) {
+      warnings.push({
+        code: "unautomated_baseline_p0_excluded",
+        count: excludedUnautomatedP0Ids.length,
+        case_ids: excludedUnautomatedP0Ids,
+        hint: `${excludedUnautomatedP0Ids.length} unautomated P0 Test Case(s) were excluded by \`--baseline automated\`. Automate them or switch to \`--baseline all\`.`,
+      });
+    }
+
+    const unclassifiedCount = targetGraph.nodes.filter((n) => n.kind === "case" && n.priority === null).length;
+    if (unclassifiedCount > 0) {
+      warnings.push({
+        code: "unclassified_cases_unassessed",
+        count: unclassifiedCount,
+        hint: `${unclassifiedCount} Test Case(s) have no static priority and could not be assessed for the P0 baseline. Classify them via \`/qa-design\`.`,
+      });
+    }
+
+    const p0InflationDiagnostics = checkP0Inflation(targetGraph);
+    for (const d of p0InflationDiagnostics) {
+      warnings.push({
+        code: d.code,
+        count: d.ids.length,
+        case_ids: d.ids,
+        hint: LINT_CODES[d.code]?.hint ?? "Keep P0 scarce for release-blocking critical paths.",
+      });
     }
   }
 
   // 5. Build, classify, and sort output case rows.
   /** @type {PlanCaseRow[]} */
-  const cases = [];
+  const rawCases = [];
+  /** @type {Map<string, { findingIds: Set<string>, unscoped: boolean }>} */
+  const auditEscalations = new Map();
   for (const [caseId, entry] of candidates) {
     const caseNode = lookup(targetGraph, caseId);
     if (caseNode?.kind !== "case") continue;
@@ -612,13 +1171,13 @@ export function synthesizePlan({
     /** @type {Set<string>} */
     const collisionReasons = new Set();
     // Rule 1: Shared Rule / forwardClosure overlap.
-    for (const viaRule of entry.viaRules) {
+    for (const viaRule of entry.collisionViaRules) {
       if (sharedRules.has(viaRule)) {
         collisionReasons.add(`shared_rule:${viaRule}`);
       }
     }
     // Rule 2: Shared Multi-Rule Case overlap across verifies/requires/observed_via edges.
-    if ((entry.edgeSourceTasks.get(caseId)?.size ?? 0) >= 2) {
+    if (entry.edgeSourceTasks.size >= 2) {
       collisionReasons.add("shared_case");
     }
     // Rule 3: Unscoped Feature overlap.
@@ -628,8 +1187,16 @@ export function synthesizePlan({
 
     const collision = collisionReasons.size > 0;
     /** @type {RiskTier} */
-    const riskTier = collision ? "P0" : entry.riskTier;
+    const riskTier = collision ? "high" : entry.riskTier;
     const neighborhood = collectCaseNeighborhood(analysisGraph, caseId);
+    for (const reg of findBlockingAuditRegressions(caseNode, neighborhood, sortedAudits)) {
+      let esc = auditEscalations.get(reg.task_id);
+      if (!esc) {
+        esc = { findingIds: new Set(), unscoped: reg.unscoped };
+        auditEscalations.set(reg.task_id, esc);
+      }
+      esc.findingIds.add(reg.findingId);
+    }
     const proofVerdict = readProofVerdict(proofVerdicts, caseId);
     const classified = classifyPlanCase({
       tc: caseNode,
@@ -640,13 +1207,16 @@ export function synthesizePlan({
       proofVerdict,
     });
 
-    cases.push({
+    rawCases.push({
       id: caseNode.id,
       feature: caseNode.feature,
       path: caseNode.path,
-      priority: classified.priority,
+      priority: caseNode.priority,
       risk_tier: classified.risk_tier,
       disposition: classified.disposition,
+      inclusion_sources: [...entry.inclusionSources].sort(
+        (a, b) => INCLUSION_SOURCE_RANK[a] - INCLUSION_SOURCE_RANK[b],
+      ),
       actions: [...entry.actions].sort(byCodeUnit),
       min_hop: entry.minHop,
       collision,
@@ -657,27 +1227,20 @@ export function synthesizePlan({
     });
   }
 
-  cases.sort(
-    (a, b) =>
-      PRIORITY_RANK[a.priority] - PRIORITY_RANK[b.priority]
-      || (a.min_hop ?? Number.POSITIVE_INFINITY) - (b.min_hop ?? Number.POSITIVE_INFINITY)
-      || byCodeUnit(a.id, b.id),
-  );
-
-  /** @type {PlanCounts} */
-  const counts = {
-    total: cases.length,
-    P0: 0,
-    P1: 0,
-    P2: 0,
-    manual_required: 0,
-    automated_conditional: 0,
-    verified_skip: 0,
-  };
-  for (const c of cases) {
-    counts[c.priority]++;
-    counts[c.disposition]++;
+  for (const [taskId, esc] of auditEscalations) {
+    const findingIds = [...esc.findingIds].sort(byCodeUnit);
+    warnings.push({
+      code: "audit_regression_escalation",
+      task_id: taskId,
+      finding_ids: findingIds,
+      unscoped: esc.unscoped,
+      hint: esc.unscoped
+        ? `Unscoped audit \`${taskId}\` escalated release plan case(s) to manual_required (${findingIds.join(", ")}). Scope \`features_touched\`/\`rules_touched\` or resolve the finding(s).`
+        : `Audit \`${taskId}\` escalated release plan case(s) to manual_required (${findingIds.join(", ")}).`,
+    });
   }
+
+  const { cases, counts } = sortAndCountPlanCases(rawCases, unautomatedBaselineP0);
 
   /** @type {FileOverlap[]} */
   const fileOverlaps = [...fileTasks]
@@ -688,23 +1251,13 @@ export function synthesizePlan({
   unscopedFeatureRisks.sort(
     (a, b) => byCodeUnit(a.task_id, b.task_id) || byCodeUnit(a.feature, b.feature),
   );
-  testHints.sort(
-    (a, b) => byCodeUnit(a.task_id, b.task_id) || byCodeUnit(a.finding_id, b.finding_id),
-  );
+  testHints.sort(comparePlanTestHints);
   const sortedUnauditedFiles = [...new Set(unauditedFiles.map(normalizeTouchedCodePath).filter(Boolean))].sort(byCodeUnit);
   const sortedStaleness = [...staleness]
     .map((s) => ({ ...s, drifted_files: [...s.drifted_files].sort(byCodeUnit) }))
     .sort((a, b) => byCodeUnit(a.task_id, b.task_id));
 
-  warnings.sort(
-    (a, b) =>
-      byCodeUnit(a.code, b.code)
-      || byCodeUnit(a.task_id ?? "", b.task_id ?? "")
-      || byCodeUnit(a.rule_id ?? "", b.rule_id ?? "")
-      || byCodeUnit(a.feature ?? "", b.feature ?? "")
-      || byCodeUnit(a.case_id ?? "", b.case_id ?? "")
-      || byCodeUnit(a.ref ?? "", b.ref ?? ""),
-  );
+  const sortedWarnings = sortPlanWarnings(warnings);
 
   return {
     counts,
@@ -716,8 +1269,30 @@ export function synthesizePlan({
     unaudited_files: sortedUnauditedFiles,
     unaudited_rules: unauditedRules,
     task_staleness: sortedStaleness,
-    warnings,
+    warnings: sortedWarnings,
   };
+}
+
+/**
+ * Deterministically sorts plan synthesis and CLI warnings by `code` and identifying facts.
+ * @template {{ code: string, task_id?: string, rule_id?: string, feature?: string, case_id?: string, impact_id?: string, target?: string, path?: string, release_id?: string, ref?: string }} T
+ * @param {readonly T[]} warnings
+ * @returns {T[]}
+ */
+export function sortPlanWarnings(warnings) {
+  return [...warnings].sort(
+    (a, b) =>
+      byCodeUnit(a.code, b.code)
+      || byCodeUnit(a.task_id ?? "", b.task_id ?? "")
+      || byCodeUnit(a.impact_id ?? "", b.impact_id ?? "")
+      || byCodeUnit(a.target ?? "", b.target ?? "")
+      || byCodeUnit(a.path ?? "", b.path ?? "")
+      || byCodeUnit(a.rule_id ?? "", b.rule_id ?? "")
+      || byCodeUnit(a.feature ?? "", b.feature ?? "")
+      || byCodeUnit(a.case_id ?? "", b.case_id ?? "")
+      || byCodeUnit(a.release_id ?? "", b.release_id ?? "")
+      || byCodeUnit(a.ref ?? "", b.ref ?? ""),
+  );
 }
 
 /**
@@ -761,11 +1336,12 @@ function addToSetMap(map, key, value) {
 }
 
 /**
+ * Formats a `resolved:test-hint` finding's summary and body into one canonical hint line.
  * @param {string} summary
  * @param {string} body
  * @returns {string}
  */
-function formatHintText(summary, body) {
+export function formatHintText(summary, body) {
   const s = canonicalText(summary);
   const b = canonicalText(body);
   if (!b || b === s) return s;

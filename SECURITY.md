@@ -4,7 +4,7 @@
 
 Please do not report security issues in a public issue. GitHub private vulnerability reporting must be enabled on the public repository; the maintainer enables it at release. If GitHub private vulnerability reporting is not available, contact the maintainer privately through the contact option on their GitHub profile.
 
-Reports are welcome for vulnerabilities in the latest `0.2.x` release. There is no response time commitment and no SLA.
+Reports are welcome for vulnerabilities in the latest release. There is no response time commitment and no SLA.
 
 ## Scope
 

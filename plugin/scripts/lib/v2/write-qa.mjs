@@ -1,11 +1,12 @@
 // @ts-check
 // Synchronous v2 transactional `.qa/` writer (Wave 3a/3b/4).
-// Validates `.qa/`-relative paths (`inGraph`, `project.md`, `project.local.md`, `access.md`,
+// Validates `.qa/`-relative paths (`features/<feature>/{rules,<scenario>}.md`, `project.md`, `project.local.md`, `access.md`,
 // `access.local.md`, `auth.example`, `conventions.md`, `audits/<TASK-ID>.md`, `plans/<release-id>.md`,
 // `audits/archive/<release-id>/plan.md`, `audits/archive/<release-id>/<TASK-ID>.md`,
 // `executions/<run-id>.md`, `bugs/<bg_8>.md`, `tracker/<feature>.json`), enforces
 // archive/execution/published-bug immutability and centralized secret scanning, supports absent-`.qa/` bootstrap when writing `project.md`,
-// checks `schema_version: 8`, and commits atomically via `changeset.mjs:writeAll`. Zero dependency
+// checks `schema_version` (`9..10` read window, `10` for priority writes), refuses legacy `features/<feature>.md`, mis-cased `Rules.md` and
+// case-colliding feature folders or files, and commits atomically via `changeset.mjs:writeAll`. Zero dependency
 // on v1 `qa-write.mjs`.
 import { lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
@@ -31,8 +32,9 @@ import { hasCaseInsensitiveMatch } from "./id-rules.mjs";
 import { parseFile } from "./parse.mjs";
 import { parsePlan } from "./plan-parse.mjs";
 import { isArchivePath, isArchivedPlanPath, isOpenPlanPath } from "./plan-schema.mjs";
-import { LINT_CODES, inGraph, toPosix } from "./schema.mjs";
-import { checkAutomationKeys, overlayTargets, parseLocalProject, readProject } from "./schema-guard.mjs";
+import { LINT_CODES, featurePathRefusal, inGraph, toPosix } from "./schema.mjs";
+import { byCodeUnit } from "./graph.mjs";
+import { checkAutomationKeys, overlayTargets, parseLocalProject, readProject, requireWriteSchemaVersion } from "./schema-guard.mjs";
 import {
   isTrackerPath,
   parseTrackerSidecar,
@@ -153,6 +155,9 @@ export function writeQaV2({ root, writes, deletes = [] }) {
     normalizedDeletes.push(checked.relPath);
   }
 
+  const layoutRefusal = checkFeatureLayout(root, rootExists, normalizedWrites, normalizedDeletes);
+  if (layoutRefusal !== null) return { ok: false, refusal: layoutRefusal };
+
   for (const w of normalizedWrites) {
     if (isArchivePath(w.path) && w.absent !== true) {
       return fail("archive_immutable", `Archive path \`${w.path}\` requires \`absent: true\` and cannot overwrite existing files.`, {
@@ -167,7 +172,7 @@ export function writeQaV2({ root, writes, deletes = [] }) {
   }
 
   if (seenArchiveReleases.size > 0 && rootExists) {
-    const existingArchiveEntries = listSubdirEntries(root, ["audits", "archive"]);
+    const existingArchiveEntries = listSubdirDirents(root, ["audits", "archive"]).map((entry) => entry.name);
     for (const [lowerRelease, releaseId] of seenArchiveReleases.entries()) {
       if (hasCaseInsensitiveMatch(existingArchiveEntries, releaseId)) {
         const sample = normalizedWrites.find(
@@ -184,7 +189,7 @@ export function writeQaV2({ root, writes, deletes = [] }) {
   if (rootExists) {
     const executionWrites = normalizedWrites.filter((w) => w.kind === "execution");
     if (executionWrites.length > 0) {
-      const existingExecutionEntries = listSubdirEntries(root, ["executions"]);
+      const existingExecutionEntries = listSubdirDirents(root, ["executions"]).map((entry) => entry.name);
       for (const w of executionWrites) {
         const fileName = w.path.slice("executions/".length);
         if (hasCaseInsensitiveMatch(existingExecutionEntries, fileName)) {
@@ -481,6 +486,16 @@ function checkSafetyAndConfinement(root, rawPath, pendingRoot) {
 }
 
 /**
+ * Whether `relPath` targets `.qa/features/`: a graph file, or a legacy or mis-cased path that
+ * `checkFeatureLayout` refuses. A leading `./` is never a `.qa/`-relative path.
+ * @param {string} relPath
+ * @returns {boolean}
+ */
+function isFeatureWritePath(relPath) {
+  return !relPath.startsWith("./") && (inGraph(relPath) || featurePathRefusal(relPath) !== null);
+}
+
+/**
  * @param {string} relPath
  * @returns {QaWriteKind | null}
  */
@@ -491,7 +506,7 @@ function classifyWritePath(relPath) {
   if (relPath === "access.local.md") return "access_local";
   if (relPath === "auth.example") return "auth_example";
   if (relPath === "conventions.md") return "conventions";
-  if (inGraph(relPath)) return "graph";
+  if (isFeatureWritePath(relPath)) return "graph";
   if (isAuditPath(relPath)) return "active_audit";
   if (isOpenPlanPath(relPath)) return "active_plan";
   if (isArchivedPlanPath(relPath)) return "archived_plan";
@@ -507,7 +522,7 @@ function classifyWritePath(relPath) {
  * @returns {QaDeleteKind | null}
  */
 function classifyDeletePath(relPath) {
-  if (inGraph(relPath)) return "graph";
+  if (isFeatureWritePath(relPath)) return "graph";
   if (isAuditPath(relPath)) return "active_audit";
   if (isOpenPlanPath(relPath)) return "active_plan";
   if (isBugPath(relPath)) return "bug";
@@ -549,7 +564,8 @@ function safeLoadKnownSecrets(root) {
 }
 
 /**
- * Validates staged `.qa/project.md` content for schema_version 8, targets, and secrets.
+ * Validates staged `.qa/project.md` content for schema_version 9..10, targets, and secrets. Feature
+ * files live at `.qa/features/<feature>/rules.md` and `.qa/features/<feature>/<scenario>.md`.
  * @param {string} relPath
  * @param {string} content
  * @param {readonly KnownSecretInput[]} knownSecrets
@@ -814,6 +830,12 @@ function validateWriteContent(relPath, content, kind, project, knownSecrets) {
         diagnostics: errors,
       });
     }
+    if (fragment.nodes.some((n) => n.kind === "case" && n.priority !== null)) {
+      const verCheck = requireWriteSchemaVersion(project);
+      if (!verCheck.ok) {
+        return { ...verCheck.refusal, path: relPath };
+      }
+    }
     return null;
   }
 
@@ -877,19 +899,91 @@ function validateWriteContent(relPath, content, kind, project, knownSecrets) {
 }
 
 /**
- * Lists existing entry names under a `.qa/` subdirectory, returning `[]` when absent.
+ * Lists the existing entries (with their types) under a `.qa/` subdirectory, returning `[]` when
+ * absent.
  * @param {string} root
  * @param {readonly string[]} segments
- * @returns {string[]}
+ * @returns {import("node:fs").Dirent[]}
  */
-function listSubdirEntries(root, segments) {
+function listSubdirDirents(root, segments) {
   try {
-    return readdirSync(join(root, ...segments), { withFileTypes: true }).map((entry) => entry.name);
+    return readdirSync(join(root, ...segments), { withFileTypes: true });
   } catch (err) {
     const code = /** @type {NodeJS.ErrnoException} */ (err).code;
     if (code === "ENOENT" || code === "ENOTDIR") return [];
     throw err;
   }
+}
+
+/**
+ * Refuses a changeset that touches `.qa/features/` and would leave a legacy `features/<f>.md`, a
+ * `Rules.md` casing variant, or a case-colliding feature folder or file. Staged paths are always
+ * checked; the disk is read only when a write or delete targets a feature file, so unrelated
+ * writes do no `.qa/features/` I/O. Every offender is reported at once under the first violated
+ * class (`legacy_feature_layout`, `invalid_rules_filename`, `path_case_collision`), sorted.
+ * Cross-file rules (such as a missing `rules.md`) are the graph linter's, not checked here.
+ * @param {string} root
+ * @param {boolean} rootExists
+ * @param {ReadonlyArray<{ path: string, kind: QaWriteKind }>} writes
+ * @param {readonly string[]} deletes
+ * @returns {WriteQaRefusal | null}
+ */
+function checkFeatureLayout(root, rootExists, writes, deletes) {
+  const targets = [...writes.filter((w) => w.kind === "graph").map((w) => w.path), ...deletes.filter((d) => classifyDeletePath(d) === "graph")];
+  if (targets.length === 0) return null;
+  /** @type {Record<string, Set<string>>} */
+  const found = { legacy_feature_layout: new Set(), invalid_rules_filename: new Set(), path_case_collision: new Set() };
+  for (const path of targets) {
+    const staged = featurePathRefusal(path);
+    if (staged !== null) found[staged.code].add(path);
+  }
+  /** @type {Map<string, Map<string, string[]>>} lower-cased folder -> spelling -> staged paths */
+  const stagedFolders = new Map();
+  for (const { path } of writes.filter((w) => w.kind === "graph")) {
+    const parts = path.split("/");
+    if (parts.length !== 3 || parts[0] !== "features") continue;
+    const spellings = stagedFolders.get(parts[1].toLowerCase()) ?? new Map();
+    spellings.set(parts[1], [...(spellings.get(parts[1]) ?? []), path]);
+    stagedFolders.set(parts[1].toLowerCase(), spellings);
+  }
+  for (const spellings of stagedFolders.values()) {
+    if (spellings.size < 2) continue;
+    for (const paths of spellings.values()) for (const path of paths) found.path_case_collision.add(path);
+  }
+  if (rootExists) {
+    const slugs = new Set(targets.map((p) => p.split("/")).filter((parts) => parts.length === 3).map((parts) => parts[1]));
+    const features = listSubdirDirents(root, ["features"]);
+    for (const entry of features) {
+      if (/\.md$/i.test(entry.name) && (entry.isFile() || entry.isSymbolicLink())) found.legacy_feature_layout.add(`features/${entry.name}`);
+    }
+    for (const slug of slugs) {
+      for (const entry of features) {
+        if (entry.name !== slug && entry.name.toLowerCase() === slug.toLowerCase() && !/\.md$/i.test(entry.name)) {
+          found.path_case_collision.add(`features/${entry.name}`);
+        }
+      }
+      if (!features.some((entry) => entry.name === slug && entry.isDirectory())) continue;
+      const files = listSubdirDirents(root, ["features", slug]).map((entry) => entry.name);
+      for (const name of files) {
+        if (name !== "rules.md" && name.toLowerCase() === "rules.md") found.invalid_rules_filename.add(`features/${slug}/${name}`);
+      }
+      for (const [, folder, leaf] of targets.map((p) => p.split("/"))) {
+        if (folder !== slug || files.includes(leaf)) continue;
+        for (const name of files) {
+          if (name.toLowerCase() === leaf.toLowerCase()) found.path_case_collision.add(`features/${slug}/${name}`);
+        }
+      }
+    }
+  }
+  for (const code of ["legacy_feature_layout", "invalid_rules_filename", "path_case_collision"]) {
+    if (found[code].size === 0) continue;
+    const paths = [...found[code]].sort(byCodeUnit);
+    const hint = code === "path_case_collision"
+      ? "A feature folder or file with a different casing already exists or is staged under `.qa/features/`; reuse one exact name."
+      : (featurePathRefusal(paths[0])?.hint ?? "Fix the listed paths under `.qa/features/`.");
+    return makeRefusal(code, hint, { path: paths[0], paths });
+  }
+  return null;
 }
 
 /**

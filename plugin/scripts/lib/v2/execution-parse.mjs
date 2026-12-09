@@ -6,6 +6,7 @@
 import { parseYaml } from "../dialect.mjs";
 import { splitFile } from "../markdown.mjs";
 import { quote } from "../render.mjs";
+import { isValidTaskId } from "./audit-schema.mjs";
 import { byCodeUnit } from "./graph.mjs";
 import { normalizeText } from "./parse.mjs";
 import {
@@ -43,6 +44,7 @@ import {
  *   mode: ExecutionMode,
  *   dirty: boolean,
  *   plan_id?: string | null,
+ *   task_id?: string | null,
  *   local_override?: boolean,
  *   automations?: readonly {
  *     key: string,
@@ -167,6 +169,26 @@ export function renderExecution(doc) {
     planId = doc.plan_id;
   }
 
+  /** @type {string | null} */
+  let taskId = null;
+  if (doc.task_id !== undefined && doc.task_id !== null) {
+    if (!isValidTaskId(doc.task_id)) {
+      return fail("execution_invalid_frontmatter", "`task_id` must be a valid task ID or `null`.", {
+        field: "task_id",
+        value: doc.task_id,
+      });
+    }
+    taskId = doc.task_id;
+  }
+
+  if (planId !== null && taskId !== null) {
+    return fail("execution_invalid_frontmatter", "Execution record cannot set both `plan_id` and `task_id`.", {
+      field: "task_id",
+      plan_id: planId,
+      task_id: taskId,
+    });
+  }
+
   if (doc.local_override !== undefined && typeof doc.local_override !== "boolean") {
     return fail("execution_invalid_frontmatter", "`local_override` must be a boolean.", {
       field: "local_override",
@@ -184,6 +206,7 @@ export function renderExecution(doc) {
     mode: doc.mode,
     dirty: doc.dirty,
     ...(planId !== null && { plan_id: planId }),
+    ...(taskId !== null && { task_id: taskId }),
     ...(localOverride && { local_override: true }),
   };
 
@@ -195,6 +218,7 @@ export function renderExecution(doc) {
     scalarYamlLine("mode", doc.mode),
     `dirty: ${doc.dirty}`,
     ...(planId !== null ? [scalarYamlLine("plan_id", planId)] : []),
+    ...(taskId !== null ? [scalarYamlLine("task_id", taskId)] : []),
     ...(localOverride ? ["local_override: true"] : []),
   ];
   const fmYaml = renderAndVerifyYaml(fmLines, expectedFm, "execution_invalid_frontmatter");
@@ -460,6 +484,32 @@ function validateFrontmatter(data, keyLines) {
     planId = data.plan_id;
   }
 
+  /** @type {string | null} */
+  let taskId = null;
+  if (Object.hasOwn(data, "task_id") && data.task_id !== null) {
+    if (!isValidTaskId(data.task_id)) {
+      return {
+        refusal: makeRefusal("execution_invalid_frontmatter", "`task_id` must be a valid task ID or `null`.", {
+          field: "task_id",
+          value: data.task_id,
+          line: keyLines.task_id ?? 2,
+        }),
+      };
+    }
+    taskId = data.task_id;
+  }
+
+  if (planId !== null && taskId !== null) {
+    return {
+      refusal: makeRefusal("execution_invalid_frontmatter", "Execution record cannot set both `plan_id` and `task_id`.", {
+        field: "task_id",
+        plan_id: planId,
+        task_id: taskId,
+        line: keyLines.task_id ?? 2,
+      }),
+    };
+  }
+
   if (Object.hasOwn(data, "local_override") && data.local_override !== true) {
     return {
       refusal: makeRefusal("execution_invalid_frontmatter", "`local_override` must be `true` when present.", {
@@ -479,6 +529,7 @@ function validateFrontmatter(data, keyLines) {
       mode: data.mode,
       dirty: data.dirty,
       plan_id: planId,
+      ...(taskId !== null && { task_id: taskId }),
       ...(data.local_override === true && { local_override: true }),
     },
   };

@@ -7,7 +7,7 @@ import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { cliLoginUser, headerCredential, isHeaderOnly, isNoLogin, isRepoRelativePath } from "../access-note.mjs";
 import { matchAccessNotes, readAccessNotes, readAccessSet } from "../access-read.mjs";
-import { authFiles, checkoutRoots, credentialEnvRefusal, isGitRepoDir, resolveAuthKey } from "../credential-source.mjs";
+import { authFiles, checkoutRoots, credentialEnvRefusal, isGitRepoDir, readSecret, resolveAuthKey } from "../credential-source.mjs";
 import { credentialIn, scrubJsonValue, scrubPageText, scrubText, secretsIn, stripUrlQueries } from "../credentials.mjs";
 import { isMap } from "../dialect.mjs";
 import {
@@ -18,6 +18,7 @@ import {
   inspectAfterCommand,
   keptOutput,
   loginUrlOf,
+  maskTyped,
   observe,
   openBrowserSession,
   pageGone,
@@ -40,6 +41,7 @@ import { parseProbeCommand } from "../tester-command.mjs";
 import { errorLine, inlineBody, parseTesterRequest, responseOf } from "../tester-request.mjs";
 import { usageError } from "./args.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
+import { resolveProbeLoginUrl, runProbeCliLogin, sweepStaleProbeLoginFiles } from "./probe-login.mjs";
 import { filterNotesByOrigin } from "./role-resolve.mjs";
 
 /** @import { ParsedAccessNote } from "../access-read.mjs" */
@@ -81,6 +83,8 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
   "refused_playwright_cli",
   "probe_route_install_failed",
   "probe_login_required",
+  "login_secret_missing",
+  "login_failed",
   "login_expired",
   "off_target_landing",
   "command_not_read_only",
@@ -143,6 +147,9 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
  *   readAccessSet: typeof readAccessSet,
  *   matchAccessNotes: typeof matchAccessNotes,
  *   checkoutRoots: typeof checkoutRoots,
+ *   readSecret: typeof readSecret,
+ *   runProbeCliLogin: typeof runProbeCliLogin,
+ *   sweepStaleProbeLoginFiles: typeof sweepStaleProbeLoginFiles,
  *   platformContext?: PlatformContext,
  * }} ProbeDeps
  */
@@ -177,6 +184,9 @@ export const PROBE_DEFAULT_DEPS = {
   readAccessSet,
   matchAccessNotes,
   checkoutRoots,
+  readSecret,
+  runProbeCliLogin,
+  sweepStaleProbeLoginFiles,
 };
 
 const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
@@ -185,6 +195,9 @@ const STANDING_CODES = new Set([
   "credential_env_not_ignored",
   "credential_auth_tracked",
   "credential_auth_not_ignored",
+  "login_secret_tracked",
+  "login_secret_not_ignored",
+  "login_secret_git_check_failed",
 ]);
 const MAX_LOG_ARGS = 8;
 const MAX_LOG_ARG_LEN = 200;
@@ -396,19 +409,31 @@ function resolveSavedLoginState(deps, root, named, accessKey) {
 }
 
 /**
+ * CLI-owned password pre-login parameters resolved from an Access note.
+ * @typedef {{
+ *   user: string,
+ *   password: string,
+ *   loginUrl: string,
+ *   userField?: string,
+ *   passField?: string,
+ * }} ProbeCliLoginConfig
+ */
+
+/**
  * Resolve optional `--role` for `probe open` via index-free `access-read.mjs`, allowing `header_via`,
- * saved `login_state`, or `via: none` while refusing interactive form-`POST` logins.
+ * saved `login_state`, CLI-owned password login (`cliLoginUser`), or `via: none`.
  * @param {ProbeDeps} deps
  * @param {string} root
  * @param {string} urlHref
  * @param {string | undefined} roleOption
  * @param {readonly KnownSecretInput[]} knownSecrets
  * @param {readonly ParsedAccessNote[]} [loadedNotes]
- * @returns {{ role: string, acc: string | null, loginStatePath: string | null, hasHeader: boolean, loginUrl: string | null, refusal?: never } | { refusal: V2Result, role?: never, acc?: never, loginStatePath?: never, hasHeader?: never, loginUrl?: never }}
+ * @param {Record<string, string | undefined>} [env]
+ * @returns {{ role: string, acc: string | null, loginStatePath: string | null, hasHeader: boolean, loginUrl: string | null, cliLogin: ProbeCliLoginConfig | null, refusal?: never } | { refusal: V2Result, role?: never, acc?: never, loginStatePath?: never, hasHeader?: never, loginUrl?: never, cliLogin?: never }}
  */
-function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedNotes = undefined) {
+function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedNotes = undefined, env = undefined) {
   if (roleOption === undefined) {
-    return { role: "-", acc: null, loginStatePath: null, hasHeader: false, loginUrl: null };
+    return { role: "-", acc: null, loginStatePath: null, hasHeader: false, loginUrl: null, cliLogin: null };
   }
   const role = roleOption.trim();
   if (!role || role === "-") {
@@ -419,7 +444,7 @@ function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedN
   const matched = deps.matchAccessNotes([uri], notes, { role })[uri];
   if (!matched) {
     return {
-      refusal: refuse("probe_login_required", `No Access note matches ${stripUrlQueries(urlHref)} for role \`${role}\`; configure read-only \`header_via\` or saved \`login_state\` with \`/qa-access\`.`, { role }),
+      refusal: refuse("probe_login_required", `No Access note matches ${stripUrlQueries(urlHref)} for role \`${role}\`; configure \`header_via\`, saved \`login_state\`, or a password-based Access note with \`/qa-access\`.`, { role }),
     };
   }
   if (secretsIn(matched, knownSecrets).length > 0 || credentialIn(JSON.stringify(matched), knownSecrets) !== null) {
@@ -452,19 +477,92 @@ function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedN
     hasHeader = true;
   }
 
-  if (cliLoginUser(matched) !== null) {
-    return {
-      refusal: refuse("probe_login_required", `Access note \`${matched.key}\` uses an interactive password login; read-only \`probe\` supports \`header_via\` or saved \`login_state\` only. Record login state with \`/qa-access\`.`, {
-        role,
-        access: matched.key,
-        via: matched.via,
-      }),
-    };
-  }
-
   const origin = new URL(urlHref).origin;
   const ids = isMap(matched.identifiers) ? matched.identifiers : undefined;
   const loginUrl = loginUrlOf({ identifiers: ids }, origin);
+
+  const cliUser = cliLoginUser(matched);
+  if (cliUser !== null) {
+    const urlCheck = resolveProbeLoginUrl(ids?.login_url, origin);
+    if (!urlCheck.ok) {
+      return {
+        refusal: refuse("probe_login_required", urlCheck.hint, {
+          role,
+          access: matched.key,
+          reason: urlCheck.reason,
+          ...(urlCheck.loginOrigin && { login_origin: urlCheck.loginOrigin }),
+        }),
+      };
+    }
+    if (ids?.user_field !== undefined && (typeof ids.user_field !== "string" || ids.user_field.trim() === "")) {
+      return {
+        refusal: refuse("probe_login_required", `Access note \`${matched.key}\` has an invalid \`identifiers.user_field\` selector; fix it with \`/qa-access\`.`, {
+          role,
+          access: matched.key,
+          field: "identifiers.user_field",
+        }),
+      };
+    }
+    if (ids?.pass_field !== undefined && (typeof ids.pass_field !== "string" || ids.pass_field.trim() === "")) {
+      return {
+        refusal: refuse("probe_login_required", `Access note \`${matched.key}\` has an invalid \`identifiers.pass_field\` selector; fix it with \`/qa-access\`.`, {
+          role,
+          access: matched.key,
+          field: "identifiers.pass_field",
+        }),
+      };
+    }
+    const secret = deps.readSecret(root, matched, { env, verifyIgnored: true });
+    if (secret.refusal) {
+      if (STANDING_CODES.has(secret.refusal.code)) {
+        return {
+          refusal: refuse("secrets_not_ignored", secret.refusal.message, {
+            access: matched.key,
+            standing_code: secret.refusal.code,
+            ...(secret.refusal.file && { file: secret.refusal.file }),
+            ...(secret.refusal.checkout && { checkout: secret.refusal.checkout }),
+            ...(secret.refusal.gitignore_line && { gitignore_line: secret.refusal.gitignore_line }),
+          }),
+        };
+      }
+      if (secret.refusal.code === "login_secret_missing") {
+        return {
+          refusal: refuse("login_secret_missing", `${secret.refusal.message}; configure it outside git or update with \`/qa-access\`.`, {
+            role,
+            access: matched.key,
+            ...(secret.refusal.key && { key: secret.refusal.key }),
+            ...(secret.refusal.env && { env: secret.refusal.env }),
+            ...(secret.refusal.file && { file: secret.refusal.file }),
+            ...(secret.refusal.checkout && { checkout: secret.refusal.checkout }),
+          }),
+        };
+      }
+      return {
+        refusal: refuse("probe_login_required", secret.refusal.message, {
+          role,
+          access: matched.key,
+          reason: secret.refusal.code,
+          ...(secret.refusal.file && { file: secret.refusal.file }),
+          ...(secret.refusal.checkout && { checkout: secret.refusal.checkout }),
+          ...(secret.refusal.key && { key: secret.refusal.key }),
+        }),
+      };
+    }
+    return {
+      role,
+      acc: matched.key,
+      loginStatePath: null,
+      hasHeader,
+      loginUrl,
+      cliLogin: {
+        user: cliUser,
+        password: secret.value,
+        loginUrl: urlCheck.url,
+        ...(typeof ids?.user_field === "string" && { userField: ids.user_field.trim() }),
+        ...(typeof ids?.pass_field === "string" && { passField: ids.pass_field.trim() }),
+      },
+    };
+  }
 
   if (matched.via === "cli:playwright-cli") {
     const named = ids?.login_state;
@@ -478,15 +576,15 @@ function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedN
     }
     const resolvedState = resolveSavedLoginState(deps, root, named, matched.key);
     if (resolvedState.refusal) return { refusal: resolvedState.refusal };
-    return { role, acc: matched.key, loginStatePath: resolvedState.path, hasHeader, loginUrl };
+    return { role, acc: matched.key, loginStatePath: resolvedState.path, hasHeader, loginUrl, cliLogin: null };
   }
 
   if (isNoLogin(matched) || isHeaderOnly(matched)) {
-    return { role, acc: matched.key, loginStatePath: null, hasHeader, loginUrl };
+    return { role, acc: matched.key, loginStatePath: null, hasHeader, loginUrl, cliLogin: null };
   }
 
   return {
-    refusal: refuse("probe_login_required", `Access note \`${matched.key}\` uses \`via: ${String(matched.via ?? "")}\`, which read-only \`probe\` cannot open; use \`header_via\` or saved \`login_state\`.`, {
+    refusal: refuse("probe_login_required", `Access note \`${matched.key}\` uses \`via: ${String(matched.via ?? "")}\`, which read-only \`probe\` cannot open; use \`header_via\`, saved \`login_state\`, or a password-based Access note.`, {
       role,
       access: matched.key,
     }),
@@ -639,8 +737,19 @@ function runOpen(deps, [rawUrl], ctx) {
     }
   }
 
-  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets, accessSet.notes);
+  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets, accessSet.notes, ctx.env);
   if (roleRes.refusal) return safe(roleRes.refusal);
+
+  const activeSecrets = roleRes.cliLogin
+    ? withTrimmedSecrets([...knownSecrets, { value: roleRes.cliLogin.password, user: roleRes.cliLogin.user }])
+    : knownSecrets;
+  /** @param {string} text @returns {string} */
+  const maskOpenError = (text) => {
+    const scrubbed = scrubPageText(text, activeSecrets, headerNames);
+    return roleRes.cliLogin ? maskTyped(scrubbed, roleRes.cliLogin.password) : scrubbed;
+  };
+  const safeOpen = /** @template T @param {T} value @returns {T} */ (value) =>
+    /** @type {T} */ (scrubJsonValue(value, activeSecrets, headerNames));
 
   const dirOpt = typeof ctx.options.dir === "string" && ctx.options.dir !== "" ? resolve(ctx.cwd, ctx.options.dir) : undefined;
   const runSpec = deps.newRunDir(dirOpt, "qa-probe-");
@@ -722,22 +831,80 @@ function runOpen(deps, [rawUrl], ctx) {
     }
   };
 
-  const opened = deps.openBrowserSession({
-    cwd: execDir,
-    session: sessionName,
-    url: parsedUrl.href,
-    loginStatePath: roleRes.loginStatePath,
-    origin,
-    loginUrl: roleRes.loginUrl,
-    checkLogin: roleRes.loginStatePath !== null,
-    checkPasswordShown: roleRes.loginStatePath !== null,
-    allowOffTarget: false,
-    readOnly: true,
-    env: ctx.env,
-    platformContext,
-    knownSecrets,
-    headerNames,
-  });
+  /** @type {string | null} */
+  let loginStatePath = roleRes.loginStatePath;
+  /** @type {() => void} */
+  let cleanupLoginState = () => {};
+  let opened;
+
+  try {
+    if (roleRes.cliLogin) {
+      const loginRes = deps.runProbeCliLogin({
+        runDir,
+        root: resolvedRoot,
+        session: sessionName,
+        origin,
+        loginUrl: roleRes.cliLogin.loginUrl,
+        user: roleRes.cliLogin.user,
+        password: roleRes.cliLogin.password,
+        userField: roleRes.cliLogin.userField,
+        passField: roleRes.cliLogin.passField,
+        env: ctx.env,
+        platformContext,
+        knownSecrets: activeSecrets,
+        headerNames,
+      });
+      if (!loginRes.ok) {
+        cleanupOpenFailure();
+        if (loginRes.reason === "no_playwright_cli") {
+          return refuse("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
+        }
+        if (loginRes.reason === "refused_playwright_cli" && loginRes.refusal) {
+          return safeOpen(refuse("refused_playwright_cli", loginRes.refusal.message, { check: loginRes.refusal.code, ...platformRefusalFacts(loginRes.refusal) }));
+        }
+        if (loginRes.reason === "unreachable") {
+          const cleanedErr = loginRes.error ? maskOpenError(loginRes.error) : "unreachable";
+          return safeOpen(refuse("unreachable", `Could not reach ${roleRes.cliLogin.loginUrl}: ${cleanedErr}`, {
+            origin,
+            ...(loginRes.error && { error: cleanedErr }),
+          }));
+        }
+        const cleanedErr = loginRes.error ? maskOpenError(loginRes.error) : "CLI login failed.";
+        return safeOpen(refuse("login_failed", cleanedErr, {
+          ...(roleRes.acc && { access: roleRes.acc }),
+          ...(loginRes.stage && { stage: loginRes.stage }),
+          ...(loginRes.landedOrigin !== undefined && loginRes.landedOrigin !== null && { landed_origin: loginRes.landedOrigin }),
+        }));
+      }
+      loginStatePath = loginRes.statePath;
+      cleanupLoginState = loginRes.cleanup;
+    }
+
+    try {
+      opened = deps.openBrowserSession({
+        cwd: execDir,
+        session: sessionName,
+        url: parsedUrl.href,
+        loginStatePath,
+        origin,
+        loginUrl: roleRes.loginUrl,
+        checkLogin: loginStatePath !== null,
+        checkPasswordShown: loginStatePath !== null,
+        allowOffTarget: false,
+        readOnly: true,
+        env: ctx.env,
+        platformContext,
+        knownSecrets: activeSecrets,
+        headerNames,
+      });
+    } finally {
+      cleanupLoginState();
+    }
+  } catch (err) {
+    cleanupLoginState();
+    cleanupOpenFailure();
+    throw err;
+  }
 
   if (!opened.ok) {
     cleanupOpenFailure();
@@ -745,36 +912,52 @@ function runOpen(deps, [rawUrl], ctx) {
       return refuse("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
     }
     if (opened.reason === "refused_playwright_cli" && opened.refusal) {
-      return safe(refuse("refused_playwright_cli", opened.refusal.message, { check: opened.refusal.code, ...platformRefusalFacts(opened.refusal) }));
+      return safeOpen(refuse("refused_playwright_cli", opened.refusal.message, { check: opened.refusal.code, ...platformRefusalFacts(opened.refusal) }));
     }
     if (opened.reason === "route_install_failed") {
-      return safe(refuse("probe_route_install_failed", `Failed to install read-only route blocker: ${opened.error ?? "unknown error"}`, {
-        ...(opened.error && { error: scrubPageText(opened.error, knownSecrets, headerNames) }),
+      const cleanedErr = opened.error ? maskOpenError(opened.error) : "unknown error";
+      return safeOpen(refuse("probe_route_install_failed", `Failed to install read-only route blocker: ${cleanedErr}`, {
+        ...(opened.error && { error: cleanedErr }),
         ...(opened.refusal && { check: opened.refusal.code }),
       }));
     }
     if (opened.reason === "login_expired") {
-      return safe(refuse("login_expired", "The saved login state landed on a sign-in page or failed to load; refresh it with `/qa-access`.", {
+      if (roleRes.cliLogin) {
+        return safeOpen(refuse("login_expired", "CLI login succeeded, but navigating to the target landed on a sign-in, MFA, or interstitial page; switch this Access note to a saved `login_state` with `/qa-access`.", {
+          ...(roleRes.acc && { access: roleRes.acc }),
+          ...(opened.stage && { stage: opened.stage }),
+          cli_login: true,
+        }));
+      }
+      return safeOpen(refuse("login_expired", "The saved login state landed on a sign-in page or failed to load; refresh it with `/qa-access`.", {
         ...(roleRes.acc && { access: roleRes.acc }),
         ...(opened.stage && { stage: opened.stage }),
       }));
     }
     if (opened.reason === "off_target_landing") {
-      return safe(refuse("off_target_landing", "The initial navigation landed off the target origin.", {
-        origin,
-        ...(opened.seen?.origin && { landed_origin: opened.seen.origin }),
-      }));
+      return safeOpen(refuse(
+        "off_target_landing",
+        roleRes.cliLogin
+          ? "The initial navigation landed off the target origin (such as an external SSO or MFA redirect); configure a saved `login_state` with `/qa-access`."
+          : "The initial navigation landed off the target origin.",
+        {
+          origin,
+          ...(opened.seen?.origin && { landed_origin: opened.seen.origin }),
+          ...(roleRes.cliLogin && { cli_login: true }),
+        },
+      ));
     }
     if (opened.reason === "unreachable") {
-      return safe(refuse("unreachable", `Could not reach ${origin}: ${opened.error ?? "unreachable"}`, {
+      const cleanedErr = opened.error ? maskOpenError(opened.error) : "unreachable";
+      return safeOpen(refuse("unreachable", `Could not reach ${origin}: ${cleanedErr}`, {
         origin,
-        ...(opened.error && { error: scrubPageText(opened.error, knownSecrets, headerNames) }),
+        ...(opened.error && { error: cleanedErr }),
       }));
     }
-    return safe(refuse(opened.reason, opened.error ? scrubPageText(opened.error, knownSecrets, headerNames) : "Browser open failed."));
+    return safeOpen(refuse(opened.reason, opened.error ? maskOpenError(opened.error) : "Browser open failed."));
   }
 
-  return safe({
+  return safeOpen({
     exit: 0,
     json: {
       mode: "probe",
@@ -1185,6 +1368,7 @@ function runClose(deps, ctx) {
         deps.closeBrowserSession(execDir, s.name, ctx.env, platformContext, knownSecrets, headerNames);
       }
       deps.sweepStaleRequestFiles(execDir, join(runDir, "auth"));
+      deps.sweepStaleProbeLoginFiles(join(runDir, "auth"));
       guard.closed = true;
       deps.writeGuard(execDir, guard);
     }

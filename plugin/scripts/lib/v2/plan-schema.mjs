@@ -1,10 +1,13 @@
 // @ts-check
 // The v2 Wave 3b release plan and proof data contract: plan statuses, frontmatter key sets,
-// path predicates, risk/disposition/priority enums, `PLAN_REFUSAL_CODES`, and `validateProofPayload`.
-// Pure: no I/O.
+// path predicates, risk/disposition/priority-filter enums, `PLAN_REFUSAL_CODES`, `countPlanCases`,
+// `filterPlanCases`, `sortAndCountPlanCases`, and `validateProofPayload`. Pure: no I/O.
+import { byCodeUnit } from "./graph.mjs";
 import { isValidHardenedId } from "./id-rules.mjs";
 import { CASE_ID } from "./keys.mjs";
-import { toPosix } from "./schema.mjs";
+import { CASE_PRIORITY_VALUES, toPosix } from "./schema.mjs";
+
+/** @import { CasePriority, ImpactAction } from "./schema.mjs" */
 
 /**
  * A refusal produced by plan schema, parsing, synthesis, proof, or close checks.
@@ -12,11 +15,85 @@ import { toPosix } from "./schema.mjs";
  */
 
 /** @typedef {"open" | "archived"} PlanStatus */
-/** @typedef {"P0" | "P1"} RiskTier */
+/** @typedef {"high" | "medium" | "baseline"} RiskTier */
 /** @typedef {"manual_required" | "automated_conditional" | "verified_skip"} Disposition */
-/** @typedef {"P0" | "P1" | "P2"} Priority */
+/** @typedef {"impact" | "audit_impact" | "explicit_include" | "baseline_p0"} InclusionSource */
+/** @typedef {"all" | "automated" | "impacted" | "none"} BaselineMode */
+/** @typedef {CasePriority | "unclassified"} PriorityFilterValue */
 /** @typedef {"passed" | "failed" | "skipped" | "flaky" | "blocked"} AutomationProofStatus */
 /** @typedef {"passed" | "failed" | "blocked"} CaseProofStatus */
+
+/**
+ * One synthesized release plan Test Case row (`plan cases` v2 contract).
+ * @typedef {{
+ *   id: string,
+ *   feature: string,
+ *   path: string,
+ *   priority: CasePriority | null,
+ *   risk_tier: RiskTier,
+ *   disposition: Disposition,
+ *   inclusion_sources: InclusionSource[],
+ *   actions: ImpactAction[],
+ *   min_hop: number | null,
+ *   collision: boolean,
+ *   collision_reasons: string[],
+ *   automates: string[],
+ *   source_tasks: string[],
+ *   proof_rejection_reasons: string[],
+ * }} PlanCaseRow
+ */
+
+/**
+ * Orthogonal risk tier, disposition, and static priority counts for a release plan.
+ * @typedef {{
+ *   total: number,
+ *   by_disposition: { manual_required: number, automated_conditional: number, verified_skip: number },
+ *   by_risk_tier: { high: number, medium: number, baseline: number },
+ *   by_priority: { P0: number, P1: number, P2: number, P3: number, unclassified: number },
+ *   unautomated_baseline_p0: number,
+ * }} PlanCounts
+ */
+
+/**
+ * Minimal structural row shape required by `countPlanCases`.
+ * @typedef {{
+ *   disposition: Disposition,
+ *   risk_tier: RiskTier,
+ *   priority: CasePriority | null,
+ * }} CountablePlanCaseRow
+ */
+
+/**
+ * Minimal structural row shape required by `sortAndCountPlanCases`.
+ * @typedef {{
+ *   id: string,
+ *   disposition: Disposition,
+ *   risk_tier: RiskTier,
+ *   priority: CasePriority | null,
+ *   min_hop?: number | null,
+ * }} SortablePlanCaseRow
+ */
+
+/**
+ * Minimal structural row shape required by `filterPlanCases`.
+ * @typedef {{
+ *   id: string,
+ *   feature: string,
+ *   risk_tier: RiskTier,
+ *   disposition: Disposition,
+ *   priority: CasePriority | null,
+ * }} FilterablePlanCaseRow
+ */
+
+/**
+ * Warning emitted by `filterPlanCases` when `--priority` excludes unclassified Test Cases.
+ * @typedef {{
+ *   code: "unclassified_cases_excluded",
+ *   count: number,
+ *   case_ids: string[],
+ *   hint: string,
+ * }} UnclassifiedCasesExcludedWarning
+ */
 
 /**
  * Active `.qa/plans/<release-id>.md` open release manifest.
@@ -24,10 +101,12 @@ import { toPosix } from "./schema.mjs";
  *   release_id: string,
  *   status: "open",
  *   base_ref: string | null,
+ *   baseline: BaselineMode,
  *   tasks: string[],
  *   include_cases: string[],
  *   include_features: string[],
  *   notes: string[],
+ *   warnings?: string[],
  * }} OpenPlanDoc
  */
 
@@ -40,6 +119,7 @@ import { toPosix } from "./schema.mjs";
  *   head_sha: string | null,
  *   base_ref: string | null,
  *   base_commit: string | null,
+ *   baseline: BaselineMode | null,
  *   shipped_tasks: string[],
  *   rolled_over_tasks: string[],
  *   include_cases: string[],
@@ -94,6 +174,9 @@ export const OPEN_PLAN_FRONTMATTER_KEYS = Object.freeze([
 ]);
 
 /** @type {readonly string[]} */
+export const OPTIONAL_PLAN_FRONTMATTER_KEYS = Object.freeze(["baseline"]);
+
+/** @type {readonly string[]} */
 export const ARCHIVED_PLAN_FRONTMATTER_KEYS = Object.freeze([
   "release_id",
   "status",
@@ -110,7 +193,7 @@ export const ARCHIVED_PLAN_FRONTMATTER_KEYS = Object.freeze([
 ]);
 
 /** @type {readonly RiskTier[]} */
-export const RISK_TIERS = Object.freeze(["P0", "P1"]);
+export const RISK_TIERS = Object.freeze(["high", "medium", "baseline"]);
 
 /** @type {readonly Disposition[]} */
 export const DISPOSITIONS = Object.freeze([
@@ -119,8 +202,27 @@ export const DISPOSITIONS = Object.freeze([
   "verified_skip",
 ]);
 
-/** @type {readonly Priority[]} */
-export const PRIORITIES = Object.freeze(["P0", "P1", "P2"]);
+/** @type {readonly InclusionSource[]} */
+export const INCLUSION_SOURCES = Object.freeze([
+  "impact",
+  "audit_impact",
+  "explicit_include",
+  "baseline_p0",
+]);
+
+/** @type {readonly BaselineMode[]} */
+export const BASELINE_MODES = Object.freeze([
+  "all",
+  "automated",
+  "impacted",
+  "none",
+]);
+
+/** @type {readonly PriorityFilterValue[]} */
+export const PRIORITY_FILTER_VALUES = Object.freeze([
+  ...CASE_PRIORITY_VALUES,
+  "unclassified",
+]);
 
 /** @type {readonly AutomationProofStatus[]} */
 export const AUTOMATION_PROOF_STATUSES = Object.freeze([
@@ -168,14 +270,19 @@ export const PLAN_REFUSAL_CODES = Object.freeze([
   "archive_immutable",
   "graph_incomplete",
   "base_ref_unavailable",
+  "base_schema_mismatch",
   "proof_unreadable",
   "proof_invalid",
   "proof_not_pinned",
   "snapshot_refused",
   "qa_missing",
   "schema_v1_unsupported",
+  "schema_upgrade_required",
   "schema_malformed",
   "schema_newer",
+  "legacy_feature_layout",
+  "invalid_rules_filename",
+  "feature_rules_missing",
   "not_a_git_repo",
   "unborn_head",
   "invalid_input",
@@ -206,6 +313,15 @@ export function isValidPlanStatus(status) {
 }
 
 /**
+ * Whether `mode` is a valid release plan automatic `P0` baseline mode (`all | automated | impacted | none`).
+ * @param {unknown} mode
+ * @returns {mode is BaselineMode}
+ */
+export function isValidBaselineMode(mode) {
+  return typeof mode === "string" && /** @type {readonly string[]} */ (BASELINE_MODES).includes(mode);
+}
+
+/**
  * Whether `relPath` (relative to `.qa/`) is an open plan file `plans/<release-id>.md`.
  * @param {string} relPath
  * @returns {boolean}
@@ -232,6 +348,172 @@ export function isArchivedPlanPath(relPath) {
  */
 export function isArchivePath(relPath) {
   return /^audits\/archive\//.test(toPosix(relPath));
+}
+
+/** @type {Readonly<Record<Disposition, number>>} */
+const DISPOSITION_RANK = Object.freeze({
+  manual_required: 0,
+  automated_conditional: 1,
+  verified_skip: 2,
+});
+
+/** @type {Readonly<Record<RiskTier, number>>} */
+const RISK_TIER_RANK = Object.freeze({
+  high: 0,
+  medium: 1,
+  baseline: 2,
+});
+
+/** @type {Readonly<Record<CasePriority, number>>} */
+const STATIC_PRIORITY_RANK = Object.freeze({
+  P0: 0,
+  P1: 1,
+  P2: 2,
+  P3: 3,
+});
+
+/**
+ * Normalizes a `--priority` filter token (`p0`–`p3` -> `P0`–`P3`, case-insensitive `unclassified` -> `"unclassified"`).
+ * Returns `null` when `raw` is invalid.
+ * @param {unknown} raw
+ * @returns {PriorityFilterValue | null}
+ */
+export function normalizePriorityFilter(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  const upper = trimmed.toUpperCase();
+  if (upper === "UNCLASSIFIED") return "unclassified";
+  if (/** @type {readonly string[]} */ (CASE_PRIORITY_VALUES).includes(upper)) {
+    return /** @type {CasePriority} */ (upper);
+  }
+  return null;
+}
+
+/**
+ * Computes orthogonal risk tier, disposition, and static priority counts for plan case rows.
+ * @param {readonly CountablePlanCaseRow[]} rows
+ * @param {number} [unautomatedBaselineP0]
+ * @returns {PlanCounts}
+ */
+export function countPlanCases(rows, unautomatedBaselineP0 = 0) {
+  /** @type {PlanCounts} */
+  const counts = {
+    total: rows.length,
+    by_disposition: { manual_required: 0, automated_conditional: 0, verified_skip: 0 },
+    by_risk_tier: { high: 0, medium: 0, baseline: 0 },
+    by_priority: { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 },
+    unautomated_baseline_p0: unautomatedBaselineP0,
+  };
+
+  for (const c of rows) {
+    if (Object.hasOwn(counts.by_disposition, c.disposition)) {
+      counts.by_disposition[c.disposition]++;
+    }
+    if (Object.hasOwn(counts.by_risk_tier, c.risk_tier)) {
+      counts.by_risk_tier[c.risk_tier]++;
+    }
+    if (c.priority !== null && Object.hasOwn(counts.by_priority, c.priority)) {
+      counts.by_priority[c.priority]++;
+    } else {
+      counts.by_priority.unclassified++;
+    }
+  }
+
+  return counts;
+}
+
+/**
+ * Filters plan case rows by `--priority`, `--risk`, `--disposition`, and `--feature` while
+ * preserving input order and reporting unclassified cases excluded by `--priority`.
+ * @template {FilterablePlanCaseRow} T
+ * @param {{
+ *   cases: readonly T[],
+ *   priorityFilters?: readonly PriorityFilterValue[],
+ *   riskFilters?: readonly RiskTier[],
+ *   dispositionFilters?: readonly Disposition[],
+ *   featureFilters?: readonly string[],
+ * }} input
+ * @returns {{
+ *   cases: T[],
+ *   excludedUnclassifiedIds: string[],
+ *   unclassifiedWarning: UnclassifiedCasesExcludedWarning | null,
+ * }}
+ */
+export function filterPlanCases({
+  cases,
+  priorityFilters = [],
+  riskFilters = [],
+  dispositionFilters = [],
+  featureFilters = [],
+}) {
+  const rSet = new Set(riskFilters);
+  const dSet = new Set(dispositionFilters);
+  const fSet = new Set(featureFilters);
+  const pSet = new Set(priorityFilters);
+
+  const prePriorityCases = cases.filter((c) => {
+    if (rSet.size > 0 && !rSet.has(c.risk_tier)) return false;
+    if (dSet.size > 0 && !dSet.has(c.disposition)) return false;
+    if (fSet.size > 0 && !fSet.has(c.feature)) return false;
+    return true;
+  });
+
+  /** @type {string[]} */
+  const excludedUnclassifiedIds = [];
+  const filteredCases = pSet.size === 0
+    ? prePriorityCases
+    : prePriorityCases.filter((c) => {
+        if (c.priority === null) {
+          if (pSet.has("unclassified")) return true;
+          excludedUnclassifiedIds.push(c.id);
+          return false;
+        }
+        return pSet.has(c.priority);
+      });
+
+  excludedUnclassifiedIds.sort(byCodeUnit);
+  /** @type {UnclassifiedCasesExcludedWarning | null} */
+  const unclassifiedWarning = excludedUnclassifiedIds.length > 0
+    ? {
+        code: "unclassified_cases_excluded",
+        count: excludedUnclassifiedIds.length,
+        case_ids: excludedUnclassifiedIds,
+        hint: `${excludedUnclassifiedIds.length} unclassified Test Case(s) have no static priority and were excluded by \`--priority\`. Classify them via \`/qa-design\` or pass \`--priority unclassified\`.`,
+      }
+    : null;
+
+  return {
+    cases: filteredCases,
+    excludedUnclassifiedIds,
+    unclassifiedWarning,
+  };
+}
+
+/**
+ * Sorts plan case rows deterministically (`disposition` -> `risk_tier` -> static `priority` ->
+ * `min_hop ?? Infinity` -> `byCodeUnit(id)`) and computes orthogonal `PlanCounts`.
+ * @template {SortablePlanCaseRow} T
+ * @param {readonly T[]} rows
+ * @param {number} [unautomatedBaselineP0]
+ * @returns {{ cases: T[], counts: PlanCounts }}
+ */
+export function sortAndCountPlanCases(rows, unautomatedBaselineP0 = 0) {
+  const cases = [...rows].sort((a, b) => {
+    const dispDiff = (DISPOSITION_RANK[a.disposition] ?? 99) - (DISPOSITION_RANK[b.disposition] ?? 99);
+    if (dispDiff !== 0) return dispDiff;
+    const riskDiff = (RISK_TIER_RANK[a.risk_tier] ?? 99) - (RISK_TIER_RANK[b.risk_tier] ?? 99);
+    if (riskDiff !== 0) return riskDiff;
+    const prioA = a.priority !== null ? (STATIC_PRIORITY_RANK[a.priority] ?? 99) : 99;
+    const prioB = b.priority !== null ? (STATIC_PRIORITY_RANK[b.priority] ?? 99) : 99;
+    if (prioA !== prioB) return prioA - prioB;
+    const hopA = a.min_hop ?? Number.POSITIVE_INFINITY;
+    const hopB = b.min_hop ?? Number.POSITIVE_INFINITY;
+    if (hopA !== hopB) return hopA - hopB;
+    return byCodeUnit(a.id, b.id);
+  });
+
+  return { cases, counts: countPlanCases(cases, unautomatedBaselineP0) };
 }
 
 /**

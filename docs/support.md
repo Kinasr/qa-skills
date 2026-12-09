@@ -50,8 +50,8 @@ limits, with one of four statuses:
 
 - **Status:** Expected to work.
 - **Tested configuration:** `playwright-cli` 0.1.22 or newer, the floor the code enforces
-  (`MIN_PLAYWRIGHT_CLI`). `execute plan`, `execute next`, and `probe open` check `playwright-cli --version`
-  with a two-second bound and refuse missing, older or unreadable versions, naming the upgrade
+  (`MIN_PLAYWRIGHT_CLI`). `execute plan` and `probe open` check `playwright-cli --version`
+  with a five-second bound and refuse missing, older or unreadable versions, naming the upgrade
   command; the found version is recorded in the Run metadata and in the Execution record.
 - **Capability exercised:** the cooperative browser and HTTP surface `/qa-execute` drives through the
   CLI `tester` wrapper: sessions, page commands, snapshots, `page.request`, state save and load.
@@ -332,12 +332,12 @@ deleting it is the engineer's job. One row per store:
 
 | Store | What it holds | Normal retention | Retry or reset | Left by a crash |
 |---|---|---|---|---|
-| `<run>/execute.json` | the pinned plan: case text and digests, Roles, target, caps | kept; no retry deletes it | never deleted | remains |
+| `<run>/run.json` | the pinned Run manifest: case text, priorities, risk tiers, inclusion sources, Roles, target, caps | kept; no retry deletes it | never deleted | remains |
 | `<run>/dispatch.json` | mutable scheduling state: locks, pauses, retries, breaker, the Tester's raw reply | kept, but `execute ingest` removes the reply once the record is written | updated in place | remains |
-| `<run>/<id>.reply.md` | a Tester's raw reply, written by `/qa-execute` for `execute record` | removed by `execute record`, which reads it | written afresh for each attempt | remains |
+| `<run>/task-plan.md` | Task Execution Plan markdown snapshot written when `execute plan --task <task-id>` runs | kept | never deleted | remains |
 | `<run>/.playwright/` | the session anchor `playwright-cli` scopes its sessions to | kept | kept | remains |
 | `<run>/auth/<acc>.json` | a CLI login state made for one Execution (best-effort POSIX `0o700`/`0o600`; OS defaults on Windows); transient `request-<uuid>.js` scripts for `header_via` browser requests are deleted in `finally` and swept on startup/close/ingest | deleted once no queued Execution needs its note; every Execution logs in fresh | remade by the next Execution's login | removed by `execute ingest`; otherwise remains |
-| `<run>/executions/<id>/brief.md` | the Tester's brief | kept | removed with the directory | remains |
+| `<run>/brief.md` | the Tester's brief | kept | replaced on each `execute next` | remains |
 | `<run>/executions/<id>/guard.json` | the action trace ingest reads: used calls, stops, sessions | kept | removed with the directory | remains |
 | `<run>/executions/<id>/tester.report.md` | the Tester's scrubbed and validated report (written atomically by `tester report`) | kept | removed with the directory | remains |
 | `<run>/executions/<id>/responses/<n>.json` | saved HTTP responses, scrubbed before saving | kept | removed with the directory | remains |
@@ -349,7 +349,7 @@ deleting it is the engineer's job. One row per store:
 | `<repo>/.qa/bugs/<bg_8>.md` | one Bug draft per failed case or `W-xx [resolved:defect]` audit finding, scrubbed; a published draft keeps `status: "published"` and `tracker_key` | committed by the engineer, beside the knowledge; published drafts are history | `bug discard` deletes a draft, never a published one | absent until `bug draft` writes it; an interrupted turn leaves no placeholder |
 | `<repo>/.qa/tracker/<feature>.json` | sharded tracker sidecar mapping `tc_<8>` to `tracker_key`, `former_keys`, and `published_digest` | updated by `sync apply` and `publish apply` | kept | unchanged until `apply` |
 | engineer's `login_state` files | the saved states Access notes name | owned by the engineer; never copied or deleted by a Run | never | never |
-| `<tmpdir>/qa-skills/` | zero-JS strict-CSP HTML snapshots written by `show --html`, `next summary --html`, `audit view`, and `plan view` | replaced on demand | not touched by a Run | remains until the OS clears it |
+| `<tmpdir>/qa-skills/` | zero-JS strict-CSP HTML snapshots written by `show --html`, `next summary --html`, `audit view`, and `plan view`; read-only Task Execution Plans under `task-plans/` (`execute task-plan`); and Run working directories under `runs/` (`execute plan`) | replaced on demand or kept until cleaned up | not touched unless re-run | remains until the OS clears it |
 
 ### What the record holds
 
@@ -379,7 +379,7 @@ session is closed first. Nothing is rolled back: the application keeps whatever 
 browser a crash left open must be closed by hand. The record is written once; a second ingest
 refuses rather than rewriting it. Follow-up repairs and bug drafts can then read the run dir or
 ingested execution record directly via `qa.mjs codefix brief --run <dir>` and
-`qa.mjs bug draft --run <dir>`.
+`qa.mjs bug draft --run <dir> --case <tc_8>`.
 
 ### Entities left in the application
 

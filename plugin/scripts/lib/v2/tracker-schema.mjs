@@ -9,7 +9,7 @@ import { isValidFeatureSlug } from "./id-rules.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { normalizeText } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
-import { toPosix } from "./schema.mjs";
+import { stripCaseYamlKeys, toPosix } from "./schema.mjs";
 
 /**
  * Schema version of `.qa/tracker/<feature>.json` sidecars.
@@ -126,72 +126,22 @@ export function isTrackerPath(relPath) {
 /**
  * Strips any block or flow `automates:` lines from a `### tc_<8>` raw block's YAML fence and
  * collapses resulting consecutive blank lines inside the YAML block. Preserves headings,
- * `verifies`, `requires`, `observed_via`, and Case prose verbatim.
+ * `verifies`, `requires`, `observed_via`, `priority`, and Case prose verbatim.
  * @param {string} rawBlock
  * @returns {string}
  */
 export function stripAutomatesFromRawBlock(rawBlock) {
-  const lines = normalizeText(rawBlock).replace(/\n+$/, "").split("\n");
-  let idx = 1;
-  while (idx < lines.length && lines[idx].trim() === "") idx++;
-  if (idx >= lines.length || !/^```yaml\s*$/.test(lines[idx])) {
-    return lines.join("\n");
-  }
-  const open = idx;
-  let close = open + 1;
-  while (close < lines.length && !/^```\s*$/.test(lines[close])) close++;
-  if (close >= lines.length) {
-    return lines.join("\n");
-  }
-
-  const yamlLines = lines.slice(open + 1, close);
-  /** @type {string[]} */
-  const filtered = [];
-  let skippingAutomates = false;
-
-  for (const line of yamlLines) {
-    const topKeyMatch = /^([A-Za-z_][A-Za-z0-9_-]*):(?:\s|$)/.exec(line);
-    if (topKeyMatch) {
-      skippingAutomates = topKeyMatch[1] === "automates";
-      if (!skippingAutomates) {
-        filtered.push(line);
-      }
-      continue;
-    }
-    if (skippingAutomates) {
-      if (line.trim() === "" || /^\s+/.test(line)) {
-        continue;
-      }
-      skippingAutomates = false;
-    }
-    filtered.push(line);
-  }
-
-  // Collapse consecutive blank lines inside the YAML fence and trim leading/trailing blank lines.
-  /** @type {string[]} */
-  const collapsed = [];
-  for (const line of filtered) {
-    const isBlank = line.trim() === "";
-    if (isBlank && (collapsed.length === 0 || collapsed[collapsed.length - 1] === "")) {
-      continue;
-    }
-    collapsed.push(isBlank ? "" : line);
-  }
-  while (collapsed.length > 0 && collapsed[collapsed.length - 1] === "") {
-    collapsed.pop();
-  }
-
-  return [...lines.slice(0, open + 1), ...collapsed, ...lines.slice(close)].join("\n");
+  return stripCaseYamlKeys(rawBlock, ["automates"]);
 }
 
 /**
  * Computes the canonical SHA-256 `published_digest` hex string for a single `### tc_<8>` raw
- * block extracted via `extractRawCaseBlocks`, invariant across block/flow `automates:` edits.
+ * block extracted via `extractRawCaseBlocks`, invariant across `automates:` and `priority:` edits.
  * @param {string} rawBlock
  * @returns {string}
  */
 export function computePublishedDigest(rawBlock) {
-  const stripped = stripAutomatesFromRawBlock(rawBlock);
+  const stripped = stripCaseYamlKeys(rawBlock, ["automates", "priority"]);
   return createHash("sha256").update(stripped, "utf8").digest("hex");
 }
 

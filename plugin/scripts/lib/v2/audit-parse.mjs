@@ -5,6 +5,7 @@
 import { LINE_BREAK, parseYaml } from "../dialect.mjs";
 import { splitFile } from "../markdown.mjs";
 import { quote } from "../render.mjs";
+import { byCodeUnit } from "./graph.mjs";
 import { normalizeText } from "./parse.mjs";
 import { toPosix } from "./schema.mjs";
 import {
@@ -13,17 +14,28 @@ import {
   FINDING_ID,
   FINDING_LABELS,
   FINDING_PREFIXES,
+  FINDING_PRIORITIES,
+  IMPACT_ID,
   NULLABLE_SCALAR_KEYS,
   OPTIONAL_LIST_KEYS,
   REQUIRED_KEYS,
+  VERIFIED_ID,
+  compareFindingsForDisk,
+  formatRuleToken,
   isFindingPrefix,
   isValidAuditStatus,
+  isValidFindingPriority,
   isValidFindingToken,
+  isValidImpactTarget,
+  isValidImpactTier,
   isValidImplicateTarget,
   isValidTaskId,
+  isValidVerifiedToken,
+  matchedRuleIds,
+  settledRuleIds,
 } from "./audit-schema.mjs";
 
-/** @import { AuditRefusal, AuditSection, AuditStatus, FindingPrefix } from "./audit-schema.mjs" */
+/** @import { AuditRefusal, AuditSection, AuditStatus, FindingPrefix, FindingPriority, ImpactSummary, ImpactTier } from "./audit-schema.mjs" */
 
 /**
  * Derived open risk counts (total and per finding prefix).
@@ -44,11 +56,36 @@ import {
  *   number: number,
  *   label: string,
  *   status: string,
+ *   priority: FindingPriority | null,
  *   summary: string,
  *   implicates: string[],
  *   body: string,
  *   line: number,
  * }} AuditFinding
+ */
+
+/**
+ * One `V-xx` verified behavior parsed from `## Verified`.
+ * @typedef {{
+ *   id: string,
+ *   number: number,
+ *   status: string,
+ *   summary: string,
+ *   body: string,
+ *   line: number,
+ * }} AuditVerifiedItem
+ */
+
+/**
+ * Input shape accepted by `renderAudit` when constructing verified items programmatically.
+ * @typedef {{
+ *   id: string,
+ *   number?: number,
+ *   status: string,
+ *   summary: string,
+ *   body?: string,
+ *   line?: number,
+ * }} AuditVerifiedItemInput
  */
 
 /**
@@ -59,11 +96,40 @@ import {
  *   number?: number,
  *   label?: string,
  *   status: string,
+ *   priority?: FindingPriority | null,
  *   summary: string,
  *   implicates?: readonly string[],
  *   body?: string,
  *   line?: number,
  * }} AuditFindingInput
+ */
+
+/**
+ * One `I-xx` impact entry parsed from `## Impact`.
+ * @typedef {{
+ *   id: string,
+ *   number: number,
+ *   tier: ImpactTier,
+ *   dismissed: boolean,
+ *   affects: string[],
+ *   summary: string,
+ *   body: string,
+ *   line: number,
+ * }} AuditImpactItem
+ */
+
+/**
+ * Input shape accepted by `renderAudit` when constructing impact items programmatically.
+ * @typedef {{
+ *   id: string,
+ *   number?: number,
+ *   tier: ImpactTier,
+ *   dismissed?: boolean,
+ *   affects?: readonly string[],
+ *   summary: string,
+ *   body?: string,
+ *   line?: number,
+ * }} AuditImpactItemInput
  */
 
 /**
@@ -77,10 +143,13 @@ import {
  *   rules_touched: string[],
  *   code_touched: string[],
  *   input_digests: string[],
+ *   verified: AuditVerifiedItem[],
  *   findings: AuditFinding[],
+ *   impacts: AuditImpactItem[],
  *   observed_facts: string[],
  *   decisions: string[],
  *   open_risks: AuditSummary,
+ *   impact_summary: ImpactSummary,
  * }} AuditDoc
  */
 
@@ -95,7 +164,9 @@ import {
  *   rules_touched?: readonly string[],
  *   code_touched?: readonly string[],
  *   input_digests: readonly string[],
+ *   verified?: readonly AuditVerifiedItemInput[],
  *   findings?: readonly AuditFindingInput[],
+ *   impacts?: readonly AuditImpactItemInput[],
  *   observed_facts?: readonly string[],
  *   decisions?: readonly string[],
  * }} AuditDocInput
@@ -113,7 +184,15 @@ import {
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
 const FINDING_HEADING = /^([CGWQ])-(\d{2,})\s+\(([^)]+)\)\s+\[([^\]]+)\](?:\s+(.*))?$/;
+const VERIFIED_HEADING = /^V-(\d{2,})\s+\(([^)]+)\)\s+\[([^\]]+)\](?:\s+(.*))?$/;
+const IMPACT_HEADING = /^I-(\d{2,})\s+\(([^)]+)\)\s+\[([^\]]+)\](?:\s+(.*))?$/;
+const STATUS_BRACKET = /^\[([^\]]+)\](?:\s+(.*))?$/;
+const LEADING_BRACKET = /^\[([^\]]*)\](?:\s+(.*))?$/;
+const PRIORITY_SHAPED = /^[Pp]\d+$/;
+const VERIFIED_LABEL = "Verified";
+const IMPACT_LABEL = "Impact";
 const IMPLICATES_LINE = /^Implicates:(.*)$/;
+const AFFECTS_LINE = /^Affects:(.*)$/;
 
 /**
  * Derives `open_risks` counts (`total` and per prefix) mechanically from findings.
@@ -145,6 +224,101 @@ export function nextFindingId(findings, prefix) {
     if (f.prefix === prefix && f.number > max) max = f.number;
   }
   return `${prefix}-${String(max + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Computes the next monotonic `V-xx` ID (`max(existing) + 1`, never recycled).
+ * @param {readonly { number: number }[]} verified
+ * @returns {string}
+ */
+export function nextVerifiedId(verified) {
+  let max = 0;
+  for (const v of verified) {
+    if (v.number > max) max = v.number;
+  }
+  return `V-${String(max + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Derives `impact_summary` counts (`total_active`, per-tier active counts, and `dismissed` tombstones).
+ * @param {readonly { tier: ImpactTier, dismissed?: boolean }[]} impacts
+ * @returns {ImpactSummary}
+ */
+export function deriveImpactSummary(impacts) {
+  /** @type {ImpactSummary} */
+  const summary = {
+    total_active: 0,
+    direct_change: 0,
+    cross_feature_regression: 0,
+    sanity_check: 0,
+    dismissed: 0,
+  };
+  for (const item of impacts) {
+    if (item.dismissed) {
+      summary.dismissed++;
+      continue;
+    }
+    if (isValidImpactTier(item.tier)) {
+      summary[item.tier]++;
+      summary.total_active++;
+    }
+  }
+  return summary;
+}
+
+/**
+ * Computes the next monotonic `I-xx` ID (`max(existing) + 1`, never recycled).
+ * @param {readonly { number: number }[]} impacts
+ * @returns {string}
+ */
+export function nextImpactId(impacts) {
+  let max = 0;
+  for (const item of impacts) {
+    if (item.number > max) max = item.number;
+  }
+  return `I-${String(max + 1).padStart(2, "0")}`;
+}
+
+/**
+ * Clones `doc` and runs `scrub` strictly on prose: `findings[].summary`, `findings[].body`,
+ * `verified[].summary`, `verified[].body`, `impacts[].summary`, `impacts[].body`, `observed_facts`,
+ * and `decisions`. Schema-constrained identifiers and enums (`task_id`, `status`, `id`, `prefix`,
+ * `label`, `priority`, `tier`, `dismissed`, `implicates`, `affects`, status tokens) are never passed to `scrub`.
+ * @template {AuditDocInput} T
+ * @param {T} doc
+ * @param {(value: unknown) => string} scrub
+ * @returns {T}
+ */
+export function scrubAuditDoc(doc, scrub) {
+  /** @type {AuditDocInput} */
+  const next = { ...doc };
+  if (doc.findings !== undefined) {
+    next.findings = doc.findings.map((f) => ({
+      ...f,
+      summary: scrub(f.summary),
+      ...(f.body !== undefined && { body: scrub(f.body) }),
+      ...(f.implicates !== undefined && { implicates: [...f.implicates] }),
+    }));
+  }
+  if (doc.verified !== undefined) {
+    next.verified = doc.verified.map((v) => ({
+      ...v,
+      summary: scrub(v.summary),
+      ...(v.body !== undefined && { body: scrub(v.body) }),
+    }));
+  }
+  if (doc.impacts !== undefined) {
+    next.impacts = doc.impacts.map((item) => ({
+      ...item,
+      summary: scrub(item.summary),
+      ...(item.body !== undefined && { body: scrub(item.body) }),
+      ...(item.affects !== undefined && { affects: [...item.affects] }),
+    }));
+  }
+  if (doc.observed_facts !== undefined) next.observed_facts = doc.observed_facts.map((x) => scrub(x));
+  if (doc.decisions !== undefined) next.decisions = doc.decisions.map((x) => scrub(x));
+  // The spread-clone preserves every extra field of the concrete `T`, so narrowing back is sound.
+  return /** @type {T} */ (next);
 }
 
 /**
@@ -190,12 +364,14 @@ export function parseAudit(text, options = { allowArchived: false }) {
   if ("refusal" in bodyResult) return { ok: false, refusal: bodyResult.refusal };
 
   const open_risks = deriveOpenRisks(bodyResult.findings);
+  const impact_summary = deriveImpactSummary(bodyResult.impacts);
   return {
     ok: true,
     doc: {
       ...fm.frontmatter,
       ...bodyResult,
       open_risks,
+      impact_summary,
     },
   };
 }
@@ -213,8 +389,14 @@ export function renderAudit(doc) {
   const fmRes = renderFrontmatter(doc);
   if ("refusal" in fmRes) return { ok: false, refusal: fmRes.refusal };
 
+  const verifiedRes = validateAndNormalizeVerified(doc.verified ?? []);
+  if ("refusal" in verifiedRes) return { ok: false, refusal: verifiedRes.refusal };
+
   const findingsRes = validateAndNormalizeFindings(doc.findings ?? []);
   if ("refusal" in findingsRes) return { ok: false, refusal: findingsRes.refusal };
+
+  const impactsRes = validateAndNormalizeImpacts(doc.impacts ?? []);
+  if ("refusal" in impactsRes) return { ok: false, refusal: impactsRes.refusal };
 
   const factsRes = normalizeListSection(doc.observed_facts ?? [], "observed_facts");
   if ("refusal" in factsRes) return { ok: false, refusal: factsRes.refusal };
@@ -223,14 +405,37 @@ export function renderAudit(doc) {
   if ("refusal" in decisionsRes) return { ok: false, refusal: decisionsRes.refusal };
 
   /** @type {string[]} */
-  const parts = [fmRes.text, "", "## Findings"];
+  const parts = [fmRes.text];
+  if (verifiedRes.verified.length > 0) {
+    parts.push("", "## Verified");
+    for (const v of verifiedRes.verified) {
+      parts.push("", `### ${v.id} (${VERIFIED_LABEL}) [${v.status}] ${v.summary}`);
+      if (v.body.length > 0) parts.push("", v.body);
+    }
+  }
+  parts.push("", "## Findings");
   for (const f of findingsRes.findings) {
-    parts.push("", `### ${f.id} (${f.label}) [${f.status}] ${f.summary}`);
+    const priority = f.priority === null ? "" : `[${f.priority}] `;
+    parts.push("", `### ${f.id} (${f.label}) ${priority}[${f.status}] ${f.summary}`);
     if (f.implicates.length > 0) {
       parts.push(`Implicates: ${f.implicates.join(", ")}`);
     }
     if (f.body.length > 0) {
       parts.push("", f.body);
+    }
+  }
+
+  if (impactsRes.impacts.length > 0) {
+    parts.push("", "## Impact");
+    for (const item of impactsRes.impacts) {
+      const dismissed = item.dismissed ? "[dismissed] " : "";
+      parts.push("", `### ${item.id} (${IMPACT_LABEL}) [${item.tier}] ${dismissed}${item.summary}`);
+      if (item.affects.length > 0) {
+        parts.push(`Affects: ${item.affects.join(", ")}`);
+      }
+      if (item.body.length > 0) {
+        parts.push("", item.body);
+      }
     }
   }
 
@@ -377,7 +582,7 @@ function validateStringList(value, field, line) {
  * @param {readonly string[]} lines
  * @param {number} bodyStartLine 1-based line of closing `---`
  * @param {readonly import("../markdown.mjs").MarkdownElement[]} elements
- * @returns {{ findings: AuditFinding[], observed_facts: string[], decisions: string[] } | { refusal: AuditRefusal }}
+ * @returns {{ verified: AuditVerifiedItem[], findings: AuditFinding[], impacts: AuditImpactItem[], observed_facts: string[], decisions: string[] } | { refusal: AuditRefusal }}
  */
 function parseBody(lines, bodyStartLine, elements) {
   /** @type {Array<{ section: AuditSection, headingLine: number, contentStartIdx: number, endIdx: number }>} */
@@ -386,6 +591,10 @@ function parseBody(lines, bodyStartLine, elements) {
   const seenSections = new Set();
   /** @type {import("../markdown.mjs").MarkdownHeadingElement[]} */
   const findingHeadings = [];
+  /** @type {import("../markdown.mjs").MarkdownHeadingElement[]} */
+  const verifiedHeadings = [];
+  /** @type {import("../markdown.mjs").MarkdownHeadingElement[]} */
+  const impactHeadings = [];
 
   for (const el of elements) {
     if (el.kind !== "heading") continue;
@@ -418,12 +627,14 @@ function parseBody(lines, bodyStartLine, elements) {
     }
     if (el.level === 3) {
       const currentSection = sections.length > 0 ? sections[sections.length - 1].section : null;
-      if (currentSection !== "Findings") {
+      if (currentSection !== "Findings" && currentSection !== "Verified" && currentSection !== "Impact") {
         return {
-          refusal: makeRefusal("audit_invalid_finding", "`###` headings are only allowed inside `## Findings`.", { line: el.line }),
+          refusal: makeRefusal("audit_invalid_finding", "`###` headings are only allowed inside `## Verified`, `## Findings`, and `## Impact`.", { line: el.line }),
         };
       }
-      findingHeadings.push(el);
+      if (currentSection === "Verified") verifiedHeadings.push(el);
+      else if (currentSection === "Findings") findingHeadings.push(el);
+      else impactHeadings.push(el);
     }
   }
 
@@ -436,18 +647,30 @@ function parseBody(lines, bodyStartLine, elements) {
     }
   }
 
+  /** @type {AuditVerifiedItem[]} */
+  let verified = [];
   /** @type {AuditFinding[]} */
   let findings = [];
+  /** @type {AuditImpactItem[]} */
+  let impacts = [];
   /** @type {string[]} */
   let observed_facts = [];
   /** @type {string[]} */
   let decisions = [];
 
   for (const sec of sections) {
-    if (sec.section === "Findings") {
+    if (sec.section === "Verified") {
+      const parsedVerified = parseVerifiedSection(lines, sec.contentStartIdx, sec.endIdx, verifiedHeadings);
+      if ("refusal" in parsedVerified) return parsedVerified;
+      verified = parsedVerified.verified;
+    } else if (sec.section === "Findings") {
       const parsedFindings = parseFindingsSection(lines, sec.contentStartIdx, sec.endIdx, findingHeadings);
       if ("refusal" in parsedFindings) return parsedFindings;
       findings = parsedFindings.findings;
+    } else if (sec.section === "Impact") {
+      const parsedImpact = parseImpactSection(lines, sec.contentStartIdx, sec.endIdx, impactHeadings);
+      if ("refusal" in parsedImpact) return parsedImpact;
+      impacts = parsedImpact.impacts;
     } else if (sec.section === "Observed Facts") {
       observed_facts = parseBulletLines(lines, sec.contentStartIdx, sec.endIdx);
     } else if (sec.section === "Decisions") {
@@ -455,7 +678,7 @@ function parseBody(lines, bodyStartLine, elements) {
     }
   }
 
-  return { findings, observed_facts, decisions };
+  return { verified, findings, impacts, observed_facts, decisions };
 }
 
 /**
@@ -514,13 +737,36 @@ function parseFindingsSection(lines, sectionStartIdx, sectionEndIdx, headings) {
         }),
       };
     }
-    const token = match[4];
-    const summary = (match[5] ?? "").trim();
-    if (summary.length === 0) {
+    /** @type {FindingPriority | null} */
+    let priority = null;
+    let token = match[4];
+    let rest = match[5] ?? "";
+    if (isValidFindingPriority(token)) {
+      priority = token;
+      const second = rest.match(STATUS_BRACKET);
+      if (!second) {
+        return {
+          refusal: makeRefusal("audit_invalid_token", `Priority \`[${token}]\` on \`${id}\` must be followed by a \`[<status>]\` token.`, {
+            id,
+            prefix,
+            token,
+            line: el.line,
+          }),
+        };
+      }
+      token = second[1];
+      rest = second[2] ?? "";
+    } else if (!isValidFindingToken(prefix, token) && PRIORITY_SHAPED.test(token)) {
       return {
-        refusal: makeRefusal("audit_invalid_finding", `Finding \`${id}\` must have a non-empty summary.`, { id, line: el.line }),
+        refusal: makeRefusal("audit_invalid_token", `Priority token \`[${token}]\` on \`${id}\` must be one of ${FINDING_PRIORITIES.join(", ")}.`, {
+          id,
+          prefix,
+          token,
+          line: el.line,
+        }),
       };
     }
+    const summary = rest.trim();
     if (!isValidFindingToken(prefix, token)) {
       return {
         refusal: makeRefusal("audit_invalid_token", `Status token \`[${token}]\` is not allowed on \`${id}\`.`, {
@@ -529,6 +775,11 @@ function parseFindingsSection(lines, sectionStartIdx, sectionEndIdx, headings) {
           token,
           line: el.line,
         }),
+      };
+    }
+    if (summary.length === 0) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Finding \`${id}\` must have a non-empty summary.`, { id, line: el.line }),
       };
     }
     if (seenIds.has(id)) {
@@ -581,14 +832,301 @@ function parseFindingsSection(lines, sectionStartIdx, sectionEndIdx, headings) {
         }
         implicates = [...new Set(targets)];
         bodyFrom++;
+      } else if (AFFECTS_LINE.test(lines[bodyFrom])) {
+        return {
+          refusal: makeRefusal("audit_invalid_finding", `\`Affects:\` is only valid beneath \`### I-xx\` headings, not \`${id}\`.`, {
+            id,
+            line: bodyFrom + 1,
+          }),
+        };
       }
     }
 
     const body = lines.slice(bodyFrom, endIdx).join("\n").trim();
-    findings.push({ id, prefix, number: num, label, status: token, summary, implicates, body, line: el.line });
+    findings.push({ id, prefix, number: num, label, status: token, priority, summary, implicates, body, line: el.line });
   }
 
   return { findings };
+}
+
+/**
+ * @param {readonly string[]} lines
+ * @param {number} sectionStartIdx
+ * @param {number} sectionEndIdx
+ * @param {readonly import("../markdown.mjs").MarkdownHeadingElement[]} headings
+ * @returns {{ verified: AuditVerifiedItem[] } | { refusal: AuditRefusal }}
+ */
+function parseVerifiedSection(lines, sectionStartIdx, sectionEndIdx, headings) {
+  const firstHeadingIdx = headings.length > 0 ? headings[0].line - 1 : sectionEndIdx;
+  for (let i = sectionStartIdx; i < firstHeadingIdx; i++) {
+    if (lines[i].trim() !== "") {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", "Prose before the first verified heading in `## Verified` is not allowed.", { line: i + 1 }),
+      };
+    }
+  }
+
+  /** @type {AuditVerifiedItem[]} */
+  const verified = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  let lastNumber = 0;
+
+  for (let idx = 0; idx < headings.length; idx++) {
+    const el = headings[idx];
+    const endIdx = idx + 1 < headings.length ? headings[idx + 1].line - 1 : sectionEndIdx;
+    const match = el.text.match(VERIFIED_HEADING);
+    if (!match) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Malformed verified heading: \`${el.text}\`.`, { line: el.line }),
+      };
+    }
+    const num = Number(match[1]);
+    const id = `V-${match[1]}`;
+    if (!Number.isInteger(num) || num < 1) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Verified number must be >= 01 in \`${id}\`.`, { id, line: el.line }) };
+    }
+    if (match[2] !== VERIFIED_LABEL) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Expected label \`(${VERIFIED_LABEL})\` for \`${id}\`.`, { id, label: match[2], line: el.line }),
+      };
+    }
+    const token = match[3];
+    if (isValidFindingPriority(token) || PRIORITY_SHAPED.test(token)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Priority brackets are not allowed on \`${id}\`.`, { id, token, line: el.line }),
+      };
+    }
+    const tokenRes = checkVerifiedToken(id, token);
+    if (tokenRes !== null) return { refusal: { ...tokenRes, line: el.line } };
+    const summary = (match[4] ?? "").trim();
+    if (summary.length === 0) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Verified item \`${id}\` must have a non-empty summary.`, { id, line: el.line }) };
+    }
+    if (seenIds.has(id)) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Duplicate verified ID \`${id}\`.`, { id, line: el.line }) };
+    }
+    if (num <= lastNumber) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Non-monotonic verified ID \`${id}\`: expected > ${lastNumber}.`, { id, line: el.line }),
+      };
+    }
+    seenIds.add(id);
+    lastNumber = num;
+
+    const bodyFrom = el.line;
+    if (bodyFrom < endIdx && IMPLICATES_LINE.test(lines[bodyFrom])) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `\`Implicates:\` is only valid beneath \`### C-xx\` headings, not \`${id}\`.`, {
+          id,
+          line: bodyFrom + 1,
+        }),
+      };
+    }
+    if (bodyFrom < endIdx && AFFECTS_LINE.test(lines[bodyFrom])) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `\`Affects:\` is only valid beneath \`### I-xx\` headings, not \`${id}\`.`, {
+          id,
+          line: bodyFrom + 1,
+        }),
+      };
+    }
+    const body = lines.slice(bodyFrom, endIdx).join("\n").trim();
+    verified.push({ id, number: num, status: token, summary, body, line: el.line });
+  }
+
+  return { verified };
+}
+
+/**
+ * Whether a leading `[tag]` after `[<tier>]` (and optional `[dismissed]`) looks like an
+ * audit priority, status, verified, or empty/unknown lowercase token rather than a summary prefix
+ * like `[API]` or `[UI]`.
+ * @param {string} tag
+ * @returns {boolean}
+ */
+function isDisallowedImpactTokenTag(tag) {
+  const trimmed = tag.trim();
+  if (trimmed.length === 0) return true;
+  if (PRIORITY_SHAPED.test(trimmed)) return true;
+  if (
+    trimmed === "open" ||
+    trimmed === "deferred" ||
+    trimmed === "pending-rule" ||
+    trimmed === "invalidated" ||
+    trimmed === "dismissed" ||
+    /^resolved(?::.*)?$/.test(trimmed) ||
+    /^(?:settled|matches):.*$/.test(trimmed)
+  ) {
+    return true;
+  }
+  return /^[a-z][a-z0-9_:-]*$/.test(trimmed);
+}
+
+/**
+ * Checks a summary string for a disallowed leading bracket token (returns the offending `[tag]` or `null`).
+ * @param {string} text
+ * @returns {string | null}
+ */
+export function findDisallowedImpactLeadingBracket(text) {
+  const match = text.trimStart().match(LEADING_BRACKET);
+  if (!match) return null;
+  return isDisallowedImpactTokenTag(match[1]) ? match[1] : null;
+}
+
+/**
+ * @param {readonly string[]} lines
+ * @param {number} sectionStartIdx
+ * @param {number} sectionEndIdx
+ * @param {readonly import("../markdown.mjs").MarkdownHeadingElement[]} headings
+ * @returns {{ impacts: AuditImpactItem[] } | { refusal: AuditRefusal }}
+ */
+function parseImpactSection(lines, sectionStartIdx, sectionEndIdx, headings) {
+  const firstHeadingIdx = headings.length > 0 ? headings[0].line - 1 : sectionEndIdx;
+  for (let i = sectionStartIdx; i < firstHeadingIdx; i++) {
+    if (lines[i].trim() !== "") {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", "Prose before the first impact heading in `## Impact` is not allowed.", { line: i + 1 }),
+      };
+    }
+  }
+
+  /** @type {AuditImpactItem[]} */
+  const impacts = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  /** @type {Set<number>} */
+  const seenNumbers = new Set();
+
+  for (let idx = 0; idx < headings.length; idx++) {
+    const el = headings[idx];
+    const endIdx = idx + 1 < headings.length ? headings[idx + 1].line - 1 : sectionEndIdx;
+    const match = el.text.match(IMPACT_HEADING);
+    if (!match) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Malformed impact heading: \`${el.text}\`.`, { line: el.line }),
+      };
+    }
+    const num = Number(match[1]);
+    const id = `I-${match[1]}`;
+    if (!Number.isInteger(num) || num < 1) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Impact number must be >= 01 in \`${id}\`.`, { id, line: el.line }),
+      };
+    }
+    if (match[2] !== IMPACT_LABEL) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Expected label \`(${IMPACT_LABEL})\` for \`${id}\`.`, {
+          id,
+          label: match[2],
+          line: el.line,
+        }),
+      };
+    }
+    const tier = match[3];
+    if (!isValidImpactTier(tier)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Impact tier \`[${tier}]\` is not allowed on \`${id}\`.`, {
+          id,
+          token: tier,
+          line: el.line,
+        }),
+      };
+    }
+
+    let dismissed = false;
+    let rest = (match[4] ?? "").trimStart();
+    const firstBracket = rest.match(LEADING_BRACKET);
+    if (firstBracket && firstBracket[1] === "dismissed") {
+      dismissed = true;
+      rest = (firstBracket[2] ?? "").trimStart();
+    }
+    const badTag = findDisallowedImpactLeadingBracket(rest);
+    if (badTag !== null) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Bracket token \`[${badTag}]\` is not allowed on \`${id}\`.`, {
+          id,
+          token: badTag,
+          line: el.line,
+        }),
+      };
+    }
+    const summary = rest.trim();
+    if (summary.length === 0) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Impact item \`${id}\` must have a non-empty summary.`, { id, line: el.line }),
+      };
+    }
+    if (seenIds.has(id) || seenNumbers.has(num)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Duplicate impact ID \`${id}\`.`, { id, line: el.line }),
+      };
+    }
+    seenIds.add(id);
+    seenNumbers.add(num);
+
+    /** @type {string[]} */
+    let affects = [];
+    let bodyFrom = el.line; // 0-based index of line immediately following `el.line` (1-based)
+    if (bodyFrom < endIdx) {
+      if (IMPLICATES_LINE.test(lines[bodyFrom])) {
+        return {
+          refusal: makeRefusal("audit_invalid_finding", `\`Implicates:\` is only valid beneath \`### C-xx\` headings, not \`${id}\`.`, {
+            id,
+            line: bodyFrom + 1,
+          }),
+        };
+      }
+      const affMatch = lines[bodyFrom].match(AFFECTS_LINE);
+      if (affMatch) {
+        const raw = affMatch[1].trim();
+        if (raw.length === 0) {
+          return {
+            refusal: makeRefusal("audit_invalid_finding", "`Affects:` must list at least one `feature:<slug>`, `rule_<8>`, or `tc_<8>` target.", {
+              id,
+              line: bodyFrom + 1,
+            }),
+          };
+        }
+        const targets = raw.split(",").map((s) => s.trim());
+        const badTarget = targets.find((t) => !isValidImpactTarget(t));
+        if (badTarget !== undefined) {
+          return {
+            refusal: makeRefusal("audit_invalid_token", `Malformed \`Affects:\` target \`${badTarget}\` on \`${id}\`.`, {
+              id,
+              target: badTarget,
+              token: badTarget,
+              line: bodyFrom + 1,
+            }),
+          };
+        }
+        affects = [...new Set(targets)];
+        bodyFrom++;
+      }
+    }
+
+    const body = lines.slice(bodyFrom, endIdx).join("\n").trim();
+    impacts.push({ id, number: num, tier, dismissed, affects, summary, body, line: el.line });
+  }
+
+  return { impacts };
+}
+
+/**
+ * Validates a `V-xx` status token, rejecting duplicate Rule IDs inside `matches:` / `settled:` lists.
+ * @param {string} id
+ * @param {string} token
+ * @returns {AuditRefusal | null}
+ */
+function checkVerifiedToken(id, token) {
+  if (!isValidVerifiedToken(token)) {
+    return makeRefusal("audit_invalid_token", `Status token \`[${token}]\` is not allowed on \`${id}\`.`, { id, prefix: "V", token });
+  }
+  const ids = settledRuleIds(token).length > 0 ? settledRuleIds(token) : matchedRuleIds(token);
+  if (new Set(ids).size !== ids.length) {
+    return makeRefusal("audit_invalid_token", `Status token \`[${token}]\` on \`${id}\` lists a Rule ID more than once.`, { id, prefix: "V", token });
+  }
+  return null;
 }
 
 /**
@@ -733,6 +1271,16 @@ function validateAndNormalizeFindings(inputs) {
         }),
       };
     }
+    const priority = item.priority ?? null;
+    if (priority !== null && !isValidFindingPriority(priority)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Priority \`${String(priority)}\` is not allowed on \`${item.id}\`.`, {
+          id: item.id,
+          prefix,
+          token: priority,
+        }),
+      };
+    }
     if (typeof item.summary !== "string" || item.summary.trim().length === 0 || hasControlOrBreak(item.summary)) {
       return {
         refusal: makeRefusal("audit_invalid_finding", `Finding \`${item.id}\` summary must be a non-empty single line.`, { id: item.id }),
@@ -768,7 +1316,8 @@ function validateAndNormalizeFindings(inputs) {
       prefix,
       number: num,
       label,
-      status: item.status,
+      status: canonicalStatus(item.status),
+      priority,
       summary: item.summary.trim(),
       implicates: [...new Set(rawImplicates)],
       body,
@@ -776,7 +1325,175 @@ function validateAndNormalizeFindings(inputs) {
     });
   }
 
+  findings.sort(compareFindingsForDisk);
   return { findings };
+}
+
+/**
+ * Canonicalizes a multi-Rule `settled:` token (sorted, deduplicated); other tokens pass through.
+ * @param {string} status
+ * @returns {string}
+ */
+function canonicalStatus(status) {
+  const ids = settledRuleIds(status);
+  return ids.length > 0 ? formatRuleToken("settled", ids) : status;
+}
+
+/**
+ * @param {readonly AuditVerifiedItemInput[]} inputs
+ * @returns {{ verified: AuditVerifiedItem[] } | { refusal: AuditRefusal }}
+ */
+function validateAndNormalizeVerified(inputs) {
+  if (!Array.isArray(inputs)) {
+    return { refusal: makeRefusal("audit_invalid_finding", "`verified` must be an array.") };
+  }
+  /** @type {AuditVerifiedItem[]} */
+  const verified = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  let lastNumber = 0;
+
+  for (const item of inputs) {
+    const idMatch = typeof item.id === "string" ? item.id.match(VERIFIED_ID) : null;
+    if (!idMatch) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Invalid verified ID \`${String(item.id)}\`.`, { id: item.id }) };
+    }
+    const num = Number(idMatch[1]);
+    if (!Number.isInteger(num) || num < 1) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Verified number must be >= 01 in \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (item.number !== undefined && item.number !== num) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Verified number \`${item.number}\` disagrees with \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (typeof item.status !== "string" || !isValidVerifiedToken(item.status)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Status token \`[${String(item.status)}]\` is not allowed on \`${item.id}\`.`, {
+          id: item.id,
+          prefix: "V",
+          token: item.status,
+        }),
+      };
+    }
+    if (typeof item.summary !== "string" || item.summary.trim().length === 0 || hasControlOrBreak(item.summary)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Verified item \`${item.id}\` summary must be a non-empty single line.`, { id: item.id }),
+      };
+    }
+    if (seenIds.has(item.id)) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Duplicate verified ID \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (num <= lastNumber) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Non-monotonic verified ID \`${item.id}\`.`, { id: item.id }) };
+    }
+    seenIds.add(item.id);
+    lastNumber = num;
+
+    const settled = settledRuleIds(item.status);
+    const matched = matchedRuleIds(item.status);
+    const status = settled.length > 0
+      ? formatRuleToken("settled", settled)
+      : matched.length > 0
+        ? formatRuleToken("matches", matched)
+        : item.status;
+    const body = item.body === undefined ? "" : normalizeText(item.body).trim();
+    verified.push({ id: item.id, number: num, status, summary: item.summary.trim(), body, line: item.line ?? 0 });
+  }
+
+  return { verified };
+}
+
+/**
+ * @param {readonly AuditImpactItemInput[]} inputs
+ * @returns {{ impacts: AuditImpactItem[] } | { refusal: AuditRefusal }}
+ */
+function validateAndNormalizeImpacts(inputs) {
+  if (!Array.isArray(inputs)) {
+    return { refusal: makeRefusal("audit_invalid_finding", "`impacts` must be an array.") };
+  }
+  /** @type {AuditImpactItem[]} */
+  const impacts = [];
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  /** @type {Set<number>} */
+  const seenNumbers = new Set();
+
+  for (const item of inputs) {
+    const idMatch = typeof item.id === "string" ? item.id.match(IMPACT_ID) : null;
+    if (!idMatch) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Invalid impact ID \`${String(item.id)}\`.`, { id: item.id }) };
+    }
+    const num = Number(idMatch[1]);
+    if (!Number.isInteger(num) || num < 1) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Impact number must be >= 01 in \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (item.number !== undefined && item.number !== num) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Impact number \`${item.number}\` disagrees with \`${item.id}\`.`, { id: item.id }) };
+    }
+    if (!isValidImpactTier(item.tier)) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Impact tier \`[${String(item.tier)}]\` is not allowed on \`${item.id}\`.`, {
+          id: item.id,
+          token: item.tier,
+        }),
+      };
+    }
+    const dismissed = item.dismissed ?? false;
+    if (typeof dismissed !== "boolean") {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Impact \`dismissed\` flag on \`${item.id}\` must be a boolean.`, { id: item.id }),
+      };
+    }
+    if (typeof item.summary !== "string" || item.summary.trim().length === 0 || hasControlOrBreak(item.summary)) {
+      return {
+        refusal: makeRefusal("audit_invalid_finding", `Impact item \`${item.id}\` summary must be a non-empty single line.`, { id: item.id }),
+      };
+    }
+    const trimmedSummary = item.summary.trim();
+    const badTag = findDisallowedImpactLeadingBracket(trimmedSummary);
+    if (badTag !== null) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Bracket token \`[${badTag}]\` is not allowed in summary of \`${item.id}\`.`, {
+          id: item.id,
+          token: badTag,
+        }),
+      };
+    }
+    if (seenIds.has(item.id) || seenNumbers.has(num)) {
+      return { refusal: makeRefusal("audit_invalid_finding", `Duplicate impact ID \`${item.id}\`.`, { id: item.id }) };
+    }
+    seenIds.add(item.id);
+    seenNumbers.add(num);
+
+    const rawAffects = item.affects ?? [];
+    if (!Array.isArray(rawAffects)) {
+      return { refusal: makeRefusal("audit_invalid_finding", `\`affects\` must be an array on \`${item.id}\`.`, { id: item.id }) };
+    }
+    const badTarget = rawAffects.find((t) => !isValidImpactTarget(t));
+    if (badTarget !== undefined) {
+      return {
+        refusal: makeRefusal("audit_invalid_token", `Malformed \`affects\` target \`${String(badTarget)}\` on \`${item.id}\`.`, {
+          id: item.id,
+          target: badTarget,
+          token: badTarget,
+        }),
+      };
+    }
+
+    const body = item.body === undefined ? "" : normalizeText(item.body).trim();
+    impacts.push({
+      id: item.id,
+      number: num,
+      tier: item.tier,
+      dismissed,
+      affects: [...new Set(rawAffects)].sort(byCodeUnit),
+      summary: trimmedSummary,
+      body,
+      line: item.line ?? 0,
+    });
+  }
+
+  impacts.sort((a, b) => a.number - b.number);
+  return { impacts };
 }
 
 /**

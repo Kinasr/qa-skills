@@ -29,7 +29,7 @@ import { loadWorkingGraph } from "./graph-index.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { normalizeText, parseFile } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
-import { LINT_CODES, fileKind, inGraph, toPosix } from "./schema.mjs";
+import { LINT_CODES, PASSTHROUGH_WRITE_CODES, featurePathRefusal, fileKind, toPosix } from "./schema.mjs";
 import { checkAutomationKeys } from "./schema-guard.mjs";
 import { canonicalScenarioWithoutAutomates } from "./tracker-schema.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
@@ -51,7 +51,7 @@ import { writeQaV2 } from "./write-qa.mjs";
  * Refusal codes owned by `codegen` mode.
  * @type {readonly string[]}
  */
-export const CODEGEN_REFUSAL_CODES = Object.freeze([
+export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
   "scope_required",
   "target_required",
   "target_unknown",
@@ -60,7 +60,10 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([
   "edit_guard_blocked",
   "secret_detected",
   "write_failed",
-]);
+  "reserved_rules_filename",
+  "feature_rules_missing",
+  ...PASSTHROUGH_WRITE_CODES,
+])]);
 
 /**
  * Structured refusal returned by `codegen` operations.
@@ -927,8 +930,7 @@ function selectScopedCases(graph, scopeTokens) {
       if (
         c.feature === token ||
         c.path === token ||
-        c.path === `features/${token}` ||
-        (inGraph(`features/${token}`) && c.path === `features/${token}`)
+        c.path === `features/${token}`
       ) {
         matched.set(c.id, c);
       }
@@ -963,6 +965,15 @@ function runBrief(deps, args, ctx) {
     return refuse("brief", {
       code: "scope_required",
       hint: "Provide at least one scope argument (`tc_<8>`, `rule_<8>`, `<feature>`, or scenario path).",
+    });
+  }
+
+  const rulesToken = scopeTokens.find((t) => fileKind(toPosix(t).replace(/^\.qa\//, ""))?.kind === "rule");
+  if (rulesToken !== undefined) {
+    return refuse("brief", {
+      code: "scope_required",
+      scope: scopeTokens,
+      hint: `\`${rulesToken}\` holds Feature Rules, not Test Cases; pass a scenario file (\`features/<feature>/<scenario>.md\`), a \`<feature>\`, a \`tc_<8>\`, or a \`rule_<8>\` instead.`,
     });
   }
 
@@ -1238,6 +1249,8 @@ function runWrite(deps, ctx) {
       });
     }
     const relPath = toPosix(rawEntry.path).replace(/^\.qa\//, "");
+    const layout = featurePathRefusal(relPath, { rejectRules: true });
+    if (layout) return refuse("write", layout);
     const kind = fileKind(relPath);
     if (!kind || kind.kind !== "case") {
       return refuse("write", {
@@ -1297,7 +1310,7 @@ function runWrite(deps, ctx) {
       return refuse("write", {
         code: "write_failed",
         path: relPath,
-        hint: `\`codegen write\` may modify ONLY \`automates:\` on \`### tc_<8>\` in \`${relPath}\`; \`verifies\`, \`requires\`, \`observed_via\`, and Case prose must stay untouched.`,
+        hint: `\`codegen write\` may modify ONLY \`automates:\` on \`### tc_<8>\` in \`${relPath}\`; \`verifies\`, \`requires\`, \`observed_via\`, \`priority\`, and Case prose must stay untouched.`,
       });
     }
 
@@ -1330,7 +1343,18 @@ function runWrite(deps, ctx) {
 
   if (featureWrites.length > 0) {
     const modifiedPaths = new Set(featureWrites.map((w) => w.path));
-    const { blocking } = lintModifiedFeatures(deps.fs, ctx.root, working, modifiedPaths, nextFragments);
+    const lintRes = lintModifiedFeatures(deps.fs, ctx.root, working, modifiedPaths, nextFragments);
+    if (!lintRes.ok) return refuse("write", lintRes.refusal);
+    const { blocking } = lintRes;
+    const rulesMissing = blocking.find((d) => d.code === "feature_rules_missing");
+    if (rulesMissing) {
+      return refuse("write", {
+        code: "feature_rules_missing",
+        feature: rulesMissing.ids[0],
+        diagnostics: blocking,
+        hint: LINT_CODES.feature_rules_missing.hint,
+      });
+    }
     if (blocking.length > 0) {
       return refuse("write", {
         code: "write_failed",

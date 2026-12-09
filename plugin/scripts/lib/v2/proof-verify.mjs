@@ -7,7 +7,7 @@ import { byCodeUnit, inbound, lookup, outbound, union } from "./graph.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { normalizeText } from "./parse.mjs";
 import { compareRules } from "./rule-compare.mjs";
-import { fileKind, toPosix } from "./schema.mjs";
+import { fileKind, stripCaseYamlKeys, toPosix } from "./schema.mjs";
 import { collectCaseNeighborhood, findBlockingAuditRegressions } from "./plan-engine.mjs";
 
 /** @import { Graph } from "./graph.mjs" */
@@ -154,7 +154,7 @@ export function verifyPlanProof({
         || !targetBlock
         || proofBlock.feature !== targetBlock.feature
         || proofBlock.feature !== tcFeature
-        || proofBlock.rawBlock !== targetBlock.rawBlock
+        || stripCaseYamlKeys(proofBlock.rawBlock, ["priority"]) !== stripCaseYamlKeys(targetBlock.rawBlock, ["priority"])
       ) {
         reasons.add("case_block_changed");
       }

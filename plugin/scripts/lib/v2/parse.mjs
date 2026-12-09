@@ -9,6 +9,8 @@ import { CASE_ID, RULE_ID } from "./keys.mjs";
 
 export { normalizeText };
 
+/** @import { CasePriority } from "./schema.mjs" */
+
 /**
  * A diagnostic: where it points (`path` relative to `.qa/` with `/`, 1-based `line`), the IDs it
  * concerns, and the other places it spans as `"path:line"` strings.
@@ -17,10 +19,10 @@ export { normalizeText };
 
 /**
  * @typedef {{ id: string, kind: "rule", feature: string, path: string, line: number, title: string, statement: string, elaboration: string }} RuleNode
- * @typedef {{ id: string, kind: "case", feature: string, path: string, line: number, title: string, automates: string[] }} CaseNode
+ * @typedef {{ id: string, kind: "case", feature: string, path: string, line: number, title: string, priority: CasePriority | null, automates: string[] }} CaseNode
  * @typedef {RuleNode | CaseNode} GraphNode
  * @typedef {{ type: "dependency" | "verifies" | "requires" | "observed_via", from: string, to: string }} GraphEdge
- * @typedef {{ nodes: GraphNode[], edges: GraphEdge[], diagnostics: Diagnostic[] }} Fragment
+ * @typedef {{ nodes: GraphNode[], edges: GraphEdge[], diagnostics: Diagnostic[], source?: { path: string, feature: string, kind: "rule" | "case" } }} Fragment
  */
 
 /**
@@ -65,6 +67,7 @@ export function parseFile(relPath, text) {
   const out = { nodes: [], edges: [], diagnostics: [] };
   const file = fileKind(path);
   if (!file) return out;
+  out.source = { path, feature: file.feature, kind: file.kind };
   const normalized = normalizeText(text);
   const lines = normalized.split("\n");
   const split = splitFile(normalized);
@@ -123,7 +126,7 @@ function parseBlock(lines, start, end, path, file, seen, out) {
 
   const meta = readMetadata(lines, start + 1, end, path, id, kind, out);
   if (kind === "case") {
-    out.nodes.push({ id, kind, feature: file.feature, path, line, title, automates: meta.automates });
+    out.nodes.push({ id, kind, feature: file.feature, path, line, title, priority: meta.priority, automates: meta.automates });
     for (const [key, targets] of Object.entries(meta.edges)) {
       for (const to of targets) out.edges.push({ type: /** @type {GraphEdge["type"]} */ (key), from: id, to });
     }
@@ -160,15 +163,18 @@ function firstParagraph(lines) {
  * @param {string} id
  * @param {"rule" | "case"} kind
  * @param {Fragment} out
- * @returns {{ edges: Record<string, string[]>, automates: string[], bodyStart: number | null }}
+ * @returns {{ edges: Record<string, string[]>, priority: CasePriority | null, automates: string[], bodyStart: number | null }}
  */
 function readMetadata(lines, from, end, path, id, kind, out) {
-  /** @type {{ edges: Record<string, string[]>, automates: string[], bodyStart: number | null }} */
-  const result = { edges: {}, automates: [], bodyStart: null };
+  /** @type {{ edges: Record<string, string[]>, priority: CasePriority | null, automates: string[], bodyStart: number | null }} */
+  const result = { edges: {}, priority: null, automates: [], bodyStart: null };
   let open = from;
   while (open < end && lines[open].trim() === "") open++;
   if (open >= end || !FENCE_OPEN.test(lines[open])) {
     out.diagnostics.push(diagnostic("key_missing", path, from, [id]));
+    if (kind === "case") {
+      out.diagnostics.push(diagnostic("case_priority_missing", path, from, [id]));
+    }
     result.bodyStart = open;
     return result;
   }
@@ -195,6 +201,15 @@ function readMetadata(lines, from, end, path, id, kind, out) {
     const spec = specs[key];
     if (!spec) {
       out.diagnostics.push(diagnostic(V1_KEYS.has(key) ? "v1_key_present" : "key_unknown", path, at, [id]));
+      continue;
+    }
+    if (spec.kind === "scalar") {
+      if (typeof value !== "string" || !(spec.values ?? []).includes(value)) {
+        out.diagnostics.push(diagnostic("case_priority_invalid", path, at, [id]));
+        reported.add(key);
+        continue;
+      }
+      result.priority = /** @type {CasePriority} */ (value);
       continue;
     }
     const raw = lines[at - 1] ?? "";
@@ -225,6 +240,9 @@ function readMetadata(lines, from, end, path, id, kind, out) {
     if (spec.required && !reported.has(key) && !result.edges[key]?.length) {
       out.diagnostics.push(diagnostic("key_missing", path, open + 1, [id]));
     }
+  }
+  if (kind === "case" && !reported.has("priority") && !Object.hasOwn(parsed.data, "priority")) {
+    out.diagnostics.push(diagnostic("case_priority_missing", path, open + 1, [id]));
   }
   return result;
 }

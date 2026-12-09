@@ -27,11 +27,11 @@ import { isValidFeatureSlug } from "./id-rules.mjs";
 import { parseFile } from "./parse.mjs";
 import {
   collectWorkingCaseDigests,
-  featureExistsInWorkingTree,
+  featureStatusRefusal,
   hasPublishTracker,
   loadTrackerSidecars,
 } from "./publish.mjs";
-import { LINT_CODES, fileKind, toPosix } from "./schema.mjs";
+import { LINT_CODES, PASSTHROUGH_WRITE_CODES, featurePathRefusal, fileKind, toPosix } from "./schema.mjs";
 import { checkAutomationKeys } from "./schema-guard.mjs";
 import {
   canonicalScenarioWithoutAutomates,
@@ -58,6 +58,8 @@ import { writeQaV2 } from "./write-qa.mjs";
  */
 export const SYNC_REFUSAL_CODES = Object.freeze([
   "feature_unknown",
+  "feature_rules_missing",
+  "reserved_rules_filename",
   "sync_invalid_payload",
   "digest_mismatch",
   "sync_conflict",
@@ -156,7 +158,7 @@ function refuse(action, refusal) {
  * @returns {SyncRefusal}
  */
 function mapWriteRefusal(refusal) {
-  if (SYNC_REFUSAL_CODE_SET.has(refusal.code)) return refusal;
+  if (SYNC_REFUSAL_CODE_SET.has(refusal.code) || PASSTHROUGH_WRITE_CODES.includes(refusal.code)) return refusal;
   if (refusal.code === "tracker_invalid" || refusal.code === "invalid_input") {
     return { ...refusal, code: "sync_invalid_payload" };
   }
@@ -370,7 +372,9 @@ function buildTrackerDiff(deps, qaRoot, working, trackerConfigured, featureScope
   const sidecarsRes = loadTrackerSidecars(deps.fs, qaRoot, featureScope, "sync_invalid_payload");
   if (!sidecarsRes.ok) return sidecarsRes;
 
-  const workingDigests = collectWorkingCaseDigests(deps.fs, qaRoot);
+  const digestsRes = collectWorkingCaseDigests(deps.fs, qaRoot);
+  if (!digestsRes.ok) return digestsRes;
+  const workingDigests = digestsRes.digests;
 
   /** @type {SyncTrackerDiff["sidecars"]} */
   const sidecars = [];
@@ -486,16 +490,16 @@ function runBrief(deps, args, ctx) {
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse("brief", working.refusal);
 
-  if (
-    feature !== null &&
-    !featureExistsInWorkingTree(deps.fs, ctx.root, working, feature) &&
-    !deps.fs.exists(join(ctx.root, "tracker", `${feature}.json`))
-  ) {
-    return refuse("brief", {
-      code: "feature_unknown",
-      feature,
-      hint: `Feature \`${feature}\` was not found under \`.qa/features/\` or \`.qa/tracker/\`.`,
-    });
+  if (feature !== null) {
+    const statusRefusal = featureStatusRefusal(working, feature);
+    if (statusRefusal?.code === "feature_rules_missing") return refuse("brief", statusRefusal);
+    if (statusRefusal && !deps.fs.exists(join(ctx.root, "tracker", `${feature}.json`))) {
+      return refuse("brief", {
+        code: "feature_unknown",
+        feature,
+        hint: `Feature \`${feature}\` was not found under \`.qa/features/\` or \`.qa/tracker/\`.`,
+      });
+    }
   }
 
   const projectRawText = readProjectRawText(deps.fs.readFile, ctx.root);
@@ -613,6 +617,8 @@ function runApply(deps, ctx) {
       });
     }
     const relPath = toPosix(entry.path).replace(/^\.qa\//, "");
+    const layout = featurePathRefusal(relPath, { rejectRules: true });
+    if (layout) return refuse("apply", layout);
     const kind = fileKind(relPath);
     if (!kind || kind.kind !== "case") {
       return refuse("apply", {
@@ -678,7 +684,7 @@ function runApply(deps, ctx) {
       return refuse("apply", {
         code: "sync_invalid_payload",
         path: relPath,
-        hint: `\`sync apply\` may modify ONLY \`automates:\` on \`### tc_<8>\` in \`${relPath}\`; \`verifies\`, \`requires\`, \`observed_via\`, and Case prose must stay untouched.`,
+        hint: `\`sync apply\` may modify ONLY \`automates:\` on \`### tc_<8>\` in \`${relPath}\`; \`verifies\`, \`requires\`, \`observed_via\`, \`priority\`, and Case prose must stay untouched.`,
       });
     }
 
@@ -701,7 +707,17 @@ function runApply(deps, ctx) {
   if (featureWrites.length > 0) {
     const modifiedPaths = new Set(featureWrites.map((w) => w.path));
     const lintRes = lintModifiedFeatures(deps.fs, ctx.root, working, modifiedPaths, nextFragments);
+    if (!lintRes.ok) return refuse("apply", lintRes.refusal);
     effectiveGraph = lintRes.graph;
+    const rulesMissing = lintRes.blocking.find((d) => d.code === "feature_rules_missing");
+    if (rulesMissing) {
+      return refuse("apply", {
+        code: "feature_rules_missing",
+        feature: rulesMissing.ids[0],
+        diagnostics: lintRes.blocking,
+        hint: LINT_CODES.feature_rules_missing.hint,
+      });
+    }
     if (lintRes.blocking.length > 0) {
       return refuse("apply", {
         code: "sync_invalid_payload",
@@ -715,7 +731,9 @@ function runApply(deps, ctx) {
   if (!existingSidecarsRes.ok) return refuse("apply", existingSidecarsRes.refusal);
   const existingSidecars = existingSidecarsRes.sidecars;
 
-  const workingDigests = collectWorkingCaseDigests(deps.fs, ctx.root, featureOverrideFiles);
+  const digestsRes = collectWorkingCaseDigests(deps.fs, ctx.root, featureOverrideFiles);
+  if (!digestsRes.ok) return refuse("apply", digestsRes.refusal);
+  const workingDigests = digestsRes.digests;
 
   /** @type {Map<string, TrackerSidecarDoc>} */
   const stagedSidecars = new Map();
@@ -748,10 +766,9 @@ function runApply(deps, ctx) {
       });
     }
     const slug = trackerMatch[1];
-    if (
-      !isValidFeatureSlug(slug) ||
-      (!featureExistsInWorkingTree(deps.fs, ctx.root, working, slug) && !existingSidecars.has(slug))
-    ) {
+    const statusRefusal = featureStatusRefusal(working, slug);
+    if (statusRefusal?.code === "feature_rules_missing") return refuse("apply", { ...statusRefusal, path: relPath });
+    if (statusRefusal && (!isValidFeatureSlug(slug) || !existingSidecars.has(slug))) {
       return refuse("apply", {
         code: "feature_unknown",
         feature: slug,

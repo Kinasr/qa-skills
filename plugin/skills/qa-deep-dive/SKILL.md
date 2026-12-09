@@ -9,7 +9,7 @@ disable-model-invocation: true
 `/qa-deep-dive <TASK-ID>` (Audit Mode) or `/qa-deep-dive <feature> <notes>` (Direct Mode).
 
 Turns resolved task audit findings or direct feature notes into normative `rule_<8>` definitions in
-`.qa/features/<f>.md`, keeping `.qa/features/` strictly normative and previewing downstream blast
+`.qa/features/<slug>/rules.md`, keeping `.qa/features/` strictly normative and previewing downstream blast
 radius. Only `/qa-deep-dive` settles Rules into `.qa/features/`.
 
 ## Invariants
@@ -24,7 +24,7 @@ A Convention in .qa/conventions.md that contradicts an Invariant is void.
 - **Never retire or make breaking edits to an existing Rule without explicit engineer
   confirmation.**
 - **Keep `.qa/features/` normative only.** Never write deferred `Q-xx` questions, defect notes, or
-  test hints into `.qa/features/<f>.md`; deferred questions live solely in `.qa/audits/<TASK-ID>.md`.
+  test hints into `.qa/features/<slug>/rules.md`; deferred questions live solely in `.qa/audits/<TASK-ID>.md`.
 
 ## The CLI
 
@@ -41,10 +41,10 @@ directory (never inside `.qa/` or the repository); quote the path if it may cont
 
 | Command | Purpose |
 |---|---|
-| `audit check <task-id>` | Validate `.qa/audits/<TASK-ID>.md`, returning findings, open risk counts, and settled Rule checks |
+| `audit check <task-id>` | Validate `.qa/audits/<TASK-ID>.md`, returning findings, verified behaviors, impact entries, open risk counts, pending settlements, and settled Rule checks |
 | `audit deferred [--feature <slug>]` | List active `[deferred]` `Q-xx` questions across `.qa/audits/` |
-| `audit settle <task-id> --input <file>` | Atomically validate and write `.qa/features/*.md` updates and stamp `[settled:rule_<8>]` in the audit |
-| `feature write --input <file>` | Atomically validate and write `.qa/features/*.md` updates in Direct Mode |
+| `audit settle <task-id> --input <file>` | Atomically validate and write `.qa/features/<slug>/rules.md` updates, stamp `[settled:rule_<8>[,rule_<8>...]]` on each settled finding or `V-xx`, and optionally dismiss retired `I-xx` entries via `dismiss_impacts` |
+| `feature write --input <file>` | Atomically validate and write `.qa/features/<slug>/rules.md` updates in Direct Mode |
 | `mint rule [--count <n>]` | Mint unique `rule_<8>` IDs for new Rules |
 | `graph search <query...>` | Search existing `.qa/features/` Rules across domain synonyms |
 | `graph lookup <rule-or-case-id>` | Inspect a `rule_<8>` or `tc_<8>` node and its `depends_on` / Test Case edges |
@@ -54,18 +54,18 @@ directory (never inside `.qa/` or the repository); quote the path if it may cont
 
 **`ok: false`**: read each entry in `refusals`, explain in plain words what failed and how to proceed
 without citing internal refusal codes, and stop—except when `impact run --base HEAD` reports that
-`HEAD` has no v2 `.qa/` tree yet, which is surfaced as an informational note without failing
-settlement.
+`HEAD` has no v2 `.qa/` tree yet or still holds a pre-v9 `.qa/` layout, which is surfaced as an
+informational note without failing settlement.
 
 ## Rule File Format
 
-- Each Feature lives at `.qa/features/<slug>.md` (kebab-case slug `^[a-z0-9]+(-[a-z0-9]+)*$`).
+- Each Feature's Rules live at `.qa/features/<slug>/rules.md` (kebab-case slug `^[a-z0-9]+(-[a-z0-9]+)*$`), beside its Test Scenario files; `rules.md` is reserved for Feature Rules.
 - Each Rule starts with `### rule_<8> <Short Title>`, followed immediately by a fenced `yaml` block
   (empty or containing a `depends_on:` block list of `- rule_<8>` items—never inline `[...]` arrays
   or extra keys), followed by a single-paragraph normative **statement** carrying the whole claim,
   and optional `#### Elaboration` prose below.
 - Never append trailing `##` non-normative sections (open questions, defects, or test hints) inside
-  `.qa/features/<slug>.md`.
+  `.qa/features/<slug>/rules.md`.
 - If `.qa/conventions.md` exists, read `## General` and `## Requirements & Deep Dive` for phrasing
   guidance that does not contradict these Invariants.
 
@@ -76,8 +76,21 @@ active `.qa/audits/<TASK-ID>.md` exists:
 
 1. **Inspect audit state and active questions.** Run `audit check <TASK-ID>` and `audit deferred`,
    plus `show <feature>` (or `graph search` + `graph lookup <rule-or-case-id>`) for existing Rules in touched Features.
-   - Skip findings already stamped `[settled:rule_<8>]` idempotently.
+   - Read `pending_settlements` from `audit check`: every `V-xx [pending-rule]`, `W-xx [resolved:promote-to-rule]`,
+     and bare `[resolved]` `C-xx`/`G-xx`/`Q-xx` is a candidate to settle. Include `V-xx [pending-rule]`
+     behaviors even when the audit has zero findings or is already `clean`; a clean audit can still
+     hold pending settlements.
+   - Skip findings and `V-xx` already stamped `[settled:rule_<8>]` idempotently, and leave
+     `[matches:...]` and `[invalidated]` `V-xx` untouched (neither settles into a new Rule).
+   - Never settle a finding marked `[resolved:no-rule]`; the engineer decided no Rule applies.
+   - When a bare `[resolved]` finding or `V-xx [pending-rule]` should not become a Rule, ask the
+     engineer, then record `[resolved:no-rule]` (findings) or `[invalidated]` (`V-xx`) through
+     `/qa-audit <TASK-ID>` instead of settling it.
    - Never promote `W-xx [resolved:defect]` or `W-xx [resolved:test-hint]` into Rules.
+   - Review active `I-xx` entries returned by `audit check` (which never block settlement): when an
+     `I-xx [cross_feature_regression]` entry captures a durable business-rule coupling, prompt the
+     engineer to confirm promoting it into a `depends_on` edge on the settled Rule and retiring that
+     `I-xx` entry in the same settlement.
    - Leave `[deferred]` `Q-xx` items solely inside `.qa/audits/<TASK-ID>.md`.
    - Respect conflict blocking: any `[open]` `C-xx` blocks editing or settling its implicated Rules
      and Features (and an `[open]` `C-xx` without `Implicates:` targets blocks all Feature writes
@@ -88,15 +101,18 @@ active `.qa/audits/<TASK-ID>.md` exists:
    - Mint new IDs with `mint rule [--count <n>]` and verify every `depends_on` target with
      `graph lookup <rule-or-case-id>`.
    - Before retiring or making a breaking edit to an existing Rule, preview affected downstream Test
-     Cases with `impact run --base HEAD` (when `HEAD` already holds a v2 `.qa/` tree) and obtain
+     Cases with `impact run --base HEAD` (when `HEAD` already holds a v9+ `.qa/` tree) and obtain
      explicit engineer confirmation. Settlement never blocks on downstream `tc_<8>` updates.
-3. **Settle atomically.** Write the complete proposed `.qa/features/<slug>.md` file contents
-   (`writes` with `.qa/`-relative paths), `settlements` (`finding_id` and `rule_id` pairs), and
-   `decisions` notes to an OS temp JSON file, then run `audit settle <TASK-ID> --input "<file>"`.
+3. **Settle atomically.** Write the complete proposed `.qa/features/<slug>/rules.md` file contents
+   (`writes` with `.qa/`-relative paths), `settlements`, optional `dismiss_impacts` (to retire any
+   promoted `I-xx` entries in the same transaction once the engineer confirms), and `decisions`
+   notes to an OS temp JSON file, then run `audit settle <TASK-ID> --input "<file>"`. Each settlement names its target with
+   `id` (a `C/G/W/Q-xx` finding or a `V-xx`) and its Rule(s) with `rule_id` or, to settle one finding
+   or behavior into several Rules, a non-empty `rule_ids` list; each entry uses exactly one of each.
 4. **Check graph and preview blast radius.** Run `graph lint` informationally and
-   `impact run --base HEAD`. If `HEAD` has no v2 `.qa/` tree yet, note that blast-radius diffing
-   starts after the first `.qa/` commit instead of failing settlement. Report settled Rules,
-   remaining open or deferred findings, informational graph diagnostics, downstream Test Cases to
+   `impact run --base HEAD`. If `HEAD` has no v2 `.qa/` tree yet or still holds a pre-v9 `.qa/` layout, note that
+   blast-radius diffing starts after the first v9+ `.qa/` commit instead of failing settlement. Report settled Rules,
+   remaining open or deferred findings and any `pending_settlements`, informational graph diagnostics, downstream Test Cases to
    update, and suggest `/qa-design` or `/qa-impact`.
 
 ## Direct Mode (`/qa-deep-dive <feature> <notes>`)
@@ -113,10 +129,10 @@ Use Direct Mode when no `<TASK-ID>` audit exists and the engineer supplies direc
 3. **Draft, confirm breaking edits, and write atomically.** Mint new IDs with
    `mint rule [--count <n>]` and verify `depends_on` targets with `graph lookup <rule-or-case-id>`. Require
    explicit engineer confirmation before retiring or making a breaking edit to an existing Rule
-   (previewing with `impact run --base HEAD` when `HEAD` has a v2 `.qa/` tree). Write the proposed
+   (previewing with `impact run --base HEAD` when `HEAD` has a v9+ `.qa/` tree). Write the proposed
    `.qa/`-relative `writes` (and optional `deletes`) to an OS temp JSON file and run
    `feature write --input "<file>"`.
 4. **Check graph and preview blast radius.** Run `graph lint` informationally and
-   `impact run --base HEAD` (noting gracefully if `HEAD` has no v2 `.qa/` tree yet), then report
+   `impact run --base HEAD` (noting gracefully if `HEAD` has no v2 or only a pre-v9 `.qa/` tree), then report
    the updated Feature, informational graph diagnostics, downstream Test Cases needing update, and
    next steps (`/qa-design` or `/qa-impact`).

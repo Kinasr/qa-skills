@@ -12,7 +12,7 @@ import { repositoryOf } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { usageError } from "./args.mjs";
 import { parseAudit } from "./audit-parse.mjs";
-import { isAuditPath } from "./audit-schema.mjs";
+import { derivePendingSettlements, isAuditPath } from "./audit-schema.mjs";
 import { parseBug } from "./bug-parse.mjs";
 import { isBugPath } from "./bug-schema.mjs";
 import { parseExecution } from "./execution-parse.mjs";
@@ -24,7 +24,7 @@ import { writeHtmlSnapshot } from "./html-snapshot.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
 import { parsePlan } from "./plan-parse.mjs";
 import { isOpenPlanPath } from "./plan-schema.mjs";
-import { featureExistsInWorkingTree, safeReaddirEntries } from "./publish.mjs";
+import { featureStatusRefusal, safeReaddirEntries } from "./publish.mjs";
 import { makeScrubber, readProvenanceMeta } from "./show.mjs";
 import { renderNextHtml } from "./view-html.mjs";
 
@@ -48,6 +48,7 @@ import { renderNextHtml } from "./view-html.mjs";
  */
 export const NEXT_REFUSAL_CODES = Object.freeze([
   "feature_unknown",
+  "feature_rules_missing",
   "snapshot_failed",
 ]);
 
@@ -152,6 +153,7 @@ function scrubNextModel(scrub, model) {
       task_id: scrub(a.task_id),
       status: scrub(a.status),
       ...(a.open_risks !== undefined && { open_risks: { ...a.open_risks } }),
+      ...(a.pending_settlements !== undefined && { pending_settlements: a.pending_settlements }),
       ...(a.path !== undefined && { path: scrub(a.path) }),
     })),
     open_plans: (model.open_plans ?? []).map((p) => ({
@@ -180,6 +182,8 @@ function scrubNextModel(scrub, model) {
       ...(b.path !== undefined && { path: scrub(b.path) }),
     })),
     unautomated_cases: model.unautomated_cases ?? 0,
+    ...(model.by_priority !== undefined && { by_priority: { ...model.by_priority } }),
+    unclassified_cases: model.unclassified_cases ?? 0,
   };
 }
 
@@ -222,6 +226,7 @@ function collectOpenAudits(deps, qaRoot, featureScope) {
       task_id: parsed.doc.task_id,
       status: parsed.doc.status,
       open_risks: { ...parsed.doc.open_risks },
+      pending_settlements: derivePendingSettlements(parsed.doc.findings, parsed.doc.verified).length,
       path: `audits/${entry.name}`,
     });
   }
@@ -383,12 +388,9 @@ function runSummary(deps, args, ctx) {
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse("summary", working.refusal);
 
-  if (feature !== null && !featureExistsInWorkingTree(deps.fs, ctx.root, working, feature)) {
-    return refuse("summary", {
-      code: "feature_unknown",
-      feature,
-      hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.`,
-    });
+  if (feature !== null) {
+    const statusRefusal = featureStatusRefusal(working, feature);
+    if (statusRefusal) return refuse("summary", statusRefusal);
   }
 
   const diagnostics = lintGraph(working.graph, working.project);
@@ -415,11 +417,18 @@ function runSummary(deps, args, ctx) {
   const openPlans = collectOpenPlans(deps, ctx.root);
   const latestExecutions = collectLatestExecutions(deps, ctx.root);
   const unpublishedBugs = collectUnpublishedBugs(deps, ctx.root, working.graph, feature);
-  const unautomatedCases = working.graph.nodes
+  const scopedCases = working.graph.nodes
     .filter(
       /** @returns {n is CaseNode} */
-      (n) => n.kind === "case" && (feature === null || n.feature === feature) && n.automates.length === 0,
-    ).length;
+      (n) => n.kind === "case" && (feature === null || n.feature === feature),
+    );
+  const unautomatedCases = scopedCases.filter((n) => n.automates.length === 0).length;
+  const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 };
+  for (const c of scopedCases) {
+    if (c.priority === null) byPriority.unclassified++;
+    else byPriority[c.priority]++;
+  }
+  const unclassifiedCases = byPriority.unclassified;
 
   /** @type {string | null} */
   let snapshotPath = null;
@@ -434,6 +443,8 @@ function runSummary(deps, args, ctx) {
       latest_executions: latestExecutions,
       unpublished_bugs: unpublishedBugs,
       unautomated_cases: unautomatedCases,
+      by_priority: byPriority,
+      unclassified_cases: unclassifiedCases,
     };
     const scrubbedModel = scrubNextModel(scrub, rawModel);
     /** @type {ViewMeta} */
@@ -476,6 +487,8 @@ function runSummary(deps, args, ctx) {
       latest_executions: latestExecutions,
       unpublished_bugs: unpublishedBugs,
       unautomated_cases: unautomatedCases,
+      by_priority: byPriority,
+      unclassified_cases: unclassifiedCases,
       snapshot_path: snapshotPath,
     },
   };

@@ -9,24 +9,36 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { caseSectionRanges } from "../case-sections.mjs";
-import { parseConventions } from "../conventions-parse.mjs";
+import { extractPriorityRubricOverrides, parseConventions } from "../conventions-parse.mjs";
+import { splitFile } from "../markdown.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
-import { collectUntouchedFragments } from "./feature.mjs";
-import { buildGraph, byCodeUnit, byDiagnostic, inbound, outbound } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { collectUntouchedFragments, lintModifiedFeatures } from "./feature.mjs";
+import { buildGraph, byCodeUnit, byDiagnostic, inbound, lookup, outbound } from "./graph.mjs";
+import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { WINDOWS_RESERVED_STEM_REGEX, isValidFeatureSlug } from "./id-rules.mjs";
+import { CASE_ID } from "./keys.mjs";
 import { canonicalText, normalizeText, parseFile } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
-import { LINT_CODES, fileKind, toPosix } from "./schema.mjs";
-import { checkAutomationKeys } from "./schema-guard.mjs";
+import {
+  CASE_PRIORITY_VALUES,
+  DEFAULT_PRIORITY_RUBRIC,
+  LINT_CODES,
+  PASSTHROUGH_WRITE_CODES,
+  featurePathRefusal,
+  fileKind,
+  stripCaseYamlKeys,
+  toPosix,
+} from "./schema.mjs";
+import { checkAutomationKeys, requireWriteSchemaVersion } from "./schema-guard.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
-/** @import { Diagnostic, Fragment, RuleNode } from "./parse.mjs" */
+/** @import { CaseNode, Diagnostic, Fragment, RuleNode } from "./parse.mjs" */
 /** @import { IndexDeps, WorkingGraph } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { CasePriority } from "./schema.mjs" */
 
 /**
  * Refusal codes owned by `design` mode.
@@ -35,6 +47,9 @@ import { writeQaV2 } from "./write-qa.mjs";
 export const DESIGN_REFUSAL_CODES = Object.freeze([
   "zero_rules",
   "feature_unknown",
+  "feature_rules_missing",
+  "reserved_rules_filename",
+  "case_not_found",
   "design_invalid_payload",
   "design_lint_failed",
   "write_failed",
@@ -76,11 +91,17 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
  * @typedef {{
  *   id: string,
  *   title: string,
+ *   priority: CasePriority | null,
  *   verifies: string[],
  *   requires: string[],
  *   observed_via: string[],
  *   summary: string,
  * }} DesignSiblingCase
+ */
+
+/**
+ * Counts of Test Cases across static priorities and unclassified cases.
+ * @typedef {{ P0: number, P1: number, P2: number, P3: number, unclassified: number }} PriorityCounts
  */
 
 /**
@@ -94,6 +115,10 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
 
 const DESIGN_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ (["general", "test-design"]);
 const MAX_SUMMARY_CHARS = 240;
+const DEFAULT_CLASSIFY_LIMIT = 50;
+const MAX_CLASSIFY_LIMIT = 200;
+const CASE_HEADING = /^### (.*)$/;
+const CASE_SECTION_BOUNDARY = /^#{1,2}(?:\s|$)/;
 
 /** @type {DesignDeps} */
 export const DESIGN_DEFAULT_DEPS = {
@@ -125,19 +150,25 @@ function isPlainObject(value) {
 }
 
 /**
- * Whether `feature` exists in the working graph or on disk under `.qa/features/`.
- * @param {DesignDeps} deps
- * @param {string} qaRoot
+ * The refusal for a feature that cannot be designed against (absent, or scenarios without
+ * `rules.md`), or `null` when it has a `rules.md`.
  * @param {WorkingGraph} working
  * @param {string} feature
- * @returns {boolean}
+ * @returns {DesignRefusal | null}
  */
-function featureExists(deps, qaRoot, working, feature) {
-  if (working.graph.nodes.some((n) => n.feature === feature)) return true;
-  return (
-    deps.fs.exists(join(qaRoot, "features", `${feature}.md`)) ||
-    deps.fs.exists(join(qaRoot, "features", feature))
-  );
+function featureStatusRefusal(working, feature) {
+  const status = classifyFeatureStatus(working.graph, feature);
+  if (status === "absent") {
+    return { code: "feature_unknown", feature, hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.` };
+  }
+  if (status === "rules_missing") {
+    return {
+      code: "feature_rules_missing",
+      feature,
+      hint: `Feature \`${feature}\` has scenario files but no \`features/${feature}/rules.md\`; run \`/qa-deep-dive ${feature}\` first.`,
+    };
+  }
+  return null;
 }
 
 /**
@@ -175,6 +206,44 @@ export function readConventionsTopics(deps, qaRoot, topics, scrub) {
     }
   }
   return out;
+}
+
+/**
+ * Resolves the effective priority rubric by merging any team tier overrides under
+ * `## Test Design` -> `### Priority` / `### Priority Rubric` in `.qa/conventions.md` over
+ * `DEFAULT_PRIORITY_RUBRIC`.
+ * @param {{ fs: { exists: (path: string) => boolean, readFile: (path: string, encoding: "utf8") => string } }} deps
+ * @param {string} qaRoot
+ * @returns {Readonly<Record<CasePriority, string>>}
+ */
+function readPriorityRubric(deps, qaRoot) {
+  const conventionsPath = join(qaRoot, "conventions.md");
+  if (!deps.fs.exists(conventionsPath)) return DEFAULT_PRIORITY_RUBRIC;
+  /** @type {string} */
+  let rawText;
+  try {
+    rawText = deps.fs.readFile(conventionsPath, "utf8");
+  } catch {
+    return DEFAULT_PRIORITY_RUBRIC;
+  }
+  const overrides = extractPriorityRubricOverrides(parseConventions(normalizeText(rawText)));
+  if (Object.keys(overrides).length === 0) return DEFAULT_PRIORITY_RUBRIC;
+  return Object.freeze({ ...DEFAULT_PRIORITY_RUBRIC, ...overrides });
+}
+
+/**
+ * Counts Test Cases by static priority (`P0`–`P3`) and `unclassified`.
+ * @param {readonly CaseNode[]} cases
+ * @returns {PriorityCounts}
+ */
+function countByPriority(cases) {
+  /** @type {PriorityCounts} */
+  const counts = { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 };
+  for (const c of cases) {
+    if (c.priority === null) counts.unclassified++;
+    else counts[c.priority]++;
+  }
+  return counts;
 }
 
 /**
@@ -267,13 +336,8 @@ function runBrief(deps, args, ctx) {
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse(working.refusal);
 
-  if (!featureExists(deps, ctx.root, working, feature)) {
-    return refuse({
-      code: "feature_unknown",
-      feature,
-      hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.`,
-    });
-  }
+  const statusRefusal = featureStatusRefusal(working, feature);
+  if (statusRefusal) return refuse(statusRefusal);
 
   const ruleNodes = working.graph.nodes
     .filter((n) => n.kind === "rule" && n.feature === feature)
@@ -309,9 +373,10 @@ function runBrief(deps, args, ctx) {
 
   const uncoveredRules = rules.filter((r) => !r.covered).map((r) => r.id).sort(byCodeUnit);
   const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS);
+  const rubric = readPriorityRubric(deps, ctx.root);
 
   const caseNodes = working.graph.nodes
-    .filter((n) => n.kind === "case" && n.feature === feature)
+    .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case" && n.feature === feature)
     .sort((a, b) => byCodeUnit(a.id, b.id));
 
   /** @type {Map<string, ExtractedCaseProse>} */
@@ -331,6 +396,7 @@ function runBrief(deps, args, ctx) {
   const siblingCases = caseNodes.map((c) => ({
     id: c.id,
     title: c.title,
+    priority: c.priority,
     verifies: outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit),
     requires: outbound(working.graph, c.id, "requires").map((e) => e.to).sort(byCodeUnit),
     observed_via: outbound(working.graph, c.id, "observed_via").map((e) => e.to).sort(byCodeUnit),
@@ -347,6 +413,7 @@ function runBrief(deps, args, ctx) {
       rules,
       uncovered_rules: uncoveredRules,
       conventions,
+      rubric,
       sibling_cases: siblingCases,
     },
   };
@@ -398,6 +465,8 @@ function normalizeDesignPayload(root, payload) {
       };
     }
     const relPath = toPosix(entry.path);
+    const layout = featurePathRefusal(relPath, { rejectRules: true });
+    if (layout) return { ok: false, refusal: layout };
     const kind = fileKind(relPath);
     if (!kind || kind.kind !== "case") {
       return {
@@ -477,7 +546,7 @@ function touchesModified(d, modifiedPaths) {
  * @returns {DesignRefusal}
  */
 function mapWriteRefusal(refusal) {
-  if (DESIGN_REFUSAL_CODES.includes(refusal.code)) return refusal;
+  if (DESIGN_REFUSAL_CODES.includes(refusal.code) || PASSTHROUGH_WRITE_CODES.includes(refusal.code)) return refusal;
   return { ...refusal, code: "write_failed" };
 }
 
@@ -514,14 +583,12 @@ function runWrite(deps, ctx) {
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse(working.refusal);
 
+  const writeVer = requireWriteSchemaVersion(working.project);
+  if (!writeVer.ok) return refuse(writeVer.refusal);
+
   for (const feature of normalized.features) {
-    if (!featureExists(deps, ctx.root, working, feature)) {
-      return refuse({
-        code: "feature_unknown",
-        feature,
-        hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.`,
-      });
-    }
+    const statusRefusal = featureStatusRefusal(working, feature);
+    if (statusRefusal) return refuse(statusRefusal);
     const hasRules = working.graph.nodes.some((n) => n.kind === "rule" && n.feature === feature);
     if (!hasRules) {
       return refuse({
@@ -551,12 +618,41 @@ function runWrite(deps, ctx) {
     for (const id of extracted.keys()) caseIds.add(id);
   }
 
+  const existingCases = new Map(
+    working.graph.nodes
+      .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case")
+      .map((n) => [n.id, n]),
+  );
+  /** @type {Diagnostic[]} */
+  const priorityErrors = [];
+  for (const fragment of nextFragments) {
+    for (const node of fragment.nodes) {
+      if (node.kind !== "case" || node.priority !== null) continue;
+      if (fragment.diagnostics.some((d) => d.code === "case_priority_invalid" && d.ids.includes(node.id))) {
+        continue;
+      }
+      const existing = existingCases.get(node.id);
+      if (!existing || existing.priority !== null) {
+        priorityErrors.push({
+          code: "case_priority_missing",
+          severity: "error",
+          path: node.path,
+          line: node.line,
+          ids: [node.id],
+          related: [],
+        });
+      }
+    }
+  }
+
   const modifiedPaths = new Set(normalized.writes.map((w) => w.path));
-  const untouchedFragments = collectUntouchedFragments(ctx.root, deps.fs, modifiedPaths);
-  const nextGraph = buildGraph([...untouchedFragments, ...nextFragments]);
+  const untouched = collectUntouchedFragments(ctx.root, deps.fs, modifiedPaths);
+  if (!untouched.ok) return refuse(untouched.refusal);
+  const nextGraph = buildGraph([...untouched.fragments, ...nextFragments]);
   const allDiagnostics = [
     ...lintGraph(nextGraph, working.project),
     ...checkAutomationKeys(nextFragments.flatMap((f) => f.nodes), working.project),
+    ...priorityErrors,
   ];
 
   const hasStagedAutomates = nextFragments.some((f) =>
@@ -607,13 +703,576 @@ function runWrite(deps, ctx) {
 }
 
 /**
- * The `design` mode for `qa.mjs` (`brief <feature>`, `write --input <file>`).
+ * Parses `--limit <n>` for `design classify-brief` (positive integer, default 50, max 200).
+ * @param {unknown} raw
+ * @returns {number}
+ */
+function parseClassifyLimit(raw) {
+  if (raw === undefined) return DEFAULT_CLASSIFY_LIMIT;
+  const str = String(raw).trim();
+  if (!/^[1-9]\d*$/.test(str)) {
+    throw usageError(`\`--limit\` must be a whole number from 1 to ${MAX_CLASSIFY_LIMIT}.`, {
+      mode: "design",
+      action: "classify-brief",
+      limit: raw,
+    });
+  }
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_CLASSIFY_LIMIT) {
+    throw usageError(`\`--limit\` must be a whole number from 1 to ${MAX_CLASSIFY_LIMIT}.`, {
+      mode: "design",
+      action: "classify-brief",
+      limit: raw,
+    });
+  }
+  return n;
+}
+
+/**
+ * Parses `--offset <m>` for `design classify-brief` (non-negative integer, default 0).
+ * @param {unknown} raw
+ * @returns {number}
+ */
+function parseClassifyOffset(raw) {
+  if (raw === undefined) return 0;
+  const str = String(raw).trim();
+  if (!/^\d+$/.test(str)) {
+    throw usageError("`--offset` must be a non-negative whole number.", {
+      mode: "design",
+      action: "classify-brief",
+      offset: raw,
+    });
+  }
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw usageError("`--offset` must be a non-negative whole number.", {
+      mode: "design",
+      action: "classify-brief",
+      offset: raw,
+    });
+  }
+  return n;
+}
+
+/**
+ * Executes `qa.mjs design classify-brief [<feature>] [--all] [--summary-only] [--limit <n>] [--offset <m>]`.
+ * @param {DesignDeps} deps
+ * @param {readonly string[]} args
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runClassifyBrief(deps, args, ctx) {
+  const feature = args.length > 0 ? args[0].trim() : null;
+  if (feature !== null && !isValidFeatureSlug(feature)) {
+    return refuse({
+      code: "feature_unknown",
+      feature,
+      hint: `Unknown or invalid feature slug \`${feature}\`.`,
+    });
+  }
+
+  const all = ctx.options.all === true;
+  const summaryOnly = ctx.options["summary-only"] === true;
+  const limit = parseClassifyLimit(ctx.options.limit);
+  const offset = parseClassifyOffset(ctx.options.offset);
+
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return refuse(working.refusal);
+
+  if (feature !== null) {
+    const statusRefusal = featureStatusRefusal(working, feature);
+    if (statusRefusal) return refuse(statusRefusal);
+    const hasRules = working.graph.nodes.some((n) => n.kind === "rule" && n.feature === feature);
+    if (!hasRules) {
+      return refuse({
+        code: "zero_rules",
+        feature,
+        hint: `Feature \`${feature}\` has zero Rules (\`rule_<8>\`); run \`/qa-deep-dive ${feature}\` first before designing Test Cases.`,
+      });
+    }
+  }
+
+  const scopedCases = working.graph.nodes
+    .filter(/** @returns {n is CaseNode} */ (n) => {
+      if (n.kind !== "case") return false;
+      if (feature !== null) return n.feature === feature;
+      return classifyFeatureStatus(working.graph, n.feature) === "exists";
+    })
+    .sort((a, b) => byCodeUnit(a.feature, b.feature) || byCodeUnit(a.id, b.id));
+
+  const byPriority = countByPriority(scopedCases);
+  const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS);
+  const rubric = readPriorityRubric(deps, ctx.root);
+
+  if (summaryOnly) {
+    /** @type {Map<string, { feature: string, total: number, unclassified: number }>} */
+    const byFeatureMap = new Map();
+    for (const c of scopedCases) {
+      let row = byFeatureMap.get(c.feature);
+      if (!row) {
+        row = { feature: c.feature, total: 0, unclassified: 0 };
+        byFeatureMap.set(c.feature, row);
+      }
+      row.total++;
+      if (c.priority === null) row.unclassified++;
+    }
+    const byFeature = [...byFeatureMap.values()].sort((a, b) => byCodeUnit(a.feature, b.feature));
+    return {
+      exit: 0,
+      json: {
+        mode: "design",
+        action: "classify-brief",
+        ok: true,
+        scope: feature,
+        all,
+        rubric,
+        conventions,
+        by_priority: byPriority,
+        by_feature: byFeature,
+      },
+    };
+  }
+
+  const matched = all ? scopedCases : scopedCases.filter((c) => c.priority === null);
+  const totalMatched = matched.length;
+  const pageCases = matched.slice(offset, offset + limit);
+  const hasMore = offset + pageCases.length < totalMatched;
+
+  /** @type {Map<string, ExtractedCaseProse>} */
+  const proseByCaseId = new Map();
+  for (const relPath of new Set(pageCases.map((c) => c.path))) {
+    try {
+      const content = deps.fs.readFile(join(ctx.root, ...relPath.split("/")), "utf8");
+      for (const [id, parsedCase] of extractCaseProseMap(relPath, content)) {
+        proseByCaseId.set(id, parsedCase);
+      }
+    } catch {
+      // Unreadable scenario files leave lead_summary empty; `loadWorkingGraph` reports unreadables.
+    }
+  }
+
+  /** @type {Set<string>} */
+  const referencedRuleIds = new Set();
+  const cases = pageCases.map((c) => {
+    const verifies = outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit);
+    for (const ruleId of verifies) referencedRuleIds.add(ruleId);
+    return {
+      id: c.id,
+      feature: c.feature,
+      path: c.path,
+      line: c.line,
+      title: c.title,
+      current_priority: c.priority,
+      verifies,
+      automates: [...c.automates].sort(byCodeUnit),
+      lead_summary: proseByCaseId.get(c.id)?.summary ?? "",
+    };
+  });
+
+  /** @type {Record<string, { feature: string, title: string, statement: string }>} */
+  const rulesById = {};
+  for (const ruleId of [...referencedRuleIds].sort(byCodeUnit)) {
+    const node = lookup(working.graph, ruleId);
+    if (node?.kind === "rule") {
+      rulesById[ruleId] = {
+        feature: node.feature,
+        title: node.title,
+        statement: node.statement,
+      };
+    }
+  }
+
+  return {
+    exit: 0,
+    json: {
+      mode: "design",
+      action: "classify-brief",
+      ok: true,
+      scope: feature,
+      all,
+      limit,
+      offset,
+      total_matched: totalMatched,
+      has_more: hasMore,
+      rubric,
+      conventions,
+      by_priority: byPriority,
+      rules_by_id: rulesById,
+      cases,
+    },
+  };
+}
+
+/**
+ * Validates and normalizes the JSON payload for `design classify-write --input <file>`.
+ * @param {unknown} payload
+ * @returns {{ ok: true, overwrite: boolean, updates: Array<{ id: string, priority: CasePriority }> } | { ok: false, refusal: DesignRefusal }}
+ */
+function normalizeClassifyPayload(payload) {
+  if (!isPlainObject(payload)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        hint: "`--input` JSON must be `{ overwrite?: boolean, updates: [{ id, priority }] }`.",
+      },
+    };
+  }
+  const unknownTop = Object.keys(payload).filter((k) => k !== "overwrite" && k !== "updates");
+  if (unknownTop.length > 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        fields: unknownTop,
+        hint: `Unexpected top-level key(s) in \`classify-write\` payload: ${unknownTop.join(", ")}.`,
+      },
+    };
+  }
+  if (payload.overwrite !== undefined && typeof payload.overwrite !== "boolean") {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        field: "overwrite",
+        hint: "`overwrite` must be a boolean when provided.",
+      },
+    };
+  }
+  if (!Array.isArray(payload.updates) || payload.updates.length === 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        field: "updates",
+        hint: "`updates` must be a non-empty array of `{ id, priority }` objects.",
+      },
+    };
+  }
+
+  /** @type {Set<string>} */
+  const seenIds = new Set();
+  /** @type {Array<{ id: string, priority: CasePriority }>} */
+  const updates = [];
+
+  for (let i = 0; i < payload.updates.length; i++) {
+    const entry = payload.updates[i];
+    if (!isPlainObject(entry)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: `updates[${i}]`,
+          hint: `\`updates[${i}]\` must be an object \`{ id, priority }\`.`,
+        },
+      };
+    }
+    const unknownItem = Object.keys(entry).filter((k) => k !== "id" && k !== "priority");
+    if (unknownItem.length > 0) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: `updates[${i}]`,
+          hint: `Unexpected key(s) in \`updates[${i}]\`: ${unknownItem.join(", ")}.`,
+        },
+      };
+    }
+    if (typeof entry.id !== "string" || !CASE_ID.test(entry.id)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: `updates[${i}].id`,
+          hint: `Invalid Test Case ID \`${String(entry.id)}\`; expected \`tc_<8>\`.`,
+        },
+      };
+    }
+    if (seenIds.has(entry.id)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          case_id: entry.id,
+          hint: `Duplicate Test Case ID \`${entry.id}\` in \`updates\`.`,
+        },
+      };
+    }
+    seenIds.add(entry.id);
+    if (
+      typeof entry.priority !== "string" ||
+      !CASE_PRIORITY_VALUES.includes(/** @type {CasePriority} */ (entry.priority))
+    ) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: `updates[${i}].priority`,
+          case_id: entry.id,
+          hint: `Invalid priority \`${String(entry.priority)}\` for \`${entry.id}\`; expected P0, P1, P2, or P3.`,
+        },
+      };
+    }
+    updates.push({
+      id: entry.id,
+      priority: /** @type {CasePriority} */ (entry.priority),
+    });
+  }
+
+  return { ok: true, overwrite: payload.overwrite === true, updates };
+}
+
+/**
+ * Finds line index ranges `[start, end)` for every valid `### tc_<8>` block in normalized scenario
+ * lines, matching `parseFile` / `extractRawCaseBlocks` fence and heading boundaries.
+ * @param {string} normalized
+ * @returns {Map<string, { start: number, end: number }>}
+ */
+function findCaseBlockRanges(normalized) {
+  const lines = normalized.split("\n");
+  const split = splitFile(normalized);
+  const fences = split.elements.filter((el) => el.kind === "fence");
+  const bodyFrom = split.frontmatter ? split.frontmatter.endLine : 0;
+  const isFenced = (/** @type {number} */ idx) => fences.some((f) => idx >= f.line - 1 && idx <= f.endLine - 1);
+  const starts = split.elements
+    .filter((el) => el.kind === "heading" && el.level === 3 && CASE_HEADING.test(lines[el.line - 1]))
+    .map((el) => el.line - 1);
+  /** @type {number[]} */
+  const stops = [];
+  if (!(lines[0] === "---" && split.frontmatter === null)) {
+    for (let i = bodyFrom; i < lines.length; i++) {
+      if (!isFenced(i) && CASE_SECTION_BOUNDARY.test(lines[i])) stops.push(i);
+    }
+  }
+  /** @type {Map<string, { start: number, end: number }>} */
+  const ranges = new Map();
+  for (let n = 0; n < starts.length; n++) {
+    const start = starts[n];
+    const nextStart = n + 1 < starts.length ? starts[n + 1] : lines.length;
+    const nextStop = stops.find((s) => s > start) ?? lines.length;
+    const end = Math.min(nextStart, nextStop);
+    const heading = (/** @type {RegExpMatchArray} */ (lines[start].match(CASE_HEADING)))[1].trim();
+    const id = heading.split(/\s+/)[0] ?? "";
+    if (!CASE_ID.test(id) || ranges.has(id)) continue;
+    ranges.set(id, { start, end });
+  }
+  return ranges;
+}
+
+/**
+ * Applies a priority update in-place at line 1 inside the leading `yaml` fence of a `### tc_<8>`
+ * raw block after stripping any pre-existing `priority:` lines.
+ * @param {string} beforeBlock
+ * @param {CasePriority} priority
+ * @returns {string | null}
+ */
+function rewriteCaseBlockPriority(beforeBlock, priority) {
+  const stripped = stripCaseYamlKeys(beforeBlock, ["priority"]);
+  const blockLines = stripped.split("\n");
+  let idx = 1;
+  while (idx < blockLines.length && blockLines[idx].trim() === "") idx++;
+  if (idx >= blockLines.length || !/^```yaml\s*$/.test(blockLines[idx])) {
+    return null;
+  }
+  const open = idx;
+  let close = open + 1;
+  while (close < blockLines.length && !/^```\s*$/.test(blockLines[close])) close++;
+  if (close >= blockLines.length) {
+    return null;
+  }
+  const afterLines = [
+    ...blockLines.slice(0, open + 1),
+    `priority: ${priority}`,
+    ...blockLines.slice(open + 1),
+  ];
+  const afterBlock = afterLines.join("\n");
+  if (stripCaseYamlKeys(beforeBlock, ["priority"]) !== stripCaseYamlKeys(afterBlock, ["priority"])) {
+    return null;
+  }
+  return afterBlock;
+}
+
+/**
+ * Executes `qa.mjs design classify-write --input <file>`.
+ * @param {DesignDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runClassifyWrite(deps, ctx) {
+  const inputOption = ctx.options.input;
+  if (typeof inputOption !== "string" || inputOption.trim() === "") {
+    throw usageError("`--input <file>` is required and must be a non-empty file path.", {
+      mode: "design",
+      action: "classify-write",
+    });
+  }
+
+  /** @type {unknown} */
+  let payload;
+  try {
+    payload = JSON.parse(ctx.readInput());
+  } catch (error) {
+    if (isUsageError(error)) throw error;
+    return refuse({
+      code: "design_invalid_payload",
+      hint: "`--input` file must contain valid JSON `{ overwrite?: boolean, updates: [{ id, priority }] }`.",
+    });
+  }
+
+  const normalized = normalizeClassifyPayload(payload);
+  if (!normalized.ok) return refuse(normalized.refusal);
+
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return refuse(working.refusal);
+
+  const writeVer = requireWriteSchemaVersion(working.project);
+  if (!writeVer.ok) return refuse(writeVer.refusal);
+
+  /** @type {string[]} */
+  const missingIds = [];
+  /** @type {string[]} */
+  const classifiedIds = [];
+  /** @type {Map<string, Array<{ id: string, priority: CasePriority }>>} */
+  const updatesByPath = new Map();
+
+  for (const update of normalized.updates) {
+    const node = lookup(working.graph, update.id);
+    if (!node || node.kind !== "case") {
+      missingIds.push(update.id);
+      continue;
+    }
+    if (node.priority !== null && !normalized.overwrite) {
+      classifiedIds.push(update.id);
+    }
+    const list = updatesByPath.get(node.path) ?? [];
+    list.push(update);
+    updatesByPath.set(node.path, list);
+  }
+
+  if (missingIds.length > 0) {
+    const sorted = [...missingIds].sort(byCodeUnit);
+    return refuse({
+      code: "case_not_found",
+      case_ids: sorted,
+      hint: `Test Case ID(s) not found in the working graph: ${sorted.join(", ")}.`,
+    });
+  }
+
+  if (classifiedIds.length > 0) {
+    const sorted = [...classifiedIds].sort(byCodeUnit);
+    return refuse({
+      code: "design_invalid_payload",
+      case_ids: sorted,
+      hint: `Test Case(s) ${sorted.join(", ")} already have a \`priority\`. Confirm via HITL review and pass \`"overwrite": true\` in the payload to update them.`,
+    });
+  }
+
+  /** @type {DesignWriteEntry[]} */
+  const writes = [];
+  /** @type {Fragment[]} */
+  const nextFragments = [];
+  /** @type {string[]} */
+  const updatedIds = [];
+
+  for (const relPath of [...updatesByPath.keys()].sort(byCodeUnit)) {
+    const absPath = join(ctx.root, ...relPath.split("/"));
+    /** @type {string} */
+    let rawContent;
+    try {
+      rawContent = deps.fs.readFile(absPath, "utf8");
+    } catch {
+      return refuse({
+        code: "write_failed",
+        path: relPath,
+        hint: `Could not read scenario file \`${relPath}\`.`,
+      });
+    }
+
+    const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
+    const normalizedText = normalizeText(rawContent);
+    const lines = normalizedText.split("\n");
+    const ranges = findCaseBlockRanges(normalizedText);
+    const fileUpdates = /** @type {Array<{ id: string, priority: CasePriority }>} */ (updatesByPath.get(relPath));
+
+    /** @type {Array<{ id: string, priority: CasePriority, start: number, end: number }>} */
+    const resolved = [];
+    for (const u of fileUpdates) {
+      const range = ranges.get(u.id);
+      if (!range) {
+        return refuse({
+          code: "case_not_found",
+          case_ids: [u.id],
+          path: relPath,
+          hint: `Could not locate \`### ${u.id}\` block in \`${relPath}\`.`,
+        });
+      }
+      resolved.push({ ...u, ...range });
+    }
+    resolved.sort((a, b) => b.start - a.start);
+
+    for (const item of resolved) {
+      const rawSlice = lines.slice(item.start, item.end).join("\n");
+      const beforeBlock = rawSlice.replace(/\n+$/, "");
+      const trailingNewlines = rawSlice.slice(beforeBlock.length);
+      const afterBlock = rewriteCaseBlockPriority(beforeBlock, item.priority);
+      if (afterBlock === null) {
+        return refuse({
+          code: "design_invalid_payload",
+          case_id: item.id,
+          path: relPath,
+          hint: `Test Case \`${item.id}\` in \`${relPath}\` is missing a closed leading \`yaml\` metadata fence.`,
+        });
+      }
+      const replacementLines = (afterBlock + trailingNewlines).split("\n");
+      lines.splice(item.start, item.end - item.start, ...replacementLines);
+      updatedIds.push(item.id);
+    }
+
+    const nextNormalized = lines.join("\n");
+    const nextContent = eol === "\r\n" ? nextNormalized.replace(/\n/g, "\r\n") : nextNormalized;
+    writes.push({ path: relPath, content: nextContent });
+    nextFragments.push(parseFile(relPath, nextContent));
+  }
+
+  const modifiedPaths = new Set(writes.map((w) => w.path));
+  const lintRes = lintModifiedFeatures(deps.fs, ctx.root, working, modifiedPaths, nextFragments);
+  if (!lintRes.ok) return refuse(lintRes.refusal);
+  if (lintRes.blocking.length > 0) {
+    return refuse({
+      code: "design_lint_failed",
+      diagnostics: lintRes.blocking.map((d) => ({
+        ...d,
+        hint: LINT_CODES[d.code]?.hint ?? "Fix design lint errors before writing.",
+      })),
+      hint: LINT_CODES[lintRes.blocking[0].code]?.hint ?? "Fix design lint errors before writing.",
+    });
+  }
+
+  const writeRes = deps.fs.writeQa({ root: ctx.root, writes });
+  if (!writeRes.ok) return refuse(mapWriteRefusal(writeRes.refusal));
+
+  const sortedUpdatedIds = [...updatedIds].sort(byCodeUnit);
+  return {
+    exit: 0,
+    json: {
+      mode: "design",
+      action: "classify-write",
+      ok: true,
+      updated_count: sortedUpdatedIds.length,
+      updated_ids: sortedUpdatedIds,
+      written: writeRes.written,
+    },
+  };
+}
+
+/**
+ * The `design` mode for `qa.mjs` (`brief <feature>`, `write --input <file>`, `classify-brief`, `classify-write`).
  * @param {DesignDeps} [deps]
  * @returns {V2Mode}
  */
 export function designMode(deps = DESIGN_DEFAULT_DEPS) {
   return {
-    usage: "design <brief <feature> | write --input <file>>",
+    usage: "design <brief <feature> | write --input <file> | classify-brief [<feature>] [--all] [--summary-only] [--limit <n>] [--offset <m>] | classify-write --input <file>>",
     actions: {
       brief: {
         usage: "design brief <feature>",
@@ -626,6 +1285,18 @@ export function designMode(deps = DESIGN_DEFAULT_DEPS) {
         options: { input: "value" },
         positionals: { min: 0, max: 0 },
         run: (_args, ctx) => runWrite(deps, ctx),
+      },
+      "classify-brief": {
+        usage: "design classify-brief [<feature>] [--all] [--summary-only] [--limit <n>] [--offset <m>]",
+        options: { all: "flag", "summary-only": "flag", limit: "value", offset: "value" },
+        positionals: { min: 0, max: 1 },
+        run: (args, ctx) => runClassifyBrief(deps, args, ctx),
+      },
+      "classify-write": {
+        usage: "design classify-write --input <file>",
+        options: { input: "value" },
+        positionals: { min: 0, max: 0 },
+        run: (_args, ctx) => runClassifyWrite(deps, ctx),
       },
     },
   };

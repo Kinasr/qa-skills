@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 `/qa-publish [<feature>]`
 
-Publish new or modified v2 **Test Cases** (tracked via `automates:`-invariant `published_digest` in `.qa/tracker/<feature>.json`) and unpublished **Bug drafts** (`.qa/bugs/<bg_8>.md`) to the configured external tracker behind an explicit in-chat approval summary.
+Publish new or modified v2 **Test Cases** (tracked via `automates:`- and `priority:`-invariant `published_digest` in `.qa/tracker/<feature>.json`) and unpublished **Bug drafts** (`.qa/bugs/<bg_8>.md`) to the configured external tracker behind an explicit in-chat approval summary.
 
 ## Invariants
 

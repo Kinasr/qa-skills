@@ -18,7 +18,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve, win32 } from "node:path";
+import { isAbsolute, join, resolve, win32 } from "node:path";
 import { isValidFeatureSlug, isValidHardenedId } from "./id-rules.mjs";
 
 /** @typedef {"audit" | "plan" | "show" | "next"} SnapshotPageKind */
@@ -78,7 +78,21 @@ import { isValidFeatureSlug, isValidHardenedId } from "./id-rules.mjs";
  */
 
 /**
- * Result returned by `writeHtmlSnapshot`.
+ * Input parameters for `writeTaskPlanTempFile`.
+ * @typedef {{
+ *   qaRoot: string,
+ *   taskId: string,
+ *   depth?: string,
+ *   scopeKey?: string,
+ *   content: string,
+ *   env?: NodeJS.ProcessEnv,
+ *   fs?: HtmlSnapshotFs,
+ *   platform?: NodeJS.Platform,
+ * }} WriteTaskPlanTempInput
+ */
+
+/**
+ * Result returned by `writeHtmlSnapshot` and `writeTaskPlanTempFile`.
  * @typedef {{ ok: true, path: string } | { ok: false, refusal: HtmlSnapshotRefusal }} WriteHtmlSnapshotResult
  */
 
@@ -144,6 +158,39 @@ function resolveWin32TempRoot(env) {
 }
 
 /**
+ * Resolves the temporary root directory on POSIX from `TMPDIR` (trimmed, non-empty, absolute)
+ * with fallback to `os.tmpdir()`.
+ * @param {NodeJS.ProcessEnv} env
+ * @returns {string}
+ */
+function resolvePosixTempRoot(env) {
+  const raw = env.TMPDIR;
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed.length > 0 && isAbsolute(trimmed)) {
+      return trimmed;
+    }
+  }
+  return tmpdir();
+}
+
+/**
+ * Resolves the deterministic, collision-resistant task plan filename:
+ * `<rootHash8>-<safeSlug>-<keyHash8>.md`.
+ * @param {string} qaRoot
+ * @param {string} taskId
+ * @param {string} [depth]
+ * @param {string} [scopeKey]
+ * @returns {string}
+ */
+export function buildTaskPlanFileName(qaRoot, taskId, depth = "full", scopeKey = "all") {
+  const rootHash8 = createHash("sha256").update(resolve(qaRoot)).digest("hex").slice(0, 8);
+  const safeSlug = taskId.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").slice(0, 24);
+  const keyHash8 = createHash("sha256").update(`${depth}\u0000${scopeKey}\u0000${taskId}`).digest("hex").slice(0, 8);
+  return `${rootHash8}-${safeSlug}-${keyHash8}.md`;
+}
+
+/**
  * Computes the deterministic, collision-resistant snapshot filename:
  * `<page>-<rootHash8>-<safeSlug>-<keyHash8>.html`.
  * @param {string} qaRoot
@@ -171,6 +218,208 @@ function errorCodeOf(error) {
     return error.code;
   }
   return undefined;
+}
+
+/**
+ * Resolves `HtmlSnapshotFs` methods with `node:fs` defaults.
+ * @param {HtmlSnapshotFs} fs
+ */
+function resolveSnapshotFs(fs) {
+  return {
+    lstat: fs.lstatSync ?? lstatSync,
+    mkdir: fs.mkdirSync ?? mkdirSync,
+    chmod: fs.chmodSync ?? chmodSync,
+    open: fs.openSync ?? openSync,
+    fstat: fs.fstatSync ?? fstatSync,
+    fchmod: fs.fchmodSync ?? fchmodSync,
+    ftruncate: fs.ftruncateSync ?? ftruncateSync,
+    write: fs.writeFileSync ?? writeFileSync,
+    close: fs.closeSync ?? closeSync,
+    rename: fs.renameSync ?? renameSync,
+    rm: fs.rmSync ?? rmSync,
+  };
+}
+
+/**
+ * Ensures one private `$TMPDIR/qa-skills/` directory (or child) exists without following symlinks
+ * or accepting another user's directory.
+ * @param {string} dir
+ * @param {ReturnType<typeof resolveSnapshotFs>} fsOps
+ * @param {NodeJS.Platform} platform
+ * @returns {{ ok: true } | { ok: false, refusal: HtmlSnapshotRefusal }}
+ */
+function ensurePrivateTempDir(dir, fsOps, platform) {
+  /** @type {SnapshotStat | undefined} */
+  let existingDir;
+  try {
+    existingDir = fsOps.lstat(dir, { throwIfNoEntry: false });
+  } catch (error) {
+    const code = errorCodeOf(error);
+    const set = platform === "win32" ? WIN32_REFUSAL_CODES : POSIX_REFUSAL_CODES;
+    if (code && set.has(code)) {
+      return refuseSnapshot(`Refusing to inspect snapshot directory \`${dir}\`: ${code}.`, { path: dir, os_error: code });
+    }
+    throw error;
+  }
+
+  if (existingDir) {
+    if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
+      const target_kind = existingDir.isSymbolicLink() ? "symlink" : "not_directory";
+      return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: expected a real directory, found ${target_kind}.`, {
+        path: dir,
+        target_kind,
+      });
+    }
+    if (
+      platform !== "win32" &&
+      typeof process.getuid === "function" &&
+      existingDir.uid !== undefined &&
+      existingDir.uid !== process.getuid()
+    ) {
+      return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: directory is owned by another user.`, {
+        path: dir,
+        cause: "owner_mismatch",
+      });
+    }
+  }
+
+  if (platform === "win32") {
+    try {
+      fsOps.mkdir(dir, { recursive: true });
+      return { ok: true };
+    } catch (error) {
+      const code = errorCodeOf(error);
+      if (code && WIN32_REFUSAL_CODES.has(code)) {
+        return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: ${code}.`, { path: dir, os_error: code });
+      }
+      throw error;
+    }
+  }
+
+  try {
+    if (!existingDir) fsOps.mkdir(dir, { recursive: true, mode: 0o700 });
+    fsOps.chmod(dir, 0o700);
+    return { ok: true };
+  } catch (error) {
+    const code = errorCodeOf(error);
+    if (code && POSIX_REFUSAL_CODES.has(code)) {
+      return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: ${code}.`, { path: dir, os_error: code });
+    }
+    throw error;
+  }
+}
+
+/**
+ * Shared OS-hardened writer for `$TMPDIR/qa-skills/` temp files (HTML snapshots and task-plan files).
+ * @param {{
+ *   dirs: readonly string[],
+ *   fileName: string,
+ *   content: string,
+ *   fs: HtmlSnapshotFs,
+ *   platform: NodeJS.Platform,
+ * }} input
+ * @returns {WriteHtmlSnapshotResult}
+ */
+function writePrivateTempFile({ dirs, fileName, content, fs, platform }) {
+  const fsOps = resolveSnapshotFs(fs);
+  for (const dir of dirs) {
+    const dirRes = ensurePrivateTempDir(dir, fsOps, platform);
+    if (!dirRes.ok) return dirRes;
+  }
+
+  const targetDir = dirs[dirs.length - 1];
+  const filePath = platform === "win32" ? win32.join(targetDir, fileName) : join(targetDir, fileName);
+
+  if (platform === "win32") {
+    try {
+      const existingTarget = fsOps.lstat(filePath, { throwIfNoEntry: false });
+      if (existingTarget && (existingTarget.isSymbolicLink() || existingTarget.isDirectory())) {
+        const target_kind = existingTarget.isSymbolicLink() ? "symlink" : "directory";
+        return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: target is a ${target_kind}.`, {
+          path: filePath,
+          target_kind,
+        });
+      }
+    } catch (error) {
+      const code = errorCodeOf(error);
+      if (code && WIN32_REFUSAL_CODES.has(code)) {
+        return refuseSnapshot(`Refusing to write snapshot \`${filePath}\`: ${code}.`, { path: filePath, os_error: code });
+      }
+      throw error;
+    }
+
+    const tmpPath = win32.join(targetDir, `.${fileName}.${randomUUID()}.tmp`);
+    try {
+      fsOps.write(tmpPath, content, { encoding: "utf8" });
+      fsOps.rename(tmpPath, filePath);
+      return { ok: true, path: filePath };
+    } catch (error) {
+      const code = errorCodeOf(error);
+      if (code && WIN32_REFUSAL_CODES.has(code)) {
+        const message = error instanceof Error ? error.message : String(error);
+        return refuseSnapshot(`Refusing to write snapshot \`${filePath}\`: ${message}`, {
+          path: filePath,
+          os_error: code,
+        });
+      }
+      throw error;
+    } finally {
+      try {
+        fsOps.rm(tmpPath, { force: true });
+      } catch {
+        // Best-effort temp cleanup.
+      }
+    }
+  }
+
+  /** @type {number} */
+  let fd;
+  try {
+    fd = fsOps.open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+  } catch (error) {
+    const code = errorCodeOf(error);
+    if (code && POSIX_REFUSAL_CODES.has(code)) {
+      return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: ${code}.`, {
+        path: filePath,
+        os_error: code,
+        ...(code === "ELOOP" && { target_kind: "symlink" }),
+      });
+    }
+    throw error;
+  }
+
+  try {
+    const st = fsOps.fstat(fd);
+    if (!st.isFile()) {
+      return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: target is not a regular file.`, {
+        path: filePath,
+        target_kind: "not_regular_file",
+      });
+    }
+    if (typeof process.getuid === "function" && st.uid !== undefined && st.uid !== process.getuid()) {
+      return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: file is owned by another user.`, {
+        path: filePath,
+        cause: "owner_mismatch",
+        target_kind: "file",
+      });
+    }
+    fsOps.fchmod(fd, 0o600);
+    fsOps.ftruncate(fd, 0);
+    fsOps.write(fd, content, { encoding: "utf8" });
+    return { ok: true, path: filePath };
+  } catch (error) {
+    const code = errorCodeOf(error);
+    if (code && POSIX_REFUSAL_CODES.has(code)) {
+      return refuseSnapshot(`Refusing to write snapshot \`${filePath}\`: ${code}.`, {
+        path: filePath,
+        os_error: code,
+        ...(code === "EPERM" && { cause: "owner_mismatch", target_kind: "file" }),
+      });
+    }
+    throw error;
+  } finally {
+    fsOps.close(fd);
+  }
 }
 
 /**
@@ -214,158 +463,52 @@ export function writeHtmlSnapshot({
     return refuseSnapshot("Snapshot `html` payload must be a string.");
   }
 
-  const lstat = fs.lstatSync ?? lstatSync;
-  const mkdir = fs.mkdirSync ?? mkdirSync;
-  const chmod = fs.chmodSync ?? chmodSync;
-  const open = fs.openSync ?? openSync;
-  const fstat = fs.fstatSync ?? fstatSync;
-  const fchmod = fs.fchmodSync ?? fchmodSync;
-  const ftruncate = fs.ftruncateSync ?? ftruncateSync;
-  const write = fs.writeFileSync ?? writeFileSync;
-  const close = fs.closeSync ?? closeSync;
-  const rename = fs.renameSync ?? renameSync;
-  const rm = fs.rmSync ?? rmSync;
-
   const fileName = buildSnapshotFileName(qaRoot, page, key, effectiveScopeKey);
   const dir = platform === "win32"
     ? win32.join(resolveWin32TempRoot(env), "qa-skills")
     : join(tmpdir(), "qa-skills");
-  const filePath = platform === "win32" ? win32.join(dir, fileName) : join(dir, fileName);
 
-  /** @type {SnapshotStat | undefined} */
-  let existingDir;
-  try {
-    existingDir = lstat(dir, { throwIfNoEntry: false });
-  } catch (error) {
-    const code = errorCodeOf(error);
-    const set = platform === "win32" ? WIN32_REFUSAL_CODES : POSIX_REFUSAL_CODES;
-    if (code && set.has(code)) {
-      return refuseSnapshot(`Refusing to inspect snapshot directory \`${dir}\`: ${code}.`, { path: dir, os_error: code });
-    }
-    throw error;
+  return writePrivateTempFile({ dirs: [dir], fileName, content: html, fs, platform });
+}
+
+/**
+ * Writes a private Task Execution Plan Markdown file under `$TMPDIR/qa-skills/task-plans/`.
+ * @param {WriteTaskPlanTempInput} input
+ * @returns {WriteHtmlSnapshotResult}
+ */
+export function writeTaskPlanTempFile({
+  qaRoot,
+  taskId,
+  depth = "full",
+  scopeKey = "all",
+  content,
+  env = process.env,
+  fs = DEFAULT_SNAPSHOT_FS,
+  platform = process.platform,
+}) {
+  if (typeof qaRoot !== "string" || qaRoot.trim().length === 0) {
+    return refuseSnapshot("Task plan temp write requires a non-empty `.qa/` root path.");
+  }
+  if (!isValidHardenedId(taskId)) {
+    return refuseSnapshot(`Invalid task plan task ID \`${String(taskId)}\`.`, { task_id: taskId });
+  }
+  if (typeof depth !== "string" || depth.trim().length === 0 || depth.includes("\0")) {
+    return refuseSnapshot("Task plan `depth` must be a non-empty string.", { depth });
+  }
+  if (typeof scopeKey !== "string" || scopeKey.length === 0 || scopeKey.includes("\0")) {
+    return refuseSnapshot("Task plan `scopeKey` must be a non-empty string.", { scope_key: scopeKey });
+  }
+  if (typeof content !== "string") {
+    return refuseSnapshot("Task plan `content` payload must be a string.");
   }
 
-  if (existingDir) {
-    if (existingDir.isSymbolicLink() || !existingDir.isDirectory()) {
-      const target_kind = existingDir.isSymbolicLink() ? "symlink" : "not_directory";
-      return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: expected a real directory, found ${target_kind}.`, {
-        path: dir,
-        target_kind,
-      });
-    }
-    if (
-      platform !== "win32" &&
-      typeof process.getuid === "function" &&
-      existingDir.uid !== undefined &&
-      existingDir.uid !== process.getuid()
-    ) {
-      return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: directory is owned by another user.`, {
-        path: dir,
-        cause: "owner_mismatch",
-      });
-    }
-  }
+  const fileName = buildTaskPlanFileName(qaRoot, taskId, depth, scopeKey);
+  const baseDir = platform === "win32"
+    ? win32.join(resolveWin32TempRoot(env), "qa-skills")
+    : join(resolvePosixTempRoot(env), "qa-skills");
+  const subDir = platform === "win32"
+    ? win32.join(baseDir, "task-plans")
+    : join(baseDir, "task-plans");
 
-  if (platform === "win32") {
-    try {
-      mkdir(dir, { recursive: true });
-      const existingTarget = lstat(filePath, { throwIfNoEntry: false });
-      if (existingTarget && (existingTarget.isSymbolicLink() || existingTarget.isDirectory())) {
-        const target_kind = existingTarget.isSymbolicLink() ? "symlink" : "directory";
-        return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: target is a ${target_kind}.`, {
-          path: filePath,
-          target_kind,
-        });
-      }
-    } catch (error) {
-      const code = errorCodeOf(error);
-      if (code && WIN32_REFUSAL_CODES.has(code)) {
-        return refuseSnapshot(`Refusing to write snapshot \`${filePath}\`: ${code}.`, { path: filePath, os_error: code });
-      }
-      throw error;
-    }
-
-    const tmpPath = win32.join(dir, `.${fileName}.${randomUUID()}.tmp`);
-    try {
-      write(tmpPath, html, { encoding: "utf8" });
-      rename(tmpPath, filePath);
-      return { ok: true, path: filePath };
-    } catch (error) {
-      const code = errorCodeOf(error);
-      if (code && WIN32_REFUSAL_CODES.has(code)) {
-        const message = error instanceof Error ? error.message : String(error);
-        return refuseSnapshot(`Refusing to write snapshot \`${filePath}\`: ${message}`, {
-          path: filePath,
-          os_error: code,
-        });
-      }
-      throw error;
-    } finally {
-      try {
-        rm(tmpPath, { force: true });
-      } catch {
-        // Best-effort temp cleanup.
-      }
-    }
-  }
-
-  try {
-    if (!existingDir) mkdir(dir, { recursive: true, mode: 0o700 });
-    chmod(dir, 0o700);
-  } catch (error) {
-    const code = errorCodeOf(error);
-    if (code && POSIX_REFUSAL_CODES.has(code)) {
-      return refuseSnapshot(`Refusing snapshot directory \`${dir}\`: ${code}.`, { path: dir, os_error: code });
-    }
-    throw error;
-  }
-
-  /** @type {number} */
-  let fd;
-  try {
-    fd = open(filePath, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
-  } catch (error) {
-    const code = errorCodeOf(error);
-    if (code && POSIX_REFUSAL_CODES.has(code)) {
-      return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: ${code}.`, {
-        path: filePath,
-        os_error: code,
-        ...(code === "ELOOP" && { target_kind: "symlink" }),
-      });
-    }
-    throw error;
-  }
-
-  try {
-    const st = fstat(fd);
-    if (!st.isFile()) {
-      return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: target is not a regular file.`, {
-        path: filePath,
-        target_kind: "not_regular_file",
-      });
-    }
-    if (typeof process.getuid === "function" && st.uid !== undefined && st.uid !== process.getuid()) {
-      return refuseSnapshot(`Refusing snapshot target \`${filePath}\`: file is owned by another user.`, {
-        path: filePath,
-        cause: "owner_mismatch",
-        target_kind: "file",
-      });
-    }
-    fchmod(fd, 0o600);
-    ftruncate(fd, 0);
-    write(fd, html, { encoding: "utf8" });
-    return { ok: true, path: filePath };
-  } catch (error) {
-    const code = errorCodeOf(error);
-    if (code && POSIX_REFUSAL_CODES.has(code)) {
-      return refuseSnapshot(`Refusing to write snapshot \`${filePath}\`: ${code}.`, {
-        path: filePath,
-        os_error: code,
-        ...(code === "EPERM" && { cause: "owner_mismatch", target_kind: "file" }),
-      });
-    }
-    throw error;
-  } finally {
-    close(fd);
-  }
+  return writePrivateTempFile({ dirs: [baseDir, subDir], fileName, content, fs, platform });
 }

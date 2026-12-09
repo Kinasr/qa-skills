@@ -46,13 +46,18 @@ internal refusal codes, and stop.
 Follow [the audit format contract](../references/audit-format.md) and
 [the code audit procedure](../references/audit-code.md):
 
-1. Determine the diff scope: default to `merge-base(<default>, HEAD)..working-tree` (including
+1. Read `.qa/conventions.md` (`## General` and `## Audit`) directly if present, and apply it to audit
+   workflow, scope focus, finding-priority rubric (`P0`–`P3` criteria in `## Audit`, otherwise the
+   built-in rubric in the audit format contract), and phrasing only. It never overrides Invariants, the 4-Tier Source
+   Authority Ladder, or committed `.qa/features/` Rules.
+2. Determine the diff scope: default to `merge-base(<default>, HEAD)..working-tree` (including
    staged, unstaged, and untracked non-ignored files outside `.qa/`), or apply `--committed-only`
    or `--base <ref>` / `--head <ref>` if requested. If the diff is empty, ask the engineer for a
    ref or PR instead of reporting zero findings.
-2. Query `.qa/features/` with `graph search`, `show <feature>`, `graph lookup <rule-or-case-id>`, and `audit deferred`, and inspect
+3. Query `.qa/features/` with `graph search`, `show <feature>`, `graph lookup <rule-or-case-id>`, and `audit deferred`, and inspect
    referenced dependencies 1-hop deep before raising findings.
-3. Print the mandatory scope banner (confirming whether local uncommitted edits are included and
+4. Print the mandatory scope banner (confirming whether local uncommitted edits are included and
    noting `--committed-only`), followed by structured `C-xx`, `G-xx`, `W-xx` (`[open]`,
-   `[resolved:promote-to-rule]`, `[resolved:defect]`, `[resolved:test-hint]`), and `Q-xx` findings
-   in chat only.
+   `[resolved:promote-to-rule]`, `[resolved:defect]`, `[resolved:defect-fixed]`,
+   `[resolved:test-hint]`), and `Q-xx` findings, each with a `P0`–`P3` priority, followed by any
+   Verified behaviors (`V-xx` as `[pending-rule]` or `[matches:...]`) in chat only.

@@ -1,7 +1,7 @@
 // @ts-check
 // Single-writer `audit` mode engine for `qa.mjs` (Wave 3a/3b): implements `init`, `check`, `digest`,
 // `reconcile`, `settle`, `deferred`, and `view` over `.qa/audits/<TASK-ID>.md`, `.qa/audits/archive/`,
-// and `.qa/features/*.md`.
+// and `.qa/features/<feature>/*.md`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { scrubText } from "../credentials.mjs";
@@ -10,19 +10,44 @@ import { repositoryOf, resolveCommit, runGit } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { computeAuditDigests } from "./audit-digest.mjs";
-import { deriveOpenRisks, nextFindingId, normalizeTouchedCodePath, parseAudit, renderAudit } from "./audit-parse.mjs";
+import {
+  deriveImpactSummary,
+  deriveOpenRisks,
+  findDisallowedImpactLeadingBracket,
+  nextFindingId,
+  nextImpactId,
+  nextVerifiedId,
+  normalizeTouchedCodePath,
+  parseAudit,
+  renderAudit,
+  scrubAuditDoc,
+} from "./audit-parse.mjs";
 import {
   AUDIT_REFUSAL_CODES,
   FINDING_ID,
   FINDING_LABELS,
+  FINDING_PRIORITIES,
+  IMPACT_ID,
+  IMPACT_TIERS,
+  VERIFIED_ID,
+  compareFindingsForDisplay,
+  derivePendingSettlements,
+  formatRuleToken,
   implicatesMatchesCase,
   isAuditPath,
   isFindingPrefix,
+  isValidFindingPriority,
   isValidFindingToken,
+  isValidImpactTarget,
+  isValidImpactTier,
   isValidImplicateTarget,
   isValidTaskId,
-  settledRuleId,
+  isValidVerifiedToken,
+  matchedRuleIds,
+  settledRuleIds,
 } from "./audit-schema.mjs";
+import { createScrubber } from "./codegen.mjs";
+import { readConventionsTopics } from "./design.mjs";
 import { collectUntouchedFragments, normalizeGraphChangeset } from "./feature.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
@@ -33,15 +58,18 @@ import { parseFile } from "./parse.mjs";
 import { validateRuleWrites } from "./rule-check.mjs";
 import { compareRules } from "./rule-compare.mjs";
 import { fileKind } from "./schema.mjs";
+import { makeScrubber, readProvenanceMeta } from "./show.mjs";
 import { renderAuditHtml } from "./view-html.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 export { AUDIT_REFUSAL_CODES };
 
+/** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { AuditDigestInputs, AuditDigestResult, DigestFailure } from "./audit-digest.mjs" */
-/** @import { AuditDoc, AuditFinding } from "./audit-parse.mjs" */
-/** @import { AuditRefusal, AuditStatus, FindingPrefix } from "./audit-schema.mjs" */
+/** @import { AuditDoc, AuditFinding, AuditImpactItem, AuditVerifiedItem } from "./audit-parse.mjs" */
+/** @import { AuditRefusal, AuditStatus, FindingPrefix, FindingPriority, ImpactTier } from "./audit-schema.mjs" */
+/** @import { ChangedRule } from "./rule-compare.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 
 /**
@@ -59,6 +87,7 @@ export { AUDIT_REFUSAL_CODES };
  * @typedef {{
  *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
  *   resolveCommit: (repoDir: string, ref: string) => string | null,
+ *   runGit: (dir: string, args: readonly string[]) => { status: number | null, stdout: string, stderr: string },
  *   computeAuditDigests: (repoDir: string | null | undefined, qaRoot: string | null | undefined, inputs?: AuditDigestInputs) => AuditDigestResult | DigestFailure,
  * }} AuditGitDeps
  */
@@ -77,6 +106,11 @@ export { AUDIT_REFUSAL_CODES };
  */
 
 /**
+ * Minimal read-only FS dependencies for loading an active audit document.
+ * @typedef {{ fs: Pick<AuditFsDeps, "exists" | "readFile" | "readdir"> }} AuditReadDeps
+ */
+
+/**
  * Injectable dependencies for `auditMode` (kept shallow to stay well within type-depth limits).
  * @typedef {{
  *   fs: AuditFsDeps,
@@ -89,6 +123,8 @@ export { AUDIT_REFUSAL_CODES };
 
 const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
 
+const AUDIT_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ (["general", "audit"]);
+
 /** @type {AuditDeps} */
 export const AUDIT_DEFAULT_DEPS = {
   fs: {
@@ -100,6 +136,7 @@ export const AUDIT_DEFAULT_DEPS = {
   git: {
     repositoryOf,
     resolveCommit,
+    runGit,
     computeAuditDigests,
   },
   now: () => new Date(),
@@ -174,7 +211,7 @@ function readInputJson(ctx, action, required) {
 
 /**
  * Reads and parses `.qa/audits/<TASK-ID>.md`, validating `taskId` and `doc.task_id`.
- * @param {AuditDeps} deps
+ * @param {AuditReadDeps} deps
  * @param {string} root
  * @param {string} taskId
  * @returns {{ ok: true, doc: AuditDoc, relPath: string } | { ok: false, refusal: AuditRefusal }}
@@ -286,7 +323,7 @@ function currentHeadSha(deps, root) {
 
 /**
  * Safely lists entries of `dirPath`, returning `[]` when missing or unreadable.
- * @param {AuditDeps} deps
+ * @param {AuditReadDeps} deps
  * @param {string} dirPath
  * @returns {Array<{ name: string, isFile(): boolean, isDirectory(): boolean }>}
  */
@@ -322,7 +359,7 @@ function findActiveAuditFile(deps, root, taskId) {
 /**
  * Scans `.qa/audits/archive/<release-id>/<TASK-ID>.md` filenames case-insensitively
  * (metadata-only, sorted by release ID).
- * @param {AuditDeps} deps
+ * @param {AuditReadDeps} deps
  * @param {string} root
  * @param {string} taskId
  * @returns {Array<{ releaseId: string, fileName: string, relPath: string, absPath: string }>}
@@ -378,6 +415,17 @@ function normalizeCodeTouchedList(items) {
     normalized.push(clean);
   }
   return { ok: true, items: uniqueOrder(normalized) };
+}
+
+/**
+ * Reads scrubbed `## General` and `## Audit` sections from `.qa/conventions.md` for the lens briefs.
+ * @param {AuditDeps} deps
+ * @param {string} root
+ * @returns {ConventionsSection[]}
+ */
+function readAuditConventions(deps, root) {
+  const { scrub } = createScrubber(deps.scrub, root);
+  return readConventionsTopics(deps, root, AUDIT_CONVENTIONS_TOPICS, scrub);
 }
 
 /**
@@ -469,19 +517,26 @@ function runInit(deps, [taskId], ctx) {
     decisions = res.items;
   }
 
-  const rendered = renderAudit({
-    task_id: taskId,
-    status: "open",
-    head_sha: headSha,
-    ticket_updated_at: ticketUpdatedAt,
-    features_touched: featuresTouched,
-    rules_touched: rulesTouched,
-    code_touched: codeTouched,
-    input_digests: [],
-    findings: [],
-    observed_facts: [],
-    decisions,
-  });
+  const scrub = makeScrubber(deps, ctx.root);
+  const rendered = renderAudit(
+    scrubAuditDoc(
+      {
+        task_id: taskId,
+        status: "open",
+        head_sha: headSha,
+        ticket_updated_at: ticketUpdatedAt,
+        features_touched: featuresTouched,
+        rules_touched: rulesTouched,
+        code_touched: codeTouched,
+        input_digests: [],
+        findings: [],
+        impacts: [],
+        observed_facts: [],
+        decisions,
+      },
+      scrub,
+    ),
+  );
   if (!rendered.ok) return refuse(rendered.refusal);
 
   const writeRes = deps.fs.writeQa({
@@ -505,6 +560,9 @@ function runInit(deps, [taskId], ctx) {
       code_touched: codeTouched,
       input_digests: [],
       open_risks: { total: 0, C: 0, G: 0, W: 0, Q: 0 },
+      impact_summary: deriveImpactSummary([]),
+      pending_settlements: [],
+      conventions: readAuditConventions(deps, ctx.root),
     },
   };
 }
@@ -526,22 +584,44 @@ function runCheck(deps, [taskId], ctx) {
 
   /** @type {string[]} */
   const missingRules = [];
-  for (const f of doc.findings) {
-    const ruleId = settledRuleId(f.status);
-    if (!ruleId) continue;
-    const node = lookup(working.graph, ruleId);
-    if (!node || node.kind !== "rule") {
+  /** @type {Array<{ id: string, section: "Findings" | "Verified", token_kind: "settled", rule_id: string, line: number }>} */
+  const missingRefs = [];
+  /** @param {string} id @param {"Findings" | "Verified"} section @param {string} status @param {number} line */
+  const checkSettled = (id, section, status, line) => {
+    for (const ruleId of settledRuleIds(status)) {
+      const node = lookup(working.graph, ruleId);
+      if (node && node.kind === "rule") continue;
       missingRules.push(ruleId);
+      missingRefs.push({ id, section, token_kind: "settled", rule_id: ruleId, line });
     }
-  }
+  };
+  for (const f of doc.findings) checkSettled(f.id, "Findings", f.status, f.line);
+  for (const v of doc.verified) checkSettled(v.id, "Verified", v.status, v.line);
   if (missingRules.length > 0) {
     return refuse({
       code: "settlement_rule_missing",
       task_id: doc.task_id,
       rule_id: missingRules[0],
       missing_rules: uniqueOrder(missingRules),
+      missing_rule_references: missingRefs,
       hint: `Settled Rule \`${missingRules[0]}\` does not exist in the working graph.`,
     });
+  }
+
+  /** @type {Array<{ id: string, rule_id: string, line: number }>} */
+  const missingMatched = [];
+  for (const v of doc.verified) {
+    for (const ruleId of matchedRuleIds(v.status)) {
+      const node = lookup(working.graph, ruleId);
+      if (!node || node.kind !== "rule") missingMatched.push({ id: v.id, rule_id: ruleId, line: v.line });
+    }
+  }
+
+  /** @type {{ P0: number, P1: number, P2: number, P3: number, unprioritized: number }} */
+  const priorityCounts = { P0: 0, P1: 0, P2: 0, P3: 0, unprioritized: 0 };
+  for (const f of doc.findings) {
+    if (f.priority === null) priorityCounts.unprioritized++;
+    else priorityCounts[f.priority]++;
   }
 
   return {
@@ -559,9 +639,17 @@ function runCheck(deps, [taskId], ctx) {
       code_touched: doc.code_touched,
       input_digests: doc.input_digests,
       open_risks: doc.open_risks,
+      impact_summary: doc.impact_summary,
+      verified: doc.verified,
       findings: doc.findings,
+      impacts: doc.impacts,
+      pending_settlements: derivePendingSettlements(doc.findings, doc.verified),
+      missing_matched_rules: missingMatched,
+      priority_order: [...doc.findings].sort(compareFindingsForDisplay).map((f) => f.id),
+      priority_counts: priorityCounts,
       observed_facts: doc.observed_facts,
       decisions: doc.decisions,
+      conventions: readAuditConventions(deps, ctx.root),
     },
   };
 }
@@ -699,10 +787,59 @@ function scrubObservedFacts(deps, root, rawFacts) {
 }
 
 /**
+ * Validates an optional `priority` on an `upsert_findings` entry.
+ * @param {unknown} raw
+ * @param {string} id
+ * @returns {{ ok: true, priority: FindingPriority | null | undefined } | { ok: false, refusal: AuditRefusal }}
+ */
+function validatePriorityInput(raw, id) {
+  if (raw === undefined || raw === null) return { ok: true, priority: raw };
+  if (!isValidFindingPriority(raw)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "audit_invalid_token",
+        id,
+        token: raw,
+        hint: `Priority \`${String(raw)}\` on \`${id}\` must be one of ${FINDING_PRIORITIES.join(", ")} or null.`,
+      },
+    };
+  }
+  return { ok: true, priority: raw };
+}
+
+/**
+ * Refuses a `[settled:...]` status supplied through `audit reconcile`; only `audit settle` writes it.
+ * @param {string} status
+ * @param {FindingPrefix} prefix
+ * @param {string | undefined} id
+ * @returns {{ ok: false, refusal: AuditRefusal } | null}
+ */
+function refuseIncomingSettled(status, prefix, id) {
+  if (settledRuleIds(status).length === 0) return null;
+  return {
+    ok: false,
+    refusal: {
+      code: "audit_invalid_token",
+      ...(id === undefined ? {} : { id }),
+      prefix,
+      token: status,
+      hint:
+        id === undefined
+          ? "`[settled:...]` is written only by `audit settle`, never by `audit reconcile`; create the finding unsettled and settle it with `audit settle`."
+          : "`[settled:...]` is written only by `audit settle`, never by `audit reconcile`; to edit summary, body, priority or implicates on a settled finding, omit `status`.",
+    },
+  };
+}
+
+/**
  * Validates and merges `upsert_findings` into an existing `AuditFinding[]` list.
+ * `status` is required on creation and optional on update; `priority` is preserved when omitted.
+ * A supplied `[settled:...]` status is refused (only `audit settle` writes it), and so is any supplied
+ * `status` on an already settled finding (its status is immutable; omit `status` to edit other fields).
  * @param {readonly AuditFinding[]} existingFindings
  * @param {unknown} rawUpserts
- * @returns {{ ok: true, findings: AuditFinding[], added: string[], updated: string[], hasNewPromoteToRule: boolean } | { ok: false, refusal: AuditRefusal }}
+ * @returns {{ ok: true, findings: AuditFinding[], added: string[], updated: string[], priorityChanges: Array<{ id: string, from: FindingPriority | null, to: FindingPriority | null }> } | { ok: false, refusal: AuditRefusal }}
  */
 function mergeFindings(existingFindings, rawUpserts) {
   /** @type {AuditFinding[]} */
@@ -711,10 +848,11 @@ function mergeFindings(existingFindings, rawUpserts) {
   const added = [];
   /** @type {string[]} */
   const updated = [];
-  let hasNewPromoteToRule = false;
+  /** @type {Array<{ id: string, from: FindingPriority | null, to: FindingPriority | null }>} */
+  const priorityChanges = [];
 
   if (rawUpserts === undefined) {
-    return { ok: true, findings, added, updated, hasNewPromoteToRule };
+    return { ok: true, findings, added, updated, priorityChanges };
   }
   if (!Array.isArray(rawUpserts)) {
     return { ok: false, refusal: { code: "invalid_input", field: "upsert_findings", hint: "`upsert_findings` must be an array." } };
@@ -724,8 +862,9 @@ function mergeFindings(existingFindings, rawUpserts) {
     if (!isPlainObject(entry)) {
       return { ok: false, refusal: { code: "invalid_input", field: "upsert_findings", hint: "Each `upsert_findings` entry must be an object." } };
     }
-    if (typeof entry.status !== "string" || entry.status === "") {
-      return { ok: false, refusal: { code: "audit_invalid_token", hint: "Each finding must have a non-empty string `status`." } };
+    const statusProvided = entry.status !== undefined;
+    if (statusProvided ? typeof entry.status !== "string" || entry.status === "" : entry.id === undefined) {
+      return { ok: false, refusal: { code: "audit_invalid_token", hint: "Each finding must have a non-empty string `status` (optional only when updating an existing finding by `id`)." } };
     }
     if (entry.body !== undefined && typeof entry.body !== "string") {
       return { ok: false, refusal: { code: "audit_invalid_finding", hint: "Finding `body` must be a string." } };
@@ -756,15 +895,36 @@ function mergeFindings(existingFindings, rawUpserts) {
           },
         };
       }
-      if (!isValidFindingToken(existing.prefix, entry.status)) {
+      if (statusProvided) {
+        // Check order matters: an incoming `settled:` (even an unchanged re-send) gets the
+        // `audit settle` hint before the settled-is-immutable check, which in turn precedes
+        // `isValidFindingToken` so every status change on a settled finding gets the regression hint.
+        const settledRefusal = refuseIncomingSettled(/** @type {string} */ (entry.status), existing.prefix, existing.id);
+        if (settledRefusal) return settledRefusal;
+        const existingSettled = settledRuleIds(existing.status);
+        if (existingSettled.length > 0) {
+          return {
+            ok: false,
+            refusal: {
+              code: "audit_invalid_token",
+              id: existing.id,
+              prefix: existing.prefix,
+              token: entry.status,
+              hint: `\`${existing.id}\` is \`[${existing.status}]\`; settled finding status is immutable via \`audit reconcile\`. For a regression, open a new \`C-xx\` with \`Implicates:\` naming ${existingSettled.join(",")}.`,
+            },
+          };
+        }
+      }
+      const nextStatus = statusProvided ? /** @type {string} */ (entry.status) : existing.status;
+      if (!isValidFindingToken(existing.prefix, nextStatus)) {
         return {
           ok: false,
           refusal: {
             code: "audit_invalid_token",
             id: existing.id,
             prefix: existing.prefix,
-            token: entry.status,
-            hint: `Status token \`[${entry.status}]\` is not allowed on \`${existing.id}\`.`,
+            token: nextStatus,
+            hint: `Status token \`[${nextStatus}]\` is not allowed on \`${existing.id}\`.`,
           },
         };
       }
@@ -780,11 +940,14 @@ function mergeFindings(existingFindings, rawUpserts) {
       const implicatesRes = validateImplicatesInput(entry.implicates, existing.prefix, existing.id);
       if (!implicatesRes.ok) return implicatesRes;
 
-      if (existing.prefix === "W" && entry.status === "resolved:promote-to-rule" && existing.status !== "resolved:promote-to-rule") {
-        hasNewPromoteToRule = true;
+      const priorityRes = validatePriorityInput(entry.priority, existing.id);
+      if (!priorityRes.ok) return priorityRes;
+      if (priorityRes.priority !== undefined && priorityRes.priority !== existing.priority) {
+        priorityChanges.push({ id: existing.id, from: existing.priority, to: priorityRes.priority });
+        existing.priority = priorityRes.priority;
       }
 
-      existing.status = entry.status;
+      existing.status = nextStatus;
       existing.summary = nextSummary.trim();
       if (implicatesRes.implicates !== undefined) existing.implicates = implicatesRes.implicates;
       if (entry.body !== undefined) existing.body = entry.body;
@@ -799,14 +962,17 @@ function mergeFindings(existingFindings, rawUpserts) {
       };
     }
     const prefix = /** @type {FindingPrefix} */ (entry.prefix);
-    if (!isValidFindingToken(prefix, entry.status)) {
+    const status = /** @type {string} */ (entry.status);
+    const settledRefusal = refuseIncomingSettled(status, prefix, undefined);
+    if (settledRefusal) return settledRefusal;
+    if (!isValidFindingToken(prefix, status)) {
       return {
         ok: false,
         refusal: {
           code: "audit_invalid_token",
           prefix,
-          token: entry.status,
-          hint: `Status token \`[${entry.status}]\` is not allowed on \`${prefix}-xx\`.`,
+          token: status,
+          hint: `Status token \`[${status}]\` is not allowed on \`${prefix}-xx\`.`,
         },
       };
     }
@@ -821,17 +987,16 @@ function mergeFindings(existingFindings, rawUpserts) {
     const num = Number(newId.slice(2));
     const implicatesRes = validateImplicatesInput(entry.implicates, prefix, newId);
     if (!implicatesRes.ok) return implicatesRes;
-
-    if (prefix === "W" && entry.status === "resolved:promote-to-rule") {
-      hasNewPromoteToRule = true;
-    }
+    const priorityRes = validatePriorityInput(entry.priority, newId);
+    if (!priorityRes.ok) return priorityRes;
 
     findings.push({
       id: newId,
       prefix,
       number: num,
       label: FINDING_LABELS[prefix],
-      status: entry.status,
+      status,
+      priority: priorityRes.priority ?? null,
       summary: entry.summary.trim(),
       implicates: implicatesRes.implicates ?? [],
       body: entry.body ?? "",
@@ -840,7 +1005,136 @@ function mergeFindings(existingFindings, rawUpserts) {
     added.push(newId);
   }
 
-  return { ok: true, findings, added, updated, hasNewPromoteToRule };
+  return { ok: true, findings, added, updated, priorityChanges };
+}
+
+/**
+ * Validates and merges `upsert_verified` into an existing `AuditVerifiedItem[]` list.
+ * `status` and `summary` are required on creation; `priority`, `implicates`, `[settled:...]` writes,
+ * reversions of `[settled:...]`, and transitions out of terminal `[invalidated]` are refused.
+ * @param {readonly AuditVerifiedItem[]} existingVerified
+ * @param {unknown} rawUpserts
+ * @returns {{ ok: true, verified: AuditVerifiedItem[], added: string[], updated: string[], invalidated: string[] } | { ok: false, refusal: AuditRefusal }}
+ */
+function mergeVerified(existingVerified, rawUpserts) {
+  /** @type {AuditVerifiedItem[]} */
+  const verified = existingVerified.map((v) => ({ ...v }));
+  /** @type {string[]} */
+  const added = [];
+  /** @type {string[]} */
+  const updated = [];
+  /** @type {string[]} */
+  const invalidated = [];
+
+  if (rawUpserts === undefined) return { ok: true, verified, added, updated, invalidated };
+  if (!Array.isArray(rawUpserts)) {
+    return { ok: false, refusal: { code: "invalid_input", field: "upsert_verified", hint: "`upsert_verified` must be an array." } };
+  }
+
+  for (const entry of rawUpserts) {
+    if (!isPlainObject(entry)) {
+      return { ok: false, refusal: { code: "invalid_input", field: "upsert_verified", hint: "Each `upsert_verified` entry must be an object." } };
+    }
+    if (entry.priority !== undefined) {
+      return { ok: false, refusal: { code: "audit_invalid_finding", hint: "`priority` is not allowed on `V-xx` verified items." } };
+    }
+    if (entry.implicates !== undefined) {
+      return { ok: false, refusal: { code: "audit_invalid_finding", hint: "`implicates` is not allowed on `V-xx` verified items; open a `C-xx` finding instead." } };
+    }
+    if (entry.body !== undefined && typeof entry.body !== "string") {
+      return { ok: false, refusal: { code: "audit_invalid_finding", hint: "Verified `body` must be a string." } };
+    }
+    if (entry.summary !== undefined && (typeof entry.summary !== "string" || entry.summary.trim() === "" || hasControlOrBreak(entry.summary))) {
+      return { ok: false, refusal: { code: "audit_invalid_finding", hint: "Verified `summary` must be a non-empty single-line string." } };
+    }
+    /** @type {string | undefined} */
+    let status;
+    if (entry.status !== undefined) {
+      if (typeof entry.status !== "string" || !isValidVerifiedToken(entry.status)) {
+        return {
+          ok: false,
+          refusal: { code: "audit_invalid_token", prefix: "V", token: entry.status, hint: `Status token \`[${String(entry.status)}]\` is not allowed on \`V-xx\`.` },
+        };
+      }
+      if (settledRuleIds(entry.status).length > 0) {
+        return {
+          ok: false,
+          refusal: { code: "audit_invalid_token", prefix: "V", token: entry.status, hint: "`[settled:...]` is written only by `audit settle`, never by `audit reconcile`." },
+        };
+      }
+      status = entry.status;
+    }
+
+    if (entry.id !== undefined) {
+      if (typeof entry.id !== "string" || !VERIFIED_ID.test(entry.id)) {
+        return { ok: false, refusal: { code: "audit_invalid_finding", id: entry.id, hint: `Invalid verified ID \`${String(entry.id)}\`.` } };
+      }
+      const existing = verified.find((v) => v.id === entry.id);
+      if (!existing) {
+        return {
+          ok: false,
+          refusal: { code: "audit_invalid_finding", id: entry.id, hint: `Verified item \`${entry.id}\` does not exist; omit \`id\` to allocate a new \`V-xx\`.` },
+        };
+      }
+      if (status !== undefined) {
+        const wasInvalidated = existing.status === "invalidated";
+        const wasSettled = settledRuleIds(existing.status).length > 0;
+        if ((wasInvalidated && status !== "invalidated") || (wasSettled && status !== "invalidated")) {
+          return {
+            ok: false,
+            refusal: {
+              code: "audit_invalid_token",
+              id: existing.id,
+              prefix: "V",
+              token: status,
+              hint: wasInvalidated
+                ? `\`${existing.id}\` is \`[invalidated]\` (terminal); allocate a new \`V-xx\` instead.`
+                : `\`${existing.id}\` is \`[${existing.status}]\`; it can only move to \`[invalidated]\` via \`audit reconcile\`.`,
+            },
+          };
+        }
+        if (status === "invalidated" && existing.status !== "invalidated") invalidated.push(existing.id);
+        existing.status = canonicalVerifiedStatus(status);
+      }
+      if (entry.summary !== undefined) existing.summary = /** @type {string} */ (entry.summary).trim();
+      if (entry.body !== undefined) existing.body = /** @type {string} */ (entry.body).trim();
+      updated.push(existing.id);
+      continue;
+    }
+
+    if (status === undefined) {
+      return { ok: false, refusal: { code: "audit_invalid_token", prefix: "V", hint: "New verified items must have a `status` token." } };
+    }
+    if (entry.summary === undefined) {
+      return { ok: false, refusal: { code: "audit_invalid_finding", hint: "New verified items must have a non-empty single-line `summary`." } };
+    }
+    const newId = nextVerifiedId(verified);
+    verified.push({
+      id: newId,
+      number: Number(newId.slice(2)),
+      status: canonicalVerifiedStatus(status),
+      summary: /** @type {string} */ (entry.summary).trim(),
+      body: typeof entry.body === "string" ? entry.body.trim() : "",
+      line: 0,
+    });
+    added.push(newId);
+    if (status === "invalidated") invalidated.push(newId);
+  }
+
+  return { ok: true, verified, added, updated, invalidated };
+}
+
+/**
+ * Canonicalizes a `matches:` / `settled:` verified token (sorted, deduplicated Rule IDs).
+ * @param {string} status
+ * @returns {string}
+ */
+function canonicalVerifiedStatus(status) {
+  const settled = settledRuleIds(status);
+  if (settled.length > 0) return formatRuleToken("settled", settled);
+  const matched = matchedRuleIds(status);
+  if (matched.length > 0) return formatRuleToken("matches", matched);
+  return status;
 }
 
 /**
@@ -883,47 +1177,304 @@ function validateImplicatesInput(rawImplicates, prefix, id) {
 }
 
 /**
- * Computes the next lifecycle status on `audit reconcile`.
+ * Validates `affects` supplied on an `upsert_impacts` item.
+ * @param {unknown} rawAffects
+ * @param {string} id
+ * @returns {{ ok: true, affects: string[] | undefined } | { ok: false, refusal: AuditRefusal }}
+ */
+function validateAffectsInput(rawAffects, id) {
+  if (rawAffects === undefined) return { ok: true, affects: undefined };
+  if (!Array.isArray(rawAffects)) {
+    return {
+      ok: false,
+      refusal: { code: "audit_invalid_finding", id, hint: `\`affects\` must be an array on \`${id}\`.` },
+    };
+  }
+  /** @type {string[]} */
+  const targets = [];
+  for (const target of rawAffects) {
+    if (!isValidImpactTarget(target)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "audit_invalid_token",
+          id,
+          target,
+          token: target,
+          hint: `Malformed \`affects\` target \`${String(target)}\` on \`${id}\`.`,
+        },
+      };
+    }
+    targets.push(target);
+  }
+  return { ok: true, affects: uniqueOrder(targets) };
+}
+
+/**
+ * Validates and merges `upsert_impacts` and `dismiss_impacts` into an existing `AuditImpactItem[]` list.
+ * Allocates monotonic non-recycled IDs via `nextImpactId` (`I-01`+) and marks dismissed items as
+ * terminal `[dismissed]` tombstones.
+ * @param {readonly AuditImpactItem[]} existingImpacts
+ * @param {unknown} rawUpserts
+ * @param {unknown} rawDismissals
+ * @returns {{ ok: true, impacts: AuditImpactItem[], added: string[], updated: string[], dismissed: string[] } | { ok: false, refusal: AuditRefusal }}
+ */
+function mergeImpacts(existingImpacts, rawUpserts, rawDismissals) {
+  /** @type {AuditImpactItem[]} */
+  const impacts = existingImpacts.map((item) => ({ ...item, affects: [...item.affects] }));
+  /** @type {string[]} */
+  const added = [];
+  /** @type {string[]} */
+  const updated = [];
+  /** @type {string[]} */
+  const dismissed = [];
+  /** @type {Set<string>} */
+  const upsertedIds = new Set();
+
+  if (rawUpserts !== undefined) {
+    if (!Array.isArray(rawUpserts)) {
+      return { ok: false, refusal: { code: "invalid_input", field: "upsert_impacts", hint: "`upsert_impacts` must be an array." } };
+    }
+
+    for (const entry of rawUpserts) {
+      if (!isPlainObject(entry)) {
+        return { ok: false, refusal: { code: "invalid_input", field: "upsert_impacts", hint: "Each `upsert_impacts` entry must be an object." } };
+      }
+      if (Object.hasOwn(entry, "dismissed") && entry.dismissed !== undefined) {
+        return {
+          ok: false,
+          refusal: {
+            code: "audit_invalid_token",
+            ...(entry.id !== undefined && { id: entry.id }),
+            token: "dismissed",
+            hint: "`dismissed` cannot be set in `upsert_impacts`; pass `dismiss_impacts` instead.",
+          },
+        };
+      }
+      if (entry.body !== undefined && typeof entry.body !== "string") {
+        return {
+          ok: false,
+          refusal: {
+            code: "audit_invalid_finding",
+            ...(entry.id !== undefined && { id: entry.id }),
+            hint: "Impact `body` must be a string.",
+          },
+        };
+      }
+
+      if (entry.id !== undefined) {
+        if (typeof entry.id !== "string" || !IMPACT_ID.test(entry.id) || Number(entry.id.slice(2)) < 1) {
+          return {
+            ok: false,
+            refusal: { code: "audit_invalid_finding", id: entry.id, hint: `Invalid impact ID \`${String(entry.id)}\`.` },
+          };
+        }
+        const existing = impacts.find((item) => item.id === entry.id);
+        if (!existing) {
+          return {
+            ok: false,
+            refusal: {
+              code: "audit_invalid_finding",
+              id: entry.id,
+              hint: `Impact \`${entry.id}\` does not exist; omit \`id\` to allocate a new impact entry.`,
+            },
+          };
+        }
+        if (existing.dismissed) {
+          return {
+            ok: false,
+            refusal: {
+              code: "audit_invalid_token",
+              id: existing.id,
+              token: "dismissed",
+              hint: `\`${existing.id}\` is \`[dismissed]\` (terminal) and cannot be edited.`,
+            },
+          };
+        }
+
+        const nextTier = entry.tier === undefined ? existing.tier : entry.tier;
+        if (!isValidImpactTier(nextTier)) {
+          return {
+            ok: false,
+            refusal: {
+              code: "audit_invalid_token",
+              id: existing.id,
+              token: entry.tier,
+              hint: `Impact tier \`${String(entry.tier)}\` must be one of ${IMPACT_TIERS.join(", ")}.`,
+            },
+          };
+        }
+
+        const nextSummary = entry.summary === undefined ? existing.summary : entry.summary;
+        if (typeof nextSummary !== "string" || nextSummary.trim() === "" || hasControlOrBreak(nextSummary)) {
+          return {
+            ok: false,
+            refusal: { code: "audit_invalid_finding", id: existing.id, hint: `Impact \`${existing.id}\` summary must be a non-empty single line.` },
+          };
+        }
+        const trimmedSummary = nextSummary.trim();
+        const badTag = findDisallowedImpactLeadingBracket(trimmedSummary);
+        if (badTag !== null) {
+          return {
+            ok: false,
+            refusal: {
+              code: "audit_invalid_token",
+              id: existing.id,
+              token: badTag,
+              hint: `Bracket token \`[${badTag}]\` is not allowed in summary of \`${existing.id}\`.`,
+            },
+          };
+        }
+
+        const affectsRes = validateAffectsInput(entry.affects, existing.id);
+        if (!affectsRes.ok) return affectsRes;
+
+        existing.tier = nextTier;
+        existing.summary = trimmedSummary;
+        if (affectsRes.affects !== undefined) existing.affects = affectsRes.affects;
+        if (entry.body !== undefined) existing.body = entry.body.trim();
+        upsertedIds.add(existing.id);
+        if (!updated.includes(existing.id)) updated.push(existing.id);
+        continue;
+      }
+
+      if (!isValidImpactTier(entry.tier)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "audit_invalid_token",
+            token: entry.tier,
+            hint: `New impact items must specify a valid \`tier\` (${IMPACT_TIERS.join(", ")}).`,
+          },
+        };
+      }
+      if (typeof entry.summary !== "string" || entry.summary.trim() === "" || hasControlOrBreak(entry.summary)) {
+        return {
+          ok: false,
+          refusal: { code: "audit_invalid_finding", hint: "New impact `summary` must be a non-empty single-line string." },
+        };
+      }
+      const trimmedSummary = entry.summary.trim();
+      const badTag = findDisallowedImpactLeadingBracket(trimmedSummary);
+      if (badTag !== null) {
+        return {
+          ok: false,
+          refusal: {
+            code: "audit_invalid_token",
+            token: badTag,
+            hint: `Bracket token \`[${badTag}]\` is not allowed in impact summary.`,
+          },
+        };
+      }
+
+      const newId = nextImpactId(impacts);
+      const affectsRes = validateAffectsInput(entry.affects, newId);
+      if (!affectsRes.ok) return affectsRes;
+
+      impacts.push({
+        id: newId,
+        number: Number(newId.slice(2)),
+        tier: entry.tier,
+        dismissed: false,
+        affects: affectsRes.affects ?? [],
+        summary: trimmedSummary,
+        body: typeof entry.body === "string" ? entry.body.trim() : "",
+        line: 0,
+      });
+      upsertedIds.add(newId);
+      added.push(newId);
+    }
+  }
+
+  if (rawDismissals !== undefined) {
+    if (!Array.isArray(rawDismissals)) {
+      return { ok: false, refusal: { code: "invalid_input", field: "dismiss_impacts", hint: "`dismiss_impacts` must be an array of `I-xx` IDs." } };
+    }
+    for (const rawId of rawDismissals) {
+      if (typeof rawId !== "string" || !IMPACT_ID.test(rawId) || Number(rawId.slice(2)) < 1) {
+        return {
+          ok: false,
+          refusal: { code: "audit_invalid_finding", id: rawId, hint: `Invalid impact ID \`${String(rawId)}\` in \`dismiss_impacts\`.` },
+        };
+      }
+      if (upsertedIds.has(rawId)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "invalid_input",
+            field: "dismiss_impacts",
+            id: rawId,
+            hint: `Impact \`${rawId}\` cannot appear in both \`upsert_impacts\` and \`dismiss_impacts\` in the same call.`,
+          },
+        };
+      }
+      const existing = impacts.find((item) => item.id === rawId);
+      if (!existing) {
+        return {
+          ok: false,
+          refusal: { code: "audit_invalid_finding", id: rawId, hint: `Impact \`${rawId}\` does not exist in this audit.` },
+        };
+      }
+      if (!existing.dismissed) {
+        existing.dismissed = true;
+        dismissed.push(existing.id);
+      }
+    }
+  }
+
+  return { ok: true, impacts, added, updated, dismissed };
+}
+
+/**
+ * Computes the next lifecycle status on `audit reconcile` (level-triggered on pending settlements).
+ * Only `audit settle` promotes an audit to `"settled"`; reconcile keeps it there only when nothing is
+ * pending and the delta is non-behavioral.
  * @param {AuditStatus} currentStatus
  * @param {number} openTotal
- * @param {boolean} hasNewPromoteToRule
+ * @param {number} pendingCount
  * @param {string | undefined} deltaKind
  * @param {number} changedCount
  * @returns {AuditStatus}
  */
-function nextReconcileStatus(currentStatus, openTotal, hasNewPromoteToRule, deltaKind, changedCount) {
+function nextReconcileStatus(currentStatus, openTotal, pendingCount, deltaKind, changedCount) {
   if (openTotal > 0) return "open";
   if (currentStatus === "settled") {
-    if (hasNewPromoteToRule || deltaKind === "behavioral" || (changedCount > 0 && deltaKind === undefined)) {
-      return "clean";
-    }
-    return "settled";
+    const quiet = deltaKind === "non_behavioral" || (deltaKind === undefined && changedCount === 0);
+    return pendingCount === 0 && quiet ? "settled" : "clean";
   }
   return "clean";
 }
 
 /**
- * Executes `qa.mjs audit reconcile <task-id> --input <file>`.
- * @param {AuditDeps} deps
- * @param {readonly string[]} args
- * @param {V2Context} ctx
- * @returns {V2Result}
- */
-/**
- * Loads an active audit doc for mutation (`reconcile`/`settle`), refusing active or archived
- * archive records with `audit_archived_immutable`.
- * @param {AuditDeps} deps
+ * Loads an active `.qa/audits/<TASK-ID>.md` document, distinguishing archived audits from missing ones
+ * with either `audit_archived_immutable` (default) or `audit_already_archived` (with `suggested_task_id`).
+ * @param {AuditReadDeps} deps
  * @param {string} root
  * @param {string} taskId
+ * @param {{ archivedCode?: "audit_archived_immutable" | "audit_already_archived" }} [options]
  * @returns {{ ok: true, doc: AuditDoc, relPath: string } | { ok: false, refusal: AuditRefusal }}
  */
-function loadMutableAuditDoc(deps, root, taskId) {
+export function loadActiveAuditDoc(deps, root, taskId, options = {}) {
+  const archivedCode = options.archivedCode ?? "audit_archived_immutable";
   const loaded = loadAuditDoc(deps, root, taskId);
   if (loaded.ok) return loaded;
   if (loaded.refusal.code === "audit_not_found") {
     const archivedMatches = findArchivedAuditMatches(deps, root, taskId);
     if (archivedMatches.length > 0) {
       const first = archivedMatches[0];
+      if (archivedCode === "audit_already_archived") {
+        return {
+          ok: false,
+          refusal: {
+            code: "audit_already_archived",
+            task_id: taskId,
+            release_id: first.releaseId,
+            path: first.relPath,
+            suggested_task_id: `${taskId}-r2`,
+            hint: `Audit \`${taskId}\` is already archived at \`.qa/${first.relPath}\` (release \`${first.releaseId}\`).`,
+          },
+        };
+      }
       return {
         ok: false,
         refusal: {
@@ -937,6 +1488,18 @@ function loadMutableAuditDoc(deps, root, taskId) {
     }
   }
   return loaded;
+}
+
+/**
+ * Loads an active audit doc for mutation (`reconcile`/`settle`), refusing archived
+ * records with `audit_archived_immutable`.
+ * @param {AuditReadDeps} deps
+ * @param {string} root
+ * @param {string} taskId
+ * @returns {{ ok: true, doc: AuditDoc, relPath: string } | { ok: false, refusal: AuditRefusal }}
+ */
+function loadMutableAuditDoc(deps, root, taskId) {
+  return loadActiveAuditDoc(deps, root, taskId, { archivedCode: "audit_archived_immutable" });
 }
 
 /**
@@ -1016,6 +1579,16 @@ function runReconcile(deps, [taskId], ctx) {
 
   const findingsRes = mergeFindings(doc.findings, input.upsert_findings);
   if (!findingsRes.ok) return refuse(findingsRes.refusal);
+  const verifiedRes = mergeVerified(doc.verified, input.upsert_verified);
+  if (!verifiedRes.ok) return refuse(verifiedRes.refusal);
+  const impactsRes = mergeImpacts(doc.impacts, input.upsert_impacts, input.dismiss_impacts);
+  if (!impactsRes.ok) return refuse(impactsRes.refusal);
+
+  // Additive: every `[matches:...]` Rule joins `rules_touched`; scope cuts use `{ mode: "replace" }`.
+  const rulesTouched = uniqueOrder([
+    ...rulesRes.items,
+    ...verifiedRes.verified.flatMap((v) => matchedRuleIds(v.status)).sort(byCodeUnit),
+  ]);
 
   let nextObservedFacts = [...doc.observed_facts];
   if (input.observed_facts !== undefined) {
@@ -1035,27 +1608,30 @@ function runReconcile(deps, [taskId], ctx) {
   }
 
   const nextOpenRisks = deriveOpenRisks(findingsRes.findings);
-  const nextStatus = nextReconcileStatus(
-    doc.status,
-    nextOpenRisks.total,
-    findingsRes.hasNewPromoteToRule,
-    deltaKind,
-    changedKeys.length,
-  );
+  const nextImpactSummary = deriveImpactSummary(impactsRes.impacts);
+  const pendingSettlements = derivePendingSettlements(findingsRes.findings, verifiedRes.verified);
+  const nextStatus = nextReconcileStatus(doc.status, nextOpenRisks.total, pendingSettlements.length, deltaKind, changedKeys.length);
 
-  const rendered = renderAudit({
-    task_id: doc.task_id,
-    status: nextStatus,
-    head_sha: headSha,
-    ticket_updated_at: ticketUpdatedAt,
-    features_touched: featuresRes.items,
-    rules_touched: rulesRes.items,
-    code_touched: codeRes.items,
-    input_digests: nextDigests,
-    findings: findingsRes.findings,
-    observed_facts: nextObservedFacts,
-    decisions: nextDecisions,
-  });
+  const rendered = renderAudit(
+    scrubAuditDoc(
+      {
+        task_id: doc.task_id,
+        status: nextStatus,
+        head_sha: headSha,
+        ticket_updated_at: ticketUpdatedAt,
+        features_touched: featuresRes.items,
+        rules_touched: rulesTouched,
+        code_touched: codeRes.items,
+        input_digests: nextDigests,
+        verified: verifiedRes.verified,
+        findings: findingsRes.findings,
+        impacts: impactsRes.impacts,
+        observed_facts: nextObservedFacts,
+        decisions: nextDecisions,
+      },
+      makeScrubber(deps, ctx.root),
+    ),
+  );
   if (!rendered.ok) return refuse(rendered.refusal);
 
   const writeRes = deps.fs.writeQa({
@@ -1074,110 +1650,149 @@ function runReconcile(deps, [taskId], ctx) {
       previous_status: doc.status,
       status: nextStatus,
       open_risks: nextOpenRisks,
+      impact_summary: nextImpactSummary,
       changed_keys: changedKeys,
       unchanged_keys: unchangedKeys,
       delta_kind: deltaKind ?? (changedKeys.length > 0 && doc.status === "settled" ? "behavioral" : null),
       added_findings: findingsRes.added,
       updated_findings: findingsRes.updated,
+      added_verified: verifiedRes.added,
+      updated_verified: verifiedRes.updated,
+      invalidated_verified: verifiedRes.invalidated,
+      added_impacts: impactsRes.added,
+      updated_impacts: impactsRes.updated,
+      dismissed_impacts: impactsRes.dismissed,
+      priority_changes: findingsRes.priorityChanges,
+      pending_settlements: pendingSettlements,
+      rules_touched: rulesTouched,
     },
   };
 }
 
 /**
- * Validates `{ finding_id, rule_id }` entries in `audit settle --input`.
- * @param {readonly AuditFinding[]} findings
- * @param {unknown} rawSettlements
- * @returns {{ ok: true, settlements: Array<{ finding_id: string, rule_id: string }> } | { ok: false, refusal: AuditRefusal }}
+ * A normalized 1-to-N settlement: one finding or `V-xx` item settled into one or more Rules.
+ * @typedef {{ id: string, kind: "finding" | "verified", rule_ids: string[] }} NormalizedSettlement
  */
-function validateSettlements(findings, rawSettlements) {
+
+/**
+ * Validates and normalizes `audit settle` `settlements`: each entry names `id` XOR `finding_id`
+ * (a `C/G/W/Q-xx` finding or `V-xx` verified item) and `rule_id` XOR `rule_ids` (non-empty `rule_<8>` list).
+ * @param {readonly AuditFinding[]} findings
+ * @param {readonly AuditVerifiedItem[]} verified
+ * @param {unknown} rawSettlements
+ * @returns {{ ok: true, settlements: NormalizedSettlement[] } | { ok: false, refusal: AuditRefusal }}
+ */
+function validateSettlements(findings, verified, rawSettlements) {
+  const shape = "`settlements` must be an array of `{ id | finding_id, rule_id | rule_ids }`.";
   if (!Array.isArray(rawSettlements)) {
-    return { ok: false, refusal: { code: "invalid_input", field: "settlements", hint: "`settlements` must be an array of `{ finding_id, rule_id }`." } };
+    return { ok: false, refusal: { code: "invalid_input", field: "settlements", hint: shape } };
   }
-  /** @type {Map<string, AuditFinding>} */
+  /** @type {Map<string, AuditFinding | AuditVerifiedItem>} */
   const byId = new Map();
   for (const f of findings) byId.set(f.id, f);
+  for (const v of verified) byId.set(v.id, v);
   /** @type {Set<string>} */
   const seen = new Set();
-  /** @type {Array<{ finding_id: string, rule_id: string }>} */
+  /** @type {NormalizedSettlement[]} */
   const settlements = [];
 
   for (const item of rawSettlements) {
-    if (!isPlainObject(item) || typeof item.finding_id !== "string" || typeof item.rule_id !== "string") {
+    const hasId = isPlainObject(item) && item.id !== undefined;
+    const hasFindingId = isPlainObject(item) && item.finding_id !== undefined;
+    const hasRuleId = isPlainObject(item) && item.rule_id !== undefined;
+    const hasRuleIds = isPlainObject(item) && item.rule_ids !== undefined;
+    if (!isPlainObject(item) || hasId === hasFindingId || hasRuleId === hasRuleIds) {
       return {
         ok: false,
-        refusal: { code: "invalid_input", field: "settlements", hint: "Each settlement must provide string `finding_id` and `rule_id`." },
+        refusal: { code: "invalid_input", field: "settlements", hint: "Each settlement must provide exactly one of `id` / `finding_id` and exactly one of `rule_id` / `rule_ids`." },
       };
     }
-    const { finding_id, rule_id } = item;
-    if (!RULE_ID.test(rule_id)) {
+    const rawId = hasId ? item.id : item.finding_id;
+    const rawRules = hasRuleId ? [item.rule_id] : item.rule_ids;
+    if (
+      typeof rawId !== "string" ||
+      !Array.isArray(rawRules) ||
+      rawRules.length === 0 ||
+      !rawRules.every((r) => typeof r === "string")
+    ) {
+      return {
+        ok: false,
+        refusal: { code: "invalid_input", field: "settlements", hint: `${shape} \`rule_ids\` must be a non-empty array of strings.` },
+      };
+    }
+    const id = rawId;
+    const ruleIds = [...new Set(/** @type {string[]} */ (rawRules))].sort(byCodeUnit);
+    const badRule = ruleIds.find((r) => !RULE_ID.test(r));
+    if (badRule !== undefined) {
       return {
         ok: false,
         refusal: {
           code: "settlement_invalid_finding",
-          finding_id,
-          rule_id,
-          hint: `Settlement target \`${rule_id}\` must match \`rule_<8>\`.`,
+          id,
+          finding_id: id,
+          rule_id: badRule,
+          hint: `Settlement target \`${badRule}\` must match \`rule_<8>\`.`,
         },
       };
     }
-    const finding = byId.get(finding_id);
-    if (!finding) {
+    const target = byId.get(id);
+    if (!target) {
       return {
         ok: false,
-        refusal: { code: "settlement_invalid_finding", finding_id, hint: `Finding \`${finding_id}\` does not exist in this audit.` },
+        refusal: { code: "settlement_invalid_finding", id, finding_id: id, hint: `Finding \`${id}\` does not exist in this audit.` },
       };
     }
-    if (seen.has(finding_id)) {
+    if (seen.has(id)) {
       return {
         ok: false,
-        refusal: { code: "settlement_invalid_finding", finding_id, hint: `Duplicate settlement entry for \`${finding_id}\`.` },
+        refusal: { code: "settlement_invalid_finding", id, finding_id: id, hint: `Duplicate settlement entry for \`${id}\`.` },
       };
     }
-    seen.add(finding_id);
+    seen.add(id);
+    const kind = VERIFIED_ID.test(id) ? "verified" : "finding";
 
-    const existingSettled = settledRuleId(finding.status);
-    if (existingSettled !== null) {
-      if (existingSettled !== rule_id) {
+    const existingSettled = settledRuleIds(target.status);
+    if (existingSettled.length > 0) {
+      const sortedExisting = [...existingSettled].sort(byCodeUnit);
+      const same = sortedExisting.length === ruleIds.length && sortedExisting.every((r, i) => r === ruleIds[i]);
+      if (!same) {
         return {
           ok: false,
           refusal: {
             code: "settlement_invalid_finding",
-            finding_id,
-            rule_id,
-            existing_rule_id: existingSettled,
-            hint: `Finding \`${finding_id}\` is already settled as \`${existingSettled}\`, not \`${rule_id}\`.`,
+            id,
+            finding_id: id,
+            rule_id: ruleIds[0],
+            existing_rule_id: existingSettled[0],
+            existing_rule_ids: existingSettled,
+            hint: `\`${id}\` is already settled as \`${existingSettled.join(",")}\`, not \`${ruleIds.join(",")}\`.`,
           },
         };
       }
-      settlements.push({ finding_id, rule_id });
+      settlements.push({ id, kind, rule_ids: ruleIds });
       continue;
     }
 
-    if (finding.prefix === "W") {
-      if (finding.status !== "resolved:promote-to-rule") {
-        return {
-          ok: false,
-          refusal: {
-            code: "settlement_invalid_finding",
-            finding_id,
-            status: finding.status,
-            hint: `\`${finding_id}\` has status \`[${finding.status}]\`; only \`[resolved:promote-to-rule]\` \`W-xx\` findings can promote into Rules.`,
-          },
-        };
-      }
-    } else if (finding.status !== "resolved") {
+    const eligible = kind === "verified"
+      ? target.status === "pending-rule"
+      : /** @type {AuditFinding} */ (target).prefix === "W"
+        ? target.status === "resolved:promote-to-rule"
+        : target.status === "resolved";
+    if (!eligible) {
+      const needed = kind === "verified" ? "[pending-rule]" : /** @type {AuditFinding} */ (target).prefix === "W" ? "[resolved:promote-to-rule]" : "[resolved]";
       return {
         ok: false,
         refusal: {
           code: "settlement_invalid_finding",
-          finding_id,
-          status: finding.status,
-          hint: `Finding \`${finding_id}\` must have status \`[resolved]\` before settling (found \`[${finding.status}]\`).`,
+          id,
+          finding_id: id,
+          status: target.status,
+          hint: `\`${id}\` has status \`[${target.status}]\`; only ${needed} items can settle into Rules.`,
         },
       };
     }
 
-    settlements.push({ finding_id, rule_id });
+    settlements.push({ id, kind, rule_ids: ruleIds });
   }
 
   return { ok: true, settlements };
@@ -1186,14 +1801,15 @@ function validateSettlements(findings, rawSettlements) {
 /**
  * Checks `[open]` `C-xx` conflict `implicates` guards across both Feature `writes` and `settlements`.
  * Reuses `implicatesMatchesCase` and fails closed whenever any `[open]` `C-xx` omits `implicates`.
+ * `changes` is the single `compareRules(beforeGraph, afterGraph)` pass computed by the caller.
  * @param {readonly AuditFinding[]} findings
  * @param {readonly { path: string, content: string }[]} writes
- * @param {readonly { finding_id: string, rule_id: string }[]} settlements
- * @param {import("./graph.mjs").Graph} beforeGraph
+ * @param {readonly NormalizedSettlement[]} settlements
+ * @param {readonly ChangedRule[]} changes
  * @param {import("./graph.mjs").Graph} afterGraph
  * @returns {AuditRefusal | null}
  */
-function findBlockingConflict(findings, writes, settlements, beforeGraph, afterGraph) {
+function findBlockingConflict(findings, writes, settlements, changes, afterGraph) {
   const openConflicts = findings.filter((f) => f.prefix === "C" && f.status === "open");
   if (openConflicts.length === 0) return null;
 
@@ -1225,7 +1841,7 @@ function findBlockingConflict(findings, writes, settlements, beforeGraph, afterG
     }
   }
 
-  for (const changed of compareRules(beforeGraph, afterGraph)) {
+  for (const changed of changes) {
     const features = [changed.feature.base, changed.feature.target].filter((f) => typeof f === "string");
     const match = openConflicts.find((c) => implicatesMatchesCase(c, "", [changed.id], features));
     if (!match) continue;
@@ -1248,28 +1864,32 @@ function findBlockingConflict(findings, writes, settlements, beforeGraph, afterG
   }
 
   for (const s of settlements) {
-    const ruleNode = lookup(afterGraph, s.rule_id);
-    const ruleFeatures = ruleNode ? [ruleNode.feature] : [];
-    const match = openConflicts.find((c) => implicatesMatchesCase(c, "", [s.rule_id], ruleFeatures));
-    if (!match) continue;
-    if (implicatesMatchesCase(match, "", [s.rule_id], [])) {
-      return {
-        code: "conflict_blocks_settlement",
-        conflict_id: match.id,
-        finding_id: s.finding_id,
-        target: s.rule_id,
-        hint: `Open conflict \`${match.id}\` implicates \`${s.rule_id}\` and blocks settling \`${s.finding_id}\`.`,
-      };
-    }
-    if (ruleNode) {
-      return {
-        code: "conflict_blocks_settlement",
-        conflict_id: match.id,
-        finding_id: s.finding_id,
-        target: `feature:${ruleNode.feature}`,
-        rule_id: s.rule_id,
-        hint: `Open conflict \`${match.id}\` implicates \`feature:${ruleNode.feature}\` and blocks settling \`${s.finding_id}\`.`,
-      };
+    for (const ruleId of s.rule_ids) {
+      const ruleNode = lookup(afterGraph, ruleId);
+      const ruleFeatures = ruleNode ? [ruleNode.feature] : [];
+      const match = openConflicts.find((c) => implicatesMatchesCase(c, "", [ruleId], ruleFeatures));
+      if (!match) continue;
+      if (implicatesMatchesCase(match, "", [ruleId], [])) {
+        return {
+          code: "conflict_blocks_settlement",
+          conflict_id: match.id,
+          id: s.id,
+          finding_id: s.id,
+          target: ruleId,
+          hint: `Open conflict \`${match.id}\` implicates \`${ruleId}\` and blocks settling \`${s.id}\`.`,
+        };
+      }
+      if (ruleNode) {
+        return {
+          code: "conflict_blocks_settlement",
+          conflict_id: match.id,
+          id: s.id,
+          finding_id: s.id,
+          target: `feature:${ruleNode.feature}`,
+          rule_id: ruleId,
+          hint: `Open conflict \`${match.id}\` implicates \`feature:${ruleNode.feature}\` and blocks settling \`${s.id}\`.`,
+        };
+      }
     }
   }
 
@@ -1292,11 +1912,22 @@ function runSettle(deps, [taskId], ctx) {
   if (!loaded.ok) return refuse(loaded.refusal);
   const { doc, relPath } = loaded;
 
+  if (input.upsert_impacts !== undefined) {
+    return refuse({
+      code: "invalid_input",
+      field: "upsert_impacts",
+      hint: "`upsert_impacts` is not allowed in `audit settle`; use `audit reconcile` to add or update impacts, or `dismiss_impacts` to retire them.",
+    });
+  }
+
   const writesRes = normalizeGraphChangeset(ctx.root, input.writes, undefined, false);
   if (!writesRes.ok) return refuse(writesRes.refusal);
 
-  const settlementsRes = validateSettlements(doc.findings, input.settlements);
+  const settlementsRes = validateSettlements(doc.findings, doc.verified, input.settlements);
   if (!settlementsRes.ok) return refuse(settlementsRes.refusal);
+
+  const impactsRes = mergeImpacts(doc.impacts, undefined, input.dismiss_impacts);
+  if (!impactsRes.ok) return refuse(impactsRes.refusal);
 
   let nextDecisions = [...doc.decisions];
   if (input.decisions !== undefined) {
@@ -1309,19 +1940,20 @@ function runSettle(deps, [taskId], ctx) {
   if ("refusal" in working) return refuse(working.refusal);
 
   const modifiedRelPaths = writesRes.writes.map((w) => w.path);
-  const untouchedFragments = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
+  const untouched = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
+  if (!untouched.ok) return refuse(untouched.refusal);
+  const untouchedFragments = untouched.fragments;
   const nextFragments = writesRes.writes.map((w) => parseFile(w.path, w.content));
 
-  /** @type {string[]} */
-  const existingSettledIds = [];
-  for (const f of doc.findings) {
-    const id = settledRuleId(f.status);
-    if (id) existingSettledIds.push(id);
-  }
+  const existingSettledIds = [
+    ...doc.findings.flatMap((f) => settledRuleIds(f.status)),
+    ...doc.verified.flatMap((v) => settledRuleIds(v.status)),
+  ];
   const settlementRuleIds = uniqueOrder([
     ...existingSettledIds,
-    ...settlementsRes.settlements.map((s) => s.rule_id),
+    ...settlementsRes.settlements.flatMap((s) => s.rule_ids),
   ]);
+  const matchedIds = uniqueOrder(doc.verified.flatMap((v) => matchedRuleIds(v.status)));
 
   const ruleCheck = validateRuleWrites({
     nextFragments,
@@ -1329,15 +1961,11 @@ function runSettle(deps, [taskId], ctx) {
     project: working.project,
     modifiedRelPaths,
     settlementRuleIds,
+    matchedRuleIds: matchedIds,
   });
 
-  const conflictRefusal = findBlockingConflict(
-    doc.findings,
-    writesRes.writes,
-    settlementsRes.settlements,
-    working.graph,
-    ruleCheck.graph,
-  );
+  const changes = compareRules(working.graph, ruleCheck.graph);
+  const conflictRefusal = findBlockingConflict(doc.findings, writesRes.writes, settlementsRes.settlements, changes, ruleCheck.graph);
   if (conflictRefusal) return refuse(conflictRefusal);
 
   if (ruleCheck.missingSettlementRules.length > 0) {
@@ -1346,6 +1974,16 @@ function runSettle(deps, [taskId], ctx) {
       rule_id: ruleCheck.missingSettlementRules[0],
       missing_rules: ruleCheck.missingSettlementRules,
       hint: `Settled Rule \`${ruleCheck.missingSettlementRules[0]}\` does not exist in the resulting graph.`,
+    });
+  }
+  if (ruleCheck.missingMatchedRules.length > 0) {
+    return refuse({
+      code: "settlement_rule_missing",
+      rule_id: ruleCheck.missingMatchedRules[0],
+      missing_rules: ruleCheck.missingMatchedRules,
+      hint:
+        ruleCheck.blockingErrors.find((e) => e.ids.includes(ruleCheck.missingMatchedRules[0]))?.hint ??
+        `Matched Rule \`${ruleCheck.missingMatchedRules[0]}\` does not exist; mark its \`V-xx\` \`[invalidated]\` via \`audit reconcile\` first.`,
     });
   }
 
@@ -1357,13 +1995,23 @@ function runSettle(deps, [taskId], ctx) {
     });
   }
 
-  /** @type {Map<string, string>} */
-  const settleByFinding = new Map();
-  for (const s of settlementsRes.settlements) settleByFinding.set(s.finding_id, s.rule_id);
+  /** @type {Map<string, string[]>} */
+  const settleById = new Map();
+  for (const s of settlementsRes.settlements) settleById.set(s.id, s.rule_ids);
   const nextFindings = doc.findings.map((f) => {
-    const ruleId = settleByFinding.get(f.id);
-    return ruleId ? { ...f, status: `settled:${ruleId}` } : { ...f };
+    const ruleIds = settleById.get(f.id);
+    return ruleIds ? { ...f, status: formatRuleToken("settled", ruleIds) } : { ...f };
   });
+  const nextVerified = doc.verified.map((v) => {
+    const ruleIds = settleById.get(v.id);
+    return ruleIds ? { ...v, status: formatRuleToken("settled", ruleIds) } : { ...v };
+  });
+
+  const settledIds = uniqueOrder([
+    ...nextFindings.flatMap((f) => settledRuleIds(f.status)),
+    ...nextVerified.flatMap((v) => settledRuleIds(v.status)),
+  ]);
+  const nonMoved = changes.filter((c) => c.class !== "moved");
 
   /** @type {string[]} */
   const touchedFeaturesFromRun = [];
@@ -1371,29 +2019,42 @@ function runSettle(deps, [taskId], ctx) {
     const fk = fileKind(w.path);
     if (fk) touchedFeaturesFromRun.push(fk.feature);
   }
-  for (const s of settlementsRes.settlements) {
-    const node = lookup(ruleCheck.graph, s.rule_id);
+  for (const c of nonMoved) {
+    const feature = c.feature.target ?? c.feature.base;
+    if (feature !== null) touchedFeaturesFromRun.push(feature);
+  }
+  for (const ruleId of [...settledIds, ...matchedIds]) {
+    const node = lookup(ruleCheck.graph, ruleId);
     if (node) touchedFeaturesFromRun.push(node.feature);
   }
 
   const nextFeaturesTouched = uniqueOrder([...doc.features_touched, ...touchedFeaturesFromRun]);
-  const nextRulesTouched = uniqueOrder([...doc.rules_touched, ...settlementsRes.settlements.map((s) => s.rule_id)]);
+  const nextRulesTouched = uniqueOrder([...doc.rules_touched, ...nonMoved.map((c) => c.id), ...settledIds, ...matchedIds]);
   const nextOpenRisks = deriveOpenRisks(nextFindings);
-  const nextStatus = nextOpenRisks.total === 0 ? "settled" : "open";
+  const nextImpactSummary = deriveImpactSummary(impactsRes.impacts);
+  const pendingSettlements = derivePendingSettlements(nextFindings, nextVerified);
+  const nextStatus = nextOpenRisks.total > 0 ? "open" : pendingSettlements.length === 0 ? "settled" : "clean";
 
-  const rendered = renderAudit({
-    task_id: doc.task_id,
-    status: nextStatus,
-    head_sha: doc.head_sha,
-    ticket_updated_at: doc.ticket_updated_at,
-    features_touched: nextFeaturesTouched,
-    rules_touched: nextRulesTouched,
-    code_touched: doc.code_touched,
-    input_digests: doc.input_digests,
-    findings: nextFindings,
-    observed_facts: doc.observed_facts,
-    decisions: nextDecisions,
-  });
+  const rendered = renderAudit(
+    scrubAuditDoc(
+      {
+        task_id: doc.task_id,
+        status: nextStatus,
+        head_sha: doc.head_sha,
+        ticket_updated_at: doc.ticket_updated_at,
+        features_touched: nextFeaturesTouched,
+        rules_touched: nextRulesTouched,
+        code_touched: doc.code_touched,
+        input_digests: doc.input_digests,
+        verified: nextVerified,
+        findings: nextFindings,
+        impacts: impactsRes.impacts,
+        observed_facts: doc.observed_facts,
+        decisions: nextDecisions,
+      },
+      makeScrubber(deps, ctx.root),
+    ),
+  );
   if (!rendered.ok) return refuse(rendered.refusal);
 
   const writeRes = deps.fs.writeQa({
@@ -1409,9 +2070,15 @@ function runSettle(deps, [taskId], ctx) {
       ok: true,
       task_id: doc.task_id,
       path: relPath,
+      previous_status: doc.status,
       status: nextStatus,
       open_risks: nextOpenRisks,
+      impact_summary: nextImpactSummary,
       settled: settlementsRes.settlements,
+      dismissed_impacts: impactsRes.dismissed,
+      pending_settlements: pendingSettlements,
+      rules_touched: nextRulesTouched,
+      features_touched: nextFeaturesTouched,
       written: writeRes.written,
       lint_diagnostics: ruleCheck.diagnostics,
     },
@@ -1455,8 +2122,8 @@ function runDeferred(deps, ctx) {
     .map((e) => e.name)
     .sort(byCodeUnit);
 
-  /** @type {Array<{ task_id: string, path: string, status: AuditStatus, features_touched: string[], id: string, summary: string, body: string, line: number }>} */
-  const deferred = [];
+  /** @type {Array<{ doc: AuditDoc, path: string, finding: AuditFinding }>} */
+  const matches = [];
 
   for (const name of files) {
     const relPath = `audits/${name}`;
@@ -1470,19 +2137,28 @@ function runDeferred(deps, ctx) {
     }
     for (const f of doc.findings) {
       if (f.prefix === "Q" && f.status === "deferred") {
-        deferred.push({
-          task_id: doc.task_id,
-          path: relPath,
-          status: doc.status,
-          features_touched: doc.features_touched,
-          id: f.id,
-          summary: f.summary,
-          body: f.body,
-          line: f.line,
-        });
+        matches.push({ doc, path: relPath, finding: f });
       }
     }
   }
+
+  matches.sort((a, b) =>
+    compareFindingsForDisplay(
+      { ...a.finding, task_id: a.doc.task_id },
+      { ...b.finding, task_id: b.doc.task_id },
+    ),
+  );
+  const deferred = matches.map(({ doc, path, finding: f }) => ({
+    task_id: doc.task_id,
+    path,
+    status: doc.status,
+    priority: f.priority,
+    features_touched: doc.features_touched,
+    id: f.id,
+    summary: f.summary,
+    body: f.body,
+    line: f.line,
+  }));
 
   return {
     exit: 0,
@@ -1629,30 +2305,14 @@ function runView(deps, [taskId], ctx) {
   if (!loaded.ok) return refuse(loaded.refusal);
   const { doc, relPath, archived, releaseId: resolvedReleaseId } = loaded;
 
-  /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
-  let bundle = { entries: [], headerNames: [] };
-  try {
-    bundle = deps.scrub.loadKnownSecrets(ctx.root);
-  } catch {
-    // Fall back to baseline 7-pattern and auth-header scrubbing if secrets cannot be loaded.
-  }
-
-  /** @param {unknown} value @returns {string} */
-  const scrub = (value) => deps.scrub.scrubText(value, bundle.entries, bundle.headerNames);
-
-  const repo = deps.git.repositoryOf(ctx.root);
-  const headSha = repo ? (deps.git.resolveCommit(repo.top, "HEAD") ?? "none") : "none";
-  let qaDirty = false;
-  if (repo) {
-    const relQa = repo.prefix.replace(/\\/g, "/").replace(/\/+$/, "") || ".";
-    const statusRes = runGit(repo.top, ["status", "--porcelain", "-z", "--", relQa]);
-    qaDirty = statusRes.status === 0 && statusRes.stdout.length > 0;
-  }
+  const scrub = makeScrubber(deps, ctx.root);
+  const { headSha, qaDirty } = readProvenanceMeta(deps, ctx.root);
 
   const refreshCommand = resolvedReleaseId !== undefined
     ? `node plugin/scripts/qa.mjs audit view ${doc.task_id} --release ${resolvedReleaseId}`
     : `node plugin/scripts/qa.mjs audit view ${doc.task_id}`;
 
+  const clean = scrubAuditDoc(doc, scrub);
   const scrubbedModel = {
     task_id: scrub(doc.task_id),
     status: doc.status,
@@ -1663,17 +2323,29 @@ function runView(deps, [taskId], ctx) {
     code_touched: doc.code_touched.map(scrub),
     input_digests: doc.input_digests.map(scrub),
     open_risks: doc.open_risks,
-    findings: doc.findings.map((f) => ({
+    impact_summary: doc.impact_summary,
+    findings: clean.findings.map((f) => ({
       id: f.id,
       prefix: f.prefix,
       label: f.label,
       status: f.status,
-      summary: scrub(f.summary),
+      priority: f.priority,
+      summary: f.summary,
       implicates: f.implicates.map(scrub),
-      body: scrub(f.body),
+      body: f.body,
     })),
-    observed_facts: doc.observed_facts.map(scrub),
-    decisions: doc.decisions.map(scrub),
+    verified: clean.verified.map((v) => ({ id: v.id, status: v.status, summary: v.summary, body: v.body })),
+    impacts: clean.impacts.map((item) => ({
+      id: item.id,
+      tier: item.tier,
+      dismissed: item.dismissed,
+      affects: item.affects.map(scrub),
+      summary: item.summary,
+      body: item.body,
+    })),
+    pending_settlements: derivePendingSettlements(doc.findings, doc.verified),
+    observed_facts: clean.observed_facts,
+    decisions: clean.decisions,
     path: scrub(relPath),
     release_id: resolvedReleaseId !== undefined ? scrub(resolvedReleaseId) : null,
   };

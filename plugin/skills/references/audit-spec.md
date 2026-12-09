@@ -2,6 +2,8 @@
 
 Shared procedure for auditing the User Prompt (Tier 1) and Feature Spec / Ticket (Tier 2) against existing `.qa/features/` Rules and active deferred questions. Follow [audit-format.md](audit-format.md) for finding prefixes, tokens, `Implicates:` rules, and the 4-Tier Source Authority Ladder.
 
+Apply the `conventions` (`## General` and `## Audit`) the `/qa-audit` orchestrator passes, or read those sections from `.qa/conventions.md` directly when running standalone. They steer audit workflow, scope focus, finding-priority rubric, and phrasing only and never override Invariants, the 4-Tier Source Authority Ladder, or committed `.qa/features/` Rules.
+
 ## 1. Gather Spec Inputs (Offline CLI Boundary)
 
 `qa.mjs` never calls external issue trackers or remote code hosts.
@@ -43,6 +45,9 @@ Check every requirement in Tier 1 (User Prompt) and Tier 2 (Feature Spec / Ticke
 3. **Internal spec contradictions (`C-xx` or `Q-xx`):** conflicting acceptance criteria, mismatched field types, or contradictory role permissions within the same ticket/doc.
 4. **Missing specification / gaps (`G-xx`):** missing error/failure paths, unspecified authorization checks, unstated boundaries/limits, or missing side effects.
 5. **Ambiguities and open questions (`Q-xx`):** undefined behavior, open choices, or unresolved `[qa-skills] Parked questions:` items from tracker comments.
+6. **Verified behaviors (`V-xx`):** requirements the Prompt and Spec state consistently and that the task directly changes. Report one as `[pending-rule]` when no committed Rule covers it, or `[matches:rule_<8>[,rule_<8>...]]` when committed Rule(s) already do. Apply the diff-scoped inclusion bar in [audit-format.md](audit-format.md): skip baseline behavior the task does not touch.
+7. **Audit Impact (`I-xx`):** classify task-scoped scope and regression hypotheses (`direct_change`, `cross_feature_regression`, `sanity_check`) with syntax-valid `affects` targets (`feature:<slug>`, `rule_<8>`, or `tc_<8>`, including unmodeled Features before `/qa-deep-dive`), deduplicating against compact existing `I-xx` entries so delta runs omit `[dismissed]` bodies.
+8. **Priority:** Assign each finding a Finding Priority (`P0`–`P3`) using the `## Audit` rubric from the `conventions` when it defines one, otherwise the built-in rubric in [audit-format.md](audit-format.md); omit `priority` on a delta re-audit for findings whose severity has not changed so the stored value stays (never attach Finding Priority to `V-xx` or `I-xx`).
 
 ## 4. Payload Formatting for Orchestrated Audits
 
@@ -60,8 +65,9 @@ When running as a subagent under `/qa-audit`, return structured data so the orch
   }
   ```
 
-- **For `audit reconcile <task-id> --input <file>`:** format findings as `upsert_findings` entries (`prefix` + `status` + `summary` + optional `body`, with `implicates` on `C-xx` only; include `id` only when updating an existing finding), along with `features_touched` and `rules_touched` (`{ mode: "union", items: [...] }`).
+- **For `audit reconcile <task-id> --input <file>`:** format findings as `upsert_findings` entries (`prefix` + `status` + `summary` + optional `priority` and `body`, with `implicates` on `C-xx` only; include `id` only when updating an existing finding, and omit `priority` when it is unchanged), `upsert_verified` entries (`status` + `summary` + optional `body`, with no `priority` or `implicates`) for each `V-xx` candidate, and `upsert_impacts` entries (`tier` + `summary` + optional `affects` and `body`, with no `priority` or `implicates`) for each `I-xx` candidate, along with `features_touched` and `rules_touched` (`{ mode: "union", items: [...] }`).
+- **Settled findings:** omit `status` when updating a `[settled:...]` finding, since `audit reconcile` never changes it. Report a regression against a settled finding as a new `[open]` `C-xx` with `implicates` naming its settled Rule(s) (see [audit-format.md](audit-format.md)).
 
 ## 5. Standalone Output Mode
 
-When invoked standalone via `/qa-audit-spec`, print a clear summary in chat grouped by Conflicts (`C-xx`), Gaps (`G-xx`), and Questions (`Q-xx`), naming any matched `.qa/` Features, Rules, or active deferred questions. Do not create or edit `.qa/audits/` or `.qa/features/`.
+When invoked standalone via `/qa-audit-spec`, print a clear summary in chat grouped by Conflicts (`C-xx`), Gaps (`G-xx`), and Questions (`Q-xx`) with each finding's `P0`–`P3` priority, followed by any Verified behaviors (`V-xx`), naming any matched `.qa/` Features, Rules, or active deferred questions. Do not create or edit `.qa/audits/` or `.qa/features/`.

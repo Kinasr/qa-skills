@@ -5,10 +5,15 @@
 // leaf `code-index.mjs` + `stack.mjs` + `runners/index.mjs` + `test-runner.mjs` automation
 // execution, scrubbed `W-xx [resolved:test-hint]` brief injection, write-once `.qa/executions/`
 // persistence via `writeQaV2`, and deterministic `proof-merge.mjs` proof export.
+import { randomUUID } from "node:crypto";
 import {
+  closeSync,
+  constants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -36,23 +41,33 @@ import { displaySelector, runSelection } from "../runners/index.mjs";
 import { resolveAdapter } from "../stack.mjs";
 import { automationResult } from "../test-runner.mjs";
 import { isUsageError, usageError } from "./args.mjs";
+import { loadActiveAuditDoc } from "./audit.mjs";
 import { parseAudit } from "./audit-parse.mjs";
-import { isAuditPath } from "./audit-schema.mjs";
+import { isAuditPath, isValidTaskId } from "./audit-schema.mjs";
 import { readConventionsTopics } from "./design.mjs";
 import { parseExecution, renderExecution } from "./execution-parse.mjs";
 import { EXECUTION_MODES, isValidExecutionMode } from "./execution-schema.mjs";
 import { byCodeUnit, collectUpstreamRuleAncestors, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
+import { writeTaskPlanTempFile } from "./html-snapshot.mjs";
 import { checkComplete } from "./impact.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { emptyOverlayState, localOriginAliases, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { PLAN_DEFAULT_DEPS, planMode } from "./plan.mjs";
-import { PRIORITIES } from "./plan-schema.mjs";
+import { sortPlanWarnings } from "./plan-engine.mjs";
+import {
+  DISPOSITIONS,
+  PRIORITY_FILTER_VALUES,
+  RISK_TIERS,
+  normalizePriorityFilter,
+  filterPlanCases,
+} from "./plan-schema.mjs";
 import { mergeExecutionProofs } from "./proof-merge.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
 import { filterNotesByOrigin, resolveCaseRole } from "./role-resolve.mjs";
-import { inGraph, toPosix } from "./schema.mjs";
+import { toPosix } from "./schema.mjs";
+import { TASK_PLAN_DEPTHS, renderTaskPlanMarkdown, synthesizeTaskPlan } from "./task-plan.mjs";
 import { validateTesterReportContent } from "./tester.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
@@ -67,11 +82,14 @@ import { writeQaV2 } from "./write-qa.mjs";
 /** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc, ExecutionMode } from "./execution-schema.mjs" */
 /** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
+/** @import { WriteHtmlSnapshotResult } from "./html-snapshot.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 /** @import { CaseNode, RuleNode } from "./parse.mjs" */
-/** @import { PlanCaseRow, PlanTestHint } from "./plan-engine.mjs" */
-/** @import { Priority, ProofPayload } from "./plan-schema.mjs" */
+/** @import { PlanSynthesisWarning, PlanTestHint, UncoveredImpactItem } from "./plan-engine.mjs" */
+/** @import { Disposition, InclusionSource, PlanCaseRow, PriorityFilterValue, ProofPayload, RiskTier } from "./plan-schema.mjs" */
 /** @import { VerifiesRuleContext } from "./role-resolve.mjs" */
+/** @import { CasePriority } from "./schema.mjs" */
+/** @import { ImpactContextEntry, SynthesizedTaskPlan, TaskPlanDepth } from "./task-plan.mjs" */
 
 /**
  * Refusal codes owned by `execute` mode.
@@ -103,6 +121,15 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
   "proof_out_in_qa",
   "proof_invalid",
   "execution_exists",
+  "task_plan_out_in_repo",
+  "snapshot_refused",
+  "invalid_task_id",
+  "audit_not_found",
+  "audit_archived_immutable",
+  "audit_invalid_frontmatter",
+  "audit_invalid_finding",
+  "audit_invalid_token",
+  "graph_incomplete",
 ]);
 
 /**
@@ -167,6 +194,9 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   loadWorkingGraph: typeof loadWorkingGraph,
  *   scrub: ExecuteScrubDeps,
  *   platformContext?: PlatformContext,
+ *   platform?: NodeJS.Platform,
+ *   writeTaskPlanTemp?: typeof writeTaskPlanTempFile,
+ *   writeTaskPlanOut?: (outPath: string, content: string) => WriteHtmlSnapshotResult,
  * }} ExecuteDeps
  */
 
@@ -178,7 +208,9 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   feature: string,
  *   path: string,
  *   title: string,
- *   priority: Priority,
+ *   priority: CasePriority | null,
+ *   risk_tier: RiskTier | null,
+ *   inclusion_sources: InclusionSource[] | null,
  *   target: string,
  *   origin: string,
  *   mode: "browser" | "api",
@@ -189,6 +221,7 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   kind: "role" | "default_note" | "unauthenticated",
  *   cap: number,
  *   rule_features: string[],
+ *   impact_context?: ImpactContextEntry[],
  *   status: "queued" | "in_flight" | "recorded",
  *   result_status?: "passed" | "failed" | "blocked" | "incomplete",
  *   recorded_cases?: Array<{ id: string, status: "passed" | "failed" | "blocked" | "incomplete", seen: string | null, actual: string | null }>,
@@ -213,6 +246,9 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   allowed_origins: string[],
  *   mode: ExecutionMode,
  *   plan_id: string | null,
+ *   task_id: string | null,
+ *   task_plan_path?: string | null,
+ *   uncovered_impacts?: UncoveredImpactItem[],
  *   created_at: string,
  *   playwright_cli: string | null,
  *   concurrency_cap: number,
@@ -493,6 +529,133 @@ function readOptionalStringOption(ctx, name, action) {
 }
 
 /**
+ * Checks whether `.qa/` itself has uncommitted git changes (`false` outside git or on unborn HEAD).
+ * @param {ExecuteDeps} deps
+ * @param {{ top: string, prefix: string }} repo
+ * @returns {boolean}
+ */
+function isQaDirDirty(deps, repo) {
+  const relQa = repo.prefix.replace(/\\/g, "/").replace(/\/+$/, "") || ".";
+  const statusRes = deps.git.runGitBuffer(repo.top, ["status", "--porcelain", "-z", "--", relQa]);
+  return statusRes.status === 0 && statusRes.stdout.length > 0;
+}
+
+/**
+ * Scans active `.qa/audits/*.md` files once (skipping `excludeTaskId` and subdirectories),
+ * degrading malformed or unreadable sibling audits to `sibling_audit_invalid` warnings.
+ * @param {ExecuteDeps} deps
+ * @param {string} qaRoot
+ * @param {string} excludeTaskId
+ * @returns {{ audits: AuditDoc[], warnings: PlanSynthesisWarning[] }}
+ */
+export function loadActiveAudits(deps, qaRoot, excludeTaskId) {
+  const auditsDir = join(qaRoot, "audits");
+  if (!deps.fs.exists(auditsDir)) return { audits: [], warnings: [] };
+  /** @type {Array<{ name: string, isFile(): boolean, isDirectory(): boolean }>} */
+  let entries;
+  try {
+    entries = deps.fs.readdir(auditsDir, { withFileTypes: true });
+  } catch {
+    return { audits: [], warnings: [] };
+  }
+
+  const excludeLower = `${excludeTaskId.toLowerCase()}.md`;
+  /** @type {AuditDoc[]} */
+  const audits = [];
+  /** @type {PlanSynthesisWarning[]} */
+  const warnings = [];
+
+  for (const entry of entries.sort((a, b) => byCodeUnit(a.name, b.name))) {
+    if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".md")) continue;
+    if (entry.name.toLowerCase() === excludeLower) continue;
+
+    const relPath = `audits/${entry.name}`;
+    if (!isAuditPath(relPath)) {
+      warnings.push({
+        code: "sibling_audit_invalid",
+        path: relPath,
+        cause: "invalid_task_id",
+        hint: `Sibling audit \`.qa/${relPath}\` has an invalid task ID filename and was skipped.`,
+      });
+      continue;
+    }
+
+    /** @type {string} */
+    let text;
+    try {
+      text = deps.fs.readFile(join(auditsDir, entry.name), "utf8");
+    } catch {
+      warnings.push({
+        code: "sibling_audit_invalid",
+        path: relPath,
+        cause: "read_failed",
+        hint: `Sibling audit \`.qa/${relPath}\` could not be read and was skipped.`,
+      });
+      continue;
+    }
+
+    const parsed = parseAudit(text);
+    const expectedTaskId = entry.name.slice(0, -".md".length);
+    if (!parsed.ok) {
+      warnings.push({
+        code: "sibling_audit_invalid",
+        path: relPath,
+        cause: parsed.refusal.code,
+        hint: `Sibling audit \`.qa/${relPath}\` is malformed (${parsed.refusal.code}) and was skipped.`,
+      });
+      continue;
+    }
+    if (parsed.doc.task_id !== expectedTaskId) {
+      warnings.push({
+        code: "sibling_audit_invalid",
+        path: relPath,
+        cause: "task_id_mismatch",
+        hint: `Sibling audit \`.qa/${relPath}\` task_id does not match its filename and was skipped.`,
+      });
+      continue;
+    }
+    audits.push(parsed.doc);
+  }
+
+  return { audits, warnings };
+}
+
+/**
+ * Scrubs prose fields on a `SynthesizedTaskPlan` using `scrub` (without origin aliasing).
+ * @param {SynthesizedTaskPlan} plan
+ * @param {(text: unknown) => string} scrub
+ * @returns {SynthesizedTaskPlan}
+ */
+function scrubSynthesizedTaskPlan(plan, scrub) {
+  return {
+    ...plan,
+    cases: plan.cases.map((row) => ({
+      ...row,
+      impact_context: row.impact_context.map((entry) => ({
+        ...entry,
+        affects: [...entry.affects],
+        via_rules: [...entry.via_rules],
+        actions: [...entry.actions],
+        summary: scrub(entry.summary),
+      })),
+    })),
+    uncovered_impacts: plan.uncovered_impacts.map((item) => ({
+      ...item,
+      summary: scrub(item.summary),
+      next_step: scrub(item.next_step),
+    })),
+    test_hints: plan.test_hints.map((h) => ({
+      ...h,
+      text: scrub(h.text),
+    })),
+    warnings: plan.warnings.map((w) => ({
+      ...w,
+      hint: scrub(w.hint),
+    })),
+  };
+}
+
+/**
  * Collects active `.qa/audits/*.md` white-box `[resolved:test-hint]` findings.
  * @param {ExecuteDeps} deps
  * @param {string} qaRoot
@@ -533,6 +696,7 @@ function collectActiveAuditTestHints(deps, qaRoot) {
           finding_id: finding.id,
           features,
           text,
+          finding_priority: finding.priority ?? null,
         });
       }
     }
@@ -614,9 +778,11 @@ function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget
   }
 
   const featureTargets = execConfig.execute.feature_targets;
+  const defaultTarget = execConfig.execute.default_target;
   const uniqueFeatures = [...new Set(scheduledFeatures)];
   /** @type {Set<string>} */
   const mappedTargets = new Set();
+  let hasUnmappedMultiTarget = false;
   for (const feat of uniqueFeatures) {
     const mapped = featureTargets[feat];
     if (mapped !== undefined) {
@@ -633,20 +799,47 @@ function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget
         };
       }
       mappedTargets.add(mapped);
+    } else if (defaultTarget !== null) {
+      if (!Object.hasOwn(targets, defaultTarget)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "target_unknown",
+            target: defaultTarget,
+            known_targets: targetNames,
+            hint: `Configured \`execute.default_target\` \`${defaultTarget}\` is not in \`targets\`.`,
+          },
+        };
+      }
+      mappedTargets.add(defaultTarget);
+    } else if (targetNames.length > 1) {
+      hasUnmappedMultiTarget = true;
     }
   }
   if (mappedTargets.size > 1) {
+    const sortedTargets = [...mappedTargets].sort(byCodeUnit);
     return {
       ok: false,
       refusal: {
         code: "target_required",
-        targets: [...mappedTargets].sort(byCodeUnit),
-        hint: `Scheduled features span multiple targets (${[...mappedTargets].sort(byCodeUnit).join(", ")}); split runs with \`--target <name> --feature <slug>\`.`,
+        targets: sortedTargets,
+        hint: `Scheduled features span multiple targets (${sortedTargets.join(", ")}); split runs with \`--target <name> --feature <slug>\`.`,
       },
     };
   }
   if (mappedTargets.size === 1) {
     const [onlyMapped] = mappedTargets;
+    if (hasUnmappedMultiTarget) {
+      return {
+        ok: false,
+        refusal: {
+          code: "target_required",
+          targets: [onlyMapped],
+          known_targets: targetNames,
+          hint: `Scheduled features mix mapped target \`${onlyMapped}\` with unmapped features across multiple targets (${targetNames.join(", ")}); pass \`--target <name>\`.`,
+        },
+      };
+    }
     return { ok: true, ...buildTarget(onlyMapped) };
   }
 
@@ -679,6 +872,119 @@ function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget
         ? `No \`targets\` are configured in \`${ctx.overlay?.project_local ? ".qa/project.md` / `.qa/project.local.md" : ".qa/project.md"}\`; configure one with \`/qa-init\`.`
         : `Multiple targets are configured (${targetNames.join(", ")}); pass \`--target <name>\`.`,
     },
+  };
+}
+
+/**
+ * Validates all configured `execute.feature_targets` against `ctx.project.targets`,
+ * resolves the execution target, and partitions `scheduled` cases when `--target` is passed.
+ * @template {{ node: CaseNode }} T
+ * @param {V2Context} ctx
+ * @param {ExecuteProjectConfig} execConfig
+ * @param {readonly T[]} scheduled
+ * @param {string | undefined} explicitTarget
+ * @returns {{
+ *   ok: true,
+ *   target: { slug: string, origin: string, allowedOrigins: string[], source: "shared" | "local" },
+ *   scheduled: T[],
+ *   other_target_excluded: { count: number, targets: string[], case_ids: string[] } | null,
+ * } | { ok: false, refusal: ExecuteRefusal }}
+ */
+function partitionCasesByTarget(ctx, execConfig, scheduled, explicitTarget) {
+  const targetRes = resolveExecuteTarget(
+    ctx,
+    execConfig,
+    scheduled.map((s) => s.node.feature),
+    explicitTarget,
+  );
+  if (!targetRes.ok) return targetRes;
+
+  const targets = ctx.project.targets;
+  const targetNames = Object.keys(targets);
+  const featureTargets = execConfig.execute.feature_targets;
+  for (const [feat, mapped] of Object.entries(featureTargets).sort(([a], [b]) => byCodeUnit(a, b))) {
+    if (!Object.hasOwn(targets, mapped)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "target_unknown",
+          target: mapped,
+          feature: feat,
+          known_targets: targetNames,
+          hint: `Feature target \`${mapped}\` for \`${feat}\` is not configured in \`.qa/project.md\`.`,
+        },
+      };
+    }
+  }
+  if (execConfig.execute.default_target !== null && !Object.hasOwn(targets, execConfig.execute.default_target)) {
+    const def = execConfig.execute.default_target;
+    return {
+      ok: false,
+      refusal: {
+        code: "target_unknown",
+        target: def,
+        known_targets: targetNames,
+        hint: `Configured \`execute.default_target\` \`${def}\` is not in \`targets\`.`,
+      },
+    };
+  }
+
+  if (explicitTarget === undefined) {
+    return {
+      ok: true,
+      target: targetRes,
+      scheduled: [...scheduled],
+      other_target_excluded: null,
+    };
+  }
+
+  const slug = targetRes.slug;
+  const defaultTarget = execConfig.execute.default_target;
+  const hasOtherMappedFeature = Object.keys(featureTargets).some((f) => featureTargets[f] !== slug);
+  const multiTargetConfigured = targetNames.length > 1;
+  /** @type {T[]} */
+  const kept = [];
+  /** @type {Set<string>} */
+  const excludedTargets = new Set();
+  /** @type {string[]} */
+  const excludedCaseIds = [];
+
+  for (const item of scheduled) {
+    const feat = item.node.feature;
+    const mapped = Object.hasOwn(featureTargets, feat) ? featureTargets[feat] : undefined;
+    if (mapped !== undefined) {
+      if (mapped === slug) {
+        kept.push(item);
+      } else {
+        excludedCaseIds.push(item.node.id);
+        excludedTargets.add(mapped);
+      }
+      continue;
+    }
+    const unmappedExcluded =
+      (defaultTarget !== null && defaultTarget !== slug) ||
+      (defaultTarget === null && hasOtherMappedFeature && multiTargetConfigured);
+    if (unmappedExcluded) {
+      excludedCaseIds.push(item.node.id);
+      excludedTargets.add(defaultTarget !== null ? defaultTarget : "unmapped");
+    } else {
+      kept.push(item);
+    }
+  }
+
+  const otherTargetExcluded = excludedCaseIds.length > 0
+    ? {
+        count: excludedCaseIds.length,
+        targets: [...excludedTargets].sort(byCodeUnit),
+        case_ids: [...excludedCaseIds].sort(byCodeUnit),
+      }
+    : null;
+
+  return {
+    ok: true,
+    target: targetRes,
+    scheduled: kept,
+    other_target_excluded: otherTargetExcluded,
   };
 }
 
@@ -821,8 +1127,7 @@ function selectScopeCases(graph, scopeTokens, featureFilters) {
         if (
           c.feature === token ||
           c.path === token ||
-          c.path === `features/${token}` ||
-          (inGraph(`features/${token}`) && c.path === `features/${token}`)
+          c.path === `features/${token}`
         ) {
           matched.set(c.id, c);
         }
@@ -839,6 +1144,136 @@ function selectScopeCases(graph, scopeTokens, featureFilters) {
 }
 
 /**
+ * Executes `qa.mjs execute task-plan <task-id> [--depth <direct|regression|full>] [--feature <slug>...] [--out <file>]`.
+ * @param {ExecuteDeps} deps
+ * @param {readonly string[]} args
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runTaskPlan(deps, [taskId], ctx) {
+  const rawDepth = readOptionalStringOption(ctx, "depth", "task-plan") ?? "full";
+  if (!/** @type {readonly string[]} */ (TASK_PLAN_DEPTHS).includes(rawDepth)) {
+    throw usageError(`Invalid \`--depth\` value \`${rawDepth}\`; expected one of ${TASK_PLAN_DEPTHS.join(", ")}.`, {
+      mode: "execute",
+      action: "task-plan",
+      option: "depth",
+    });
+  }
+  const depth = /** @type {TaskPlanDepth} */ (rawDepth);
+  const featureFilters = readValuesOption(ctx, "feature", "task-plan");
+  const outOpt = readOptionalStringOption(ctx, "out", "task-plan");
+
+  if (!isValidTaskId(taskId)) {
+    return refuse("task-plan", {
+      code: "invalid_task_id",
+      task_id: taskId,
+      hint: `Invalid task ID \`${taskId}\`.`,
+    });
+  }
+
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return refuse("task-plan", working.refusal);
+  const incomplete = checkComplete("target", working);
+  if (incomplete) return refuse("task-plan", incomplete);
+
+  const auditRes = loadActiveAuditDoc(deps, ctx.root, taskId, { archivedCode: "audit_archived_immutable" });
+  if (!auditRes.ok) return refuse("task-plan", auditRes.refusal);
+
+  const repo = deps.git.repositoryOf(ctx.root);
+  /** @type {string | null} */
+  const headCommit = repo ? deps.git.resolveCommit(repo.top, "HEAD") : null;
+  /** @type {string | null} */
+  const headSha = repo && headCommit ? headCommit : null;
+  /** @type {boolean | null} */
+  const qaDirty = repo && headCommit ? isQaDirDirty(deps, repo) : null;
+
+  /** @type {string | null} */
+  let absOut = null;
+  if (outOpt !== undefined) {
+    absOut = resolve(ctx.cwd, outOpt);
+    const repoBoundary = repo?.top ?? dirname(resolve(ctx.root));
+    if (isProofOutForbidden(deps, [repoBoundary, ctx.root], absOut)) {
+      return refuse("task-plan", {
+        code: "task_plan_out_in_repo",
+        out_path: outOpt,
+        hint: "Refusing `--out` inside the repository root or `.qa/` or via an unsafe symlink; write the task plan outside the repository (such as `/tmp/task-plan.md`).",
+      });
+    }
+  }
+
+  const siblings = loadActiveAudits(deps, ctx.root, taskId);
+  const synthesized = synthesizeTaskPlan({
+    targetGraph: working.graph,
+    audit: auditRes.doc,
+    siblingAudits: siblings.audits,
+    depth,
+    featureFilters,
+  });
+
+  const scrub = makeScrubber(deps, ctx.root);
+  const scrubbedPlan = scrubSynthesizedTaskPlan(synthesized, scrub);
+  const sortedWarnings = sortPlanWarnings([
+    ...siblings.warnings.map((w) => ({ ...w, hint: scrub(w.hint) })),
+    ...scrubbedPlan.warnings,
+  ]);
+  const planForRender = { ...scrubbedPlan, warnings: sortedWarnings };
+  const mdText = scrub(
+    renderTaskPlanMarkdown({
+      plan: planForRender,
+      head_sha: headSha,
+      qa_dirty: qaDirty,
+      generated_at: deps.now().toISOString(),
+    }),
+  );
+
+  const platform = deps.platform ?? process.platform;
+  /** @type {string} */
+  let taskPlanPath;
+  if (absOut !== null) {
+    const outRes = deps.writeTaskPlanOut
+      ? deps.writeTaskPlanOut(absOut, mdText)
+      : defaultWriteTaskPlanOut(deps, absOut, mdText, platform);
+    if (!outRes.ok) return refuse("task-plan", outRes.refusal);
+    taskPlanPath = outRes.path;
+  } else {
+    const scopeKey = planForRender.feature_filters.length > 0 ? planForRender.feature_filters.join(",") : "all";
+    const tempRes = (deps.writeTaskPlanTemp ?? writeTaskPlanTempFile)({
+      qaRoot: ctx.root,
+      taskId,
+      depth,
+      scopeKey,
+      content: mdText,
+      env: ctx.env,
+      platform,
+    });
+    if (!tempRes.ok) return refuse("task-plan", tempRes.refusal);
+    taskPlanPath = tempRes.path;
+  }
+
+  return {
+    exit: 0,
+    json: {
+      mode: "execute",
+      action: "task-plan",
+      ok: true,
+      task_id: planForRender.task_id,
+      depth: planForRender.depth,
+      feature_filters: planForRender.feature_filters,
+      head_sha: headSha,
+      qa_dirty: qaDirty,
+      task_plan_path: taskPlanPath,
+      counts: planForRender.counts,
+      excluded_by_depth: planForRender.excluded_by_depth,
+      excluded_by_feature_count: planForRender.excluded_by_feature_count,
+      cases: planForRender.cases,
+      uncovered_impacts: planForRender.uncovered_impacts,
+      test_hints: planForRender.test_hints,
+      warnings: sortedWarnings,
+    },
+  };
+}
+
+/**
  * Executes `qa.mjs execute plan [...]`.
  * @param {ExecuteDeps} deps
  * @param {string[]} positionals
@@ -847,23 +1282,94 @@ function selectScopeCases(graph, scopeTokens, featureFilters) {
  */
 async function runPlan(deps, positionals, ctx) {
   const planId = readOptionalStringOption(ctx, "plan", "plan");
-  if (planId !== undefined && positionals.length > 0) {
-    throw usageError("Pass either `--plan <release-id>` or `<scope...>`, not both.", {
+  const taskId = readOptionalStringOption(ctx, "task", "plan");
+  const rawDepth = readOptionalStringOption(ctx, "depth", "plan");
+  const sourceCount = [planId !== undefined, taskId !== undefined, positionals.length > 0].filter(Boolean).length;
+  if (sourceCount > 1) {
+    throw usageError("Pass at most one of `--plan <release-id>`, `--task <task-id>`, or `<scope...>`, not multiple.", {
       mode: "execute",
       action: "plan",
     });
   }
+  if (rawDepth !== undefined && taskId === undefined) {
+    throw usageError("`--depth` requires `--task <task-id>`.", {
+      mode: "execute",
+      action: "plan",
+      option: "depth",
+    });
+  }
+  if (rawDepth !== undefined && !/** @type {readonly string[]} */ (TASK_PLAN_DEPTHS).includes(rawDepth)) {
+    throw usageError(`Invalid \`--depth\` value \`${rawDepth}\`; expected one of ${TASK_PLAN_DEPTHS.join(", ")}.`, {
+      mode: "execute",
+      action: "plan",
+      option: "depth",
+    });
+  }
+  const taskDepth = /** @type {TaskPlanDepth} */ (rawDepth ?? "full");
 
-  const priorityFilters = readValuesOption(ctx, "priority", "plan");
-  for (const p of priorityFilters) {
-    if (!/** @type {readonly string[]} */ (PRIORITIES).includes(p)) {
-      throw usageError(`Invalid \`--priority\` value \`${p}\`; expected one of ${PRIORITIES.join(", ")}.`, {
+  /** @type {PriorityFilterValue[]} */
+  const priorityFilters = [];
+  for (const rawP of readValuesOption(ctx, "priority", "plan")) {
+    const p = normalizePriorityFilter(rawP);
+    if (p === null) {
+      throw usageError(`Invalid \`--priority\` value \`${rawP}\`; expected one of ${PRIORITY_FILTER_VALUES.join(", ")}.`, {
         mode: "execute",
         action: "plan",
         option: "priority",
       });
     }
+    priorityFilters.push(p);
   }
+
+  /** @type {RiskTier[]} */
+  const riskFilters = [];
+  for (const r of readValuesOption(ctx, "risk", "plan")) {
+    if (!/** @type {readonly string[]} */ (RISK_TIERS).includes(r)) {
+      throw usageError(`Invalid \`--risk\` value \`${r}\`; expected one of ${RISK_TIERS.join(", ")}.`, {
+        mode: "execute",
+        action: "plan",
+        option: "risk",
+      });
+    }
+    riskFilters.push(/** @type {RiskTier} */ (r));
+  }
+
+  /** @type {Disposition[]} */
+  const dispositionFilters = [];
+  for (const d of readValuesOption(ctx, "disposition", "plan")) {
+    if (!/** @type {readonly string[]} */ (DISPOSITIONS).includes(d)) {
+      throw usageError(`Invalid \`--disposition\` value \`${d}\`; expected one of ${DISPOSITIONS.join(", ")}.`, {
+        mode: "execute",
+        action: "plan",
+        option: "disposition",
+      });
+    }
+    dispositionFilters.push(/** @type {Disposition} */ (d));
+  }
+
+  if (planId === undefined && taskId === undefined && (riskFilters.length > 0 || dispositionFilters.length > 0)) {
+    throw usageError("`--risk` and `--disposition` require `--plan <release-id>` or `--task <task-id>` and cannot be used in standalone mode.", {
+      mode: "execute",
+      action: "plan",
+      option: riskFilters.length > 0 ? "risk" : "disposition",
+    });
+  }
+  if ((planId !== undefined || taskId !== undefined) && dispositionFilters.includes("verified_skip")) {
+    throw usageError("`--disposition verified_skip` is not runnable in `execute plan`; pass `manual_required` or `automated_conditional`.", {
+      mode: "execute",
+      action: "plan",
+      option: "disposition",
+    });
+  }
+
+  if (taskId !== undefined && !isValidTaskId(taskId)) {
+    return refuse("plan", {
+      code: "invalid_task_id",
+      task_id: taskId,
+      hint: `Invalid task ID \`${taskId}\`.`,
+    });
+  }
+
   const featureFilters = readValuesOption(ctx, "feature", "plan");
   const explicitTarget = readOptionalStringOption(ctx, "target", "plan");
   const rawMode = readOptionalStringOption(ctx, "mode", "plan") ?? "auto";
@@ -919,16 +1425,26 @@ async function runPlan(deps, positionals, ctx) {
   const execConfig = readExecuteProjectConfig(projectRawText);
   const runnerConfig = readRunnerProjectSlice(projectRawText);
 
-  /** @type {Array<{ node: CaseNode, priority: Priority, disposition: "manual_required" | "automated_conditional" }>} */
-  const scheduled = [];
+  /** @type {Array<{ node: CaseNode, priority: CasePriority | null, risk_tier: RiskTier | null, inclusion_sources: InclusionSource[] | null, disposition: "manual_required" | "automated_conditional", impact_context?: ImpactContextEntry[] }>} */
+  const rawScheduled = [];
   /** @type {PlanTestHint[]} */
   let testHints = [];
+  /** @type {{ count: number, case_ids: string[], hint: string } | null} */
+  let unclassifiedExcluded = null;
+  /** @type {SynthesizedTaskPlan | null} */
+  let synthesizedTask = null;
+  /** @type {PlanSynthesisWarning[]} */
+  let taskPlanWarnings = [];
+  /** @type {string | null} */
+  let taskPlanMarkdown = null;
 
   if (planId !== undefined) {
     const planCasesCtx = {
       ...ctx,
       options: {
         ...(priorityFilters.length > 0 && { priority: priorityFilters }),
+        ...(riskFilters.length > 0 && { risk: riskFilters }),
+        ...(dispositionFilters.length > 0 && { disposition: dispositionFilters }),
         ...(featureFilters.length > 0 && { feature: featureFilters }),
       },
     };
@@ -945,38 +1461,215 @@ async function runPlan(deps, positionals, ctx) {
     }
     const planCases = /** @type {PlanCaseRow[]} */ (Array.isArray(planRes.json.cases) ? planRes.json.cases : []);
     testHints = /** @type {PlanTestHint[]} */ (Array.isArray(planRes.json.test_hints) ? planRes.json.test_hints : []);
+    const planWarnings = Array.isArray(planRes.json.warnings) ? planRes.json.warnings : [];
+    const unclWarn = planWarnings.find((w) => isPlainObject(w) && w.code === "unclassified_cases_excluded");
+    if (
+      unclWarn &&
+      typeof unclWarn.count === "number" &&
+      Array.isArray(unclWarn.case_ids) &&
+      typeof unclWarn.hint === "string"
+    ) {
+      unclassifiedExcluded = {
+        count: unclWarn.count,
+        case_ids: [...unclWarn.case_ids],
+        hint: unclWarn.hint,
+      };
+      if (!warnings.includes("unclassified_cases_excluded")) {
+        warnings.push("unclassified_cases_excluded");
+      }
+    }
     for (const row of planCases) {
       if (row.disposition === "verified_skip") continue;
       const node = lookup(working.graph, row.id);
       if (node?.kind !== "case") continue;
-      scheduled.push({
+      rawScheduled.push({
         node,
-        priority: row.priority,
+        priority: row.priority ?? node.priority ?? null,
+        risk_tier: row.risk_tier ?? null,
+        inclusion_sources: Array.isArray(row.inclusion_sources) ? [...row.inclusion_sources] : null,
         disposition: row.disposition === "automated_conditional" ? "automated_conditional" : "manual_required",
+      });
+    }
+  } else if (taskId !== undefined) {
+    const auditRes = loadActiveAuditDoc(deps, ctx.root, taskId, { archivedCode: "audit_archived_immutable" });
+    if (!auditRes.ok) return refuse("plan", auditRes.refusal);
+
+    const siblings = loadActiveAudits(deps, ctx.root, taskId);
+    const rawTaskPlan = synthesizeTaskPlan({
+      targetGraph: working.graph,
+      audit: auditRes.doc,
+      siblingAudits: siblings.audits,
+      depth: taskDepth,
+      featureFilters,
+    });
+    const scrub = makeScrubber(deps, ctx.root);
+    synthesizedTask = scrubSynthesizedTaskPlan(rawTaskPlan, scrub);
+    testHints = synthesizedTask.test_hints;
+
+    const filtered = filterPlanCases({
+      cases: synthesizedTask.cases,
+      priorityFilters,
+      riskFilters,
+      dispositionFilters,
+      featureFilters,
+    });
+    if (filtered.unclassifiedWarning !== null) {
+      unclassifiedExcluded = {
+        count: filtered.unclassifiedWarning.count,
+        case_ids: filtered.unclassifiedWarning.case_ids,
+        hint: filtered.unclassifiedWarning.hint,
+      };
+    }
+
+    taskPlanWarnings = sortPlanWarnings([
+      ...siblings.warnings.map((w) => ({ ...w, hint: scrub(w.hint) })),
+      ...synthesizedTask.warnings,
+      ...(filtered.unclassifiedWarning ? [filtered.unclassifiedWarning] : []),
+    ]);
+    for (const w of taskPlanWarnings) {
+      if (!warnings.includes(w.code)) warnings.push(w.code);
+    }
+
+    const qaDirty = isQaDirDirty(deps, repo);
+    taskPlanMarkdown = scrub(
+      renderTaskPlanMarkdown({
+        plan: { ...synthesizedTask, warnings: taskPlanWarnings },
+        head_sha: headCommit,
+        qa_dirty: qaDirty,
+        generated_at: deps.now().toISOString(),
+      }),
+    );
+
+    for (const row of filtered.cases) {
+      if (row.disposition === "verified_skip") continue;
+      const node = lookup(working.graph, row.id);
+      if (node?.kind !== "case") continue;
+      rawScheduled.push({
+        node,
+        priority: row.priority ?? node.priority ?? null,
+        risk_tier: row.risk_tier ?? null,
+        inclusion_sources: Array.isArray(row.inclusion_sources) ? [...row.inclusion_sources] : null,
+        disposition: row.disposition === "automated_conditional" ? "automated_conditional" : "manual_required",
+        impact_context: row.impact_context,
       });
     }
   } else {
     const selectedCases = selectScopeCases(working.graph, positionals, featureFilters);
     testHints = collectActiveAuditTestHints(deps, ctx.root);
+    const pSet = new Set(priorityFilters);
+    /** @type {string[]} */
+    const excludedUnclassifiedIds = [];
+
     for (const node of selectedCases) {
-      const priority = /** @type {Priority} */ (node.automates.length > 0 ? "P2" : "P1");
-      if (priorityFilters.length > 0 && !priorityFilters.includes(priority)) continue;
-      scheduled.push({
+      if (pSet.size > 0) {
+        if (node.priority === null) {
+          if (!pSet.has("unclassified")) {
+            excludedUnclassifiedIds.push(node.id);
+            continue;
+          }
+        } else if (!pSet.has(node.priority)) {
+          continue;
+        }
+      }
+      rawScheduled.push({
         node,
-        priority,
+        priority: node.priority,
+        risk_tier: null,
+        inclusion_sources: null,
         disposition: node.automates.length > 0 ? "automated_conditional" : "manual_required",
       });
     }
+
+    if (excludedUnclassifiedIds.length > 0) {
+      excludedUnclassifiedIds.sort(byCodeUnit);
+      unclassifiedExcluded = {
+        count: excludedUnclassifiedIds.length,
+        case_ids: excludedUnclassifiedIds,
+        hint: `${excludedUnclassifiedIds.length} unclassified Test Case(s) have no static priority and were excluded by \`--priority\`. Classify them via \`/qa-design\` or pass \`--priority unclassified\`.`,
+      };
+      if (!warnings.includes("unclassified_cases_excluded")) {
+        warnings.push("unclassified_cases_excluded");
+      }
+    }
+
+    /** @type {Readonly<Record<CasePriority, number>>} */
+    const staticRank = { P0: 0, P1: 1, P2: 2, P3: 3 };
+    rawScheduled.sort((a, b) => {
+      const pA = a.priority !== null ? (staticRank[a.priority] ?? 99) : 99;
+      const pB = b.priority !== null ? (staticRank[b.priority] ?? 99) : 99;
+      return pA - pB || byCodeUnit(a.node.id, b.node.id);
+    });
   }
 
-  const targetRes = resolveExecuteTarget(
-    ctx,
-    execConfig,
-    scheduled.map((s) => s.node.feature),
-    explicitTarget,
-  );
+  const emptyAccessSet = { shared: null, local: null, notes: [], all: [], refusal: null };
+  if (taskId !== undefined && synthesizedTask !== null && rawScheduled.length === 0) {
+    const localSummary = summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), emptyAccessSet);
+    return {
+      exit: 0,
+      json: {
+        mode: "execute",
+        action: "plan",
+        ok: true,
+        run_dir: null,
+        task_id: taskId,
+        task_plan_path: null,
+        commit_sha: headCommit,
+        dirty,
+        warnings,
+        target: null,
+        local: localSummary,
+        unclassified_cases_excluded: unclassifiedExcluded,
+        other_target_excluded: null,
+        automated: [],
+        manual_queue: [],
+        cases: [],
+        uncovered_impacts: synthesizedTask.uncovered_impacts,
+        excluded_by_depth: synthesizedTask.excluded_by_depth,
+        excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
+        task_plan_warnings: taskPlanWarnings,
+        follow_ups: [],
+      },
+    };
+  }
+
+  const targetRes = partitionCasesByTarget(ctx, execConfig, rawScheduled, explicitTarget);
   if (!targetRes.ok) return refuse("plan", targetRes.refusal);
-  const target = targetRes;
+  const target = targetRes.target;
+  const scheduled = targetRes.scheduled;
+  const otherTargetExcluded = targetRes.other_target_excluded;
+  if (otherTargetExcluded !== null && !warnings.includes("other_target_excluded")) {
+    warnings.push("other_target_excluded");
+  }
+
+  if (taskId !== undefined && synthesizedTask !== null && scheduled.length === 0) {
+    const localSummary = summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), emptyAccessSet);
+    return {
+      exit: 0,
+      json: {
+        mode: "execute",
+        action: "plan",
+        ok: true,
+        run_dir: null,
+        task_id: taskId,
+        task_plan_path: null,
+        commit_sha: headCommit,
+        dirty,
+        warnings,
+        target: { slug: target.slug, origin: target.origin },
+        local: localSummary,
+        unclassified_cases_excluded: unclassifiedExcluded,
+        other_target_excluded: otherTargetExcluded,
+        automated: [],
+        manual_queue: [],
+        cases: [],
+        uncovered_impacts: synthesizedTask.uncovered_impacts,
+        excluded_by_depth: synthesizedTask.excluded_by_depth,
+        excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
+        task_plan_warnings: taskPlanWarnings,
+        follow_ups: [],
+      },
+    };
+  }
 
   const accessSet = deps.readAccessSet(ctx.root, { checkStanding: false, validate: false });
   if (accessSet.refusal !== null) return refuse("plan", accessSet.refusal);
@@ -1074,6 +1767,8 @@ async function runPlan(deps, positionals, ctx) {
       path: c.path,
       title: c.title,
       priority: entry.priority,
+      risk_tier: entry.risk_tier,
+      inclusion_sources: entry.inclusion_sources,
       target: target.slug,
       origin: target.origin,
       mode: resolvedCaseMode,
@@ -1084,6 +1779,7 @@ async function runPlan(deps, positionals, ctx) {
       kind: resolution.kind,
       cap: 10 + 5 * countActionCapUnits(rawBlock),
       rule_features: ruleFeatures,
+      ...(entry.impact_context !== undefined && { impact_context: entry.impact_context }),
       status: "queued",
     });
   }
@@ -1126,6 +1822,13 @@ async function runPlan(deps, positionals, ctx) {
   const runId = deps.newRunId();
   const runDir = join(deps.tmpdir(), "qa-skills", "runs", runId);
   deps.fs.mkdir(runDir, { recursive: true });
+
+  /** @type {string | null} */
+  let taskPlanPath = null;
+  if (taskId !== undefined && taskPlanMarkdown !== null) {
+    taskPlanPath = join(runDir, "task-plan.md");
+    deps.fs.writeFile(taskPlanPath, taskPlanMarkdown);
+  }
 
   // Execute `automated_conditional` cases via leaf `code-index.mjs` + `stack.mjs` + `runners/index.mjs` + `test-runner.mjs`.
   /** @type {Array<ExecutionAutomationEntry & { case_ids: string[] }>} */
@@ -1274,6 +1977,9 @@ async function runPlan(deps, positionals, ctx) {
     allowed_origins: target.allowedOrigins,
     mode: requestedMode,
     plan_id: planId ?? null,
+    task_id: taskId ?? null,
+    ...(taskPlanPath !== null && { task_plan_path: taskPlanPath }),
+    ...(synthesizedTask !== null && { uncovered_impacts: synthesizedTask.uncovered_impacts }),
     created_at: deps.now().toISOString(),
     playwright_cli: playwrightCli,
     concurrency_cap: execConfig.concurrency_cap,
@@ -1291,17 +1997,30 @@ async function runPlan(deps, positionals, ctx) {
       action: "plan",
       ok: true,
       run_dir: runDir,
+      ...(taskId !== undefined &&
+        synthesizedTask !== null && {
+          task_id: taskId,
+          task_plan_path: taskPlanPath,
+          uncovered_impacts: synthesizedTask.uncovered_impacts,
+          excluded_by_depth: synthesizedTask.excluded_by_depth,
+          excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
+          task_plan_warnings: taskPlanWarnings,
+        }),
       commit_sha: headCommit,
       dirty,
       warnings,
       target: { slug: target.slug, origin: target.origin },
       local: localSummary,
+      unclassified_cases_excluded: unclassifiedExcluded,
+      other_target_excluded: otherTargetExcluded,
       automated: automatedResults,
       manual_queue: manualQueue.map((item) => ({
         id: item.id,
         case_id: item.case_id,
         feature: item.feature,
         priority: item.priority,
+        risk_tier: item.risk_tier,
+        inclusion_sources: item.inclusion_sources,
         target: item.target,
         mode: item.mode,
         role: item.role,
@@ -1350,6 +2069,16 @@ function loadRunAndDispatch(deps, rawDir, cwd, action) {
         code: "run_dir_invalid",
         dir: runDir,
         hint: runRead.error ?? `Invalid \`${RUN_FILE}\` in \`${runDir}\`.`,
+      }),
+    };
+  }
+  if (runRead.value.plan_id != null && runRead.value.task_id != null) {
+    return {
+      ok: false,
+      result: refuse(action, {
+        code: "run_dir_invalid",
+        dir: runDir,
+        hint: `Invalid \`${RUN_FILE}\` in \`${runDir}\`: \`plan_id\` and \`task_id\` cannot both be set.`,
       }),
     };
   }
@@ -1426,9 +2155,28 @@ function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsTex
     "",
     scrub(caseProse || `Case \`${item.case_id}\`: ${item.title}`),
     "",
+  ];
+
+  const impactEntries = item.impact_context ?? [];
+  const uncoveredCount = manifest.uncovered_impacts?.length ?? 0;
+  if (manifest.task_id != null && (impactEntries.length > 0 || uncoveredCount > 0)) {
+    lines.push("## Impact Context", "");
+    for (const entry of impactEntries) {
+      const affectsText = entry.affects.length > 0 ? entry.affects.join(", ") : "none";
+      const viaRulesText = entry.via_rules.length > 0 ? `; via ${entry.via_rules.join(", ")}` : "";
+      lines.push(`- ${scrub(entry.impact_id)} [${scrub(entry.tier)}]: ${scrub(entry.summary)} (affects: ${scrub(affectsText)}${scrub(viaRulesText)})`);
+    }
+    if (uncoveredCount > 0) {
+      const planPointer = manifest.task_plan_path ?? join(runDir, "task-plan.md");
+      lines.push(`- Uncovered impacts (${uncoveredCount}): see \`${planPointer}\`.`);
+    }
+    lines.push("");
+  }
+
+  lines.push(
     "## White-Box Test Hints",
     "",
-  ];
+  );
 
   if (hints.length === 0) {
     lines.push("None.");
@@ -1919,6 +2667,7 @@ function runIngest(deps, ctx) {
     mode: manifest.mode,
     dirty: finalDirty,
     plan_id: manifest.plan_id === null ? null : scrubCommitted(manifest.plan_id),
+    ...(manifest.task_id != null && { task_id: scrubCommitted(manifest.task_id) }),
     ...(manifest.local_override === true && { local_override: true }),
     automations,
     cases,
@@ -1965,16 +2714,19 @@ function runIngest(deps, ctx) {
 }
 
 /**
- * Checks whether `outPath` resolves inside `.qa/` or traverses an unsafe/dangling symlink.
+ * Checks whether `outPath` resolves inside any forbidden `baseDirs` (such as `.qa/` or a
+ * repository root) or traverses an unsafe/dangling symlink.
  * @param {ExecuteDeps} deps
- * @param {string} qaRoot
+ * @param {readonly string[]} baseDirs
  * @param {string} outPath
  * @returns {boolean}
  */
-function isProofOutForbidden(deps, qaRoot, outPath) {
-  if (resolvesInside(qaRoot, outPath)) return true;
-  const resolved = resolveRealPath(qaRoot, outPath);
-  if ("error" in resolved) return true;
+function isProofOutForbidden(deps, baseDirs, outPath) {
+  for (const baseDir of baseDirs) {
+    if (resolvesInside(baseDir, outPath)) return true;
+    const resolved = resolveRealPath(baseDir, outPath);
+    if ("error" in resolved) return true;
+  }
   try {
     if (deps.fs.lstat(outPath).isSymbolicLink()) return true;
   } catch (err) {
@@ -1985,17 +2737,17 @@ function isProofOutForbidden(deps, qaRoot, outPath) {
 }
 
 /**
- * Atomically writes `ProofPayload` JSON to `outPath` via temp + rename.
+ * Atomically writes UTF-8 text to `outPath` via temp + rename.
  * @param {ExecuteDeps} deps
  * @param {string} outPath
- * @param {ProofPayload} proof
+ * @param {string} text
  * @returns {void}
  */
-function writeProofFileAtomic(deps, outPath, proof) {
+function writeTextFileAtomic(deps, outPath, text) {
   deps.fs.mkdir(dirname(outPath), { recursive: true });
   const temp = `${outPath}.tmp.${process.pid}`;
   try {
-    deps.fs.writeFile(temp, `${JSON.stringify(proof, null, 2)}\n`);
+    deps.fs.writeFile(temp, text);
     deps.fs.rename(temp, outPath);
   } catch (err) {
     try {
@@ -2005,6 +2757,145 @@ function writeProofFileAtomic(deps, outPath, proof) {
     }
     throw err;
   }
+}
+
+/**
+ * Atomically writes `ProofPayload` JSON to `outPath` via `writeTextFileAtomic`.
+ * @param {ExecuteDeps} deps
+ * @param {string} outPath
+ * @param {ProofPayload} proof
+ * @returns {void}
+ */
+function writeProofFileAtomic(deps, outPath, proof) {
+  writeTextFileAtomic(deps, outPath, `${JSON.stringify(proof, null, 2)}\n`);
+}
+
+const OUT_REFUSAL_CODES = new Set(["ELOOP", "EISDIR", "EPERM", "EACCES", "ENXIO"]);
+
+/**
+ * Writes an explicit `--out <file>` task-plan file atomically with `O_NOFOLLOW | O_NONBLOCK`
+ * and target `lstatSync` checks without altering parent directory permissions or UID checks.
+ * @param {ExecuteDeps} deps
+ * @param {string} outPath
+ * @param {string} text
+ * @param {NodeJS.Platform} platform
+ * @returns {WriteHtmlSnapshotResult}
+ */
+function defaultWriteTaskPlanOut(deps, outPath, text, platform) {
+  /** @type {import("node:fs").Stats | undefined} */
+  let existing;
+  try {
+    existing = lstatSync(outPath, { throwIfNoEntry: false });
+  } catch (err) {
+    const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
+    if (code && OUT_REFUSAL_CODES.has(code)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "snapshot_refused",
+          path: outPath,
+          os_error: code,
+          hint: `Refusing \`--out\` target \`${outPath}\`: ${code}.`,
+        },
+      };
+    }
+    throw err;
+  }
+
+  if (existing && (existing.isSymbolicLink() || !existing.isFile())) {
+    const target_kind = existing.isSymbolicLink() ? "symlink" : existing.isDirectory() ? "directory" : "not_regular_file";
+    return {
+      ok: false,
+      refusal: {
+        code: "snapshot_refused",
+        path: outPath,
+        target_kind,
+        hint: `Refusing \`--out\` target \`${outPath}\`: target is a ${target_kind}.`,
+      },
+    };
+  }
+
+  if (platform !== "win32" && existing) {
+    /** @type {number | undefined} */
+    let checkFd;
+    try {
+      checkFd = openSync(outPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const st = fstatSync(checkFd);
+      if (!st.isFile()) {
+        return {
+          ok: false,
+          refusal: {
+            code: "snapshot_refused",
+            path: outPath,
+            target_kind: "not_regular_file",
+            hint: `Refusing \`--out\` target \`${outPath}\`: target is not a regular file.`,
+          },
+        };
+      }
+    } catch (err) {
+      const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
+      if (code && OUT_REFUSAL_CODES.has(code)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "snapshot_refused",
+            path: outPath,
+            os_error: code,
+            ...(code === "ELOOP" && { target_kind: "symlink" }),
+            hint: `Refusing \`--out\` target \`${outPath}\`: ${code}.`,
+          },
+        };
+      }
+      throw err;
+    } finally {
+      if (checkFd !== undefined) closeSync(checkFd);
+    }
+  }
+
+  if (platform !== "win32" && deps.fs.writeFile === writeFileSync) {
+    deps.fs.mkdir(dirname(outPath), { recursive: true });
+    const temp = `${outPath}.tmp.${process.pid}.${randomUUID()}`;
+    /** @type {number | undefined} */
+    let fd;
+    try {
+      fd = openSync(temp, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW | constants.O_NONBLOCK, 0o600);
+      writeFileSync(fd, text, { encoding: "utf8" });
+      closeSync(fd);
+      fd = undefined;
+      renameSync(temp, outPath);
+      return { ok: true, path: outPath };
+    } catch (err) {
+      const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
+      if (code && OUT_REFUSAL_CODES.has(code)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "snapshot_refused",
+            path: outPath,
+            os_error: code,
+            hint: `Refusing \`--out\` target \`${outPath}\`: ${code}.`,
+          },
+        };
+      }
+      throw err;
+    } finally {
+      if (fd !== undefined) {
+        try {
+          closeSync(fd);
+        } catch {
+          // Ignore close error.
+        }
+      }
+      try {
+        rmSync(temp, { force: true });
+      } catch {
+        // Ignore temp cleanup failure.
+      }
+    }
+  }
+
+  writeTextFileAtomic(deps, outPath, text);
+  return { ok: true, path: outPath };
 }
 
 /**
@@ -2071,7 +2962,7 @@ function runProof(deps, ctx) {
   }
 
   const absOut = resolve(ctx.cwd, outOpt);
-  if (isProofOutForbidden(deps, ctx.root, absOut)) {
+  if (isProofOutForbidden(deps, [ctx.root], absOut)) {
     return refuse("proof", {
       code: "proof_out_in_qa",
       out_path: outOpt,
@@ -2095,19 +2986,33 @@ function runProof(deps, ctx) {
 }
 
 /**
- * The `execute` mode for `qa.mjs` (`plan`, `next`, `record`, `ingest`, `proof`).
+ * The `execute` mode for `qa.mjs` (`task-plan`, `plan`, `next`, `record`, `ingest`, `proof`).
  * @param {ExecuteDeps} [deps]
  * @returns {V2Mode}
  */
 export function executeMode(deps = EXECUTE_DEFAULT_DEPS) {
   return {
-    usage: "execute <plan [--plan <release-id> | <scope...>] | next --dir <run-dir> | record --dir <run-dir> --input <file> | ingest --dir <run-dir> | proof --execution <path>... [--out <file>]>",
+    usage: "execute <task-plan <task-id> [--depth <direct|regression|full>] [--feature <slug>...] [--out <file>] | plan [--plan <release-id> | --task <task-id> | <scope...>] | next --dir <run-dir> | record --dir <run-dir> --input <file> | ingest --dir <run-dir> | proof --execution <path>... [--out <file>]>",
     actions: {
+      "task-plan": {
+        usage: "execute task-plan <task-id> [--depth <direct|regression|full>] [--feature <slug>...] [--out <file>]",
+        options: {
+          depth: "value",
+          feature: "values",
+          out: "value",
+        },
+        positionals: { min: 1, max: 1 },
+        run: (args, ctx) => runTaskPlan(deps, args, ctx),
+      },
       plan: {
-        usage: "execute plan [--plan <release-id> | <scope...>] [--priority <P0|P1|P2>...] [--feature <slug>...] [--target <name>] [--mode <auto|browser|api>] [--role <name> | --default-role <name> | --unauthenticated]",
+        usage: "execute plan [--plan <release-id> | --task <task-id> [--depth <direct|regression|full>] | <scope...>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>...] [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>...] [--target <name>] [--mode <auto|browser|api>] [--role <name> | --default-role <name> | --unauthenticated]",
         options: {
           plan: "value",
+          task: "value",
+          depth: "value",
+          risk: "values",
           priority: "values",
+          disposition: "values",
           feature: "values",
           target: "value",
           mode: "value",

@@ -24,6 +24,7 @@ import { BUG_ID, CASE_ID, drawId } from "./keys.mjs";
 import { localOriginAliases } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
+import { PASSTHROUGH_WRITE_CODES } from "./schema.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { KnownSecretInput, OriginAlias } from "../credentials.mjs" */
@@ -258,7 +259,7 @@ function safeReaddir(deps, dirPath) {
  * @returns {BugModeRefusal}
  */
 function mapWriteRefusal(refusal) {
-  if (BUG_REFUSAL_CODE_SET.has(refusal.code)) return refusal;
+  if (BUG_REFUSAL_CODE_SET.has(refusal.code) || PASSTHROUGH_WRITE_CODES.includes(refusal.code)) return refusal;
   if (refusal.code === "invalid_input") return { ...refusal, code: "bug_invalid_payload" };
   return { ...refusal, code: "write_failed" };
 }

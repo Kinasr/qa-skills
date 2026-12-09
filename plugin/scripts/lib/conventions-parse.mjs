@@ -9,7 +9,7 @@ import { credentialIn, tokenIn } from "./credentials.mjs";
 
 /**
  * Canonical section IDs routed from `.qa/conventions.md` into skill briefs.
- * @typedef {"general" | "test-design" | "test-code" | "test-data" | "bug-reports" | "requirements"} ConventionsTopic
+ * @typedef {"general" | "test-design" | "test-code" | "test-data" | "bug-reports" | "requirements" | "audit"} ConventionsTopic
  */
 
 /**
@@ -101,6 +101,7 @@ export const CANONICAL_SECTIONS = Object.freeze({
   "test-data": "## Test Data & Execution",
   "bug-reports": "## Bug Reports",
   requirements: "## Requirements & Deep Dive",
+  audit: "## Audit",
 });
 
 /**
@@ -459,9 +460,22 @@ export function validateConventions(parsed, options = {}) {
     });
   }
 
+  let inPriorityRubricSubsection = false;
   for (const entry of parsed.lines) {
-    if (entry.fenced || !RULE_HINT_SECTIONS.has(entry.section)) continue;
+    if (entry.fenced) continue;
+    if (entry.section !== "test-design") {
+      inPriorityRubricSubsection = false;
+    } else if (/^##\s+/.test(entry.text)) {
+      inPriorityRubricSubsection = false;
+    } else if (/^###\s+priority(?:\s+rubric)?\s*$/i.test(entry.text)) {
+      inPriorityRubricSubsection = true;
+      continue;
+    } else if (/^###(?:\s|$)/.test(entry.text)) {
+      inPriorityRubricSubsection = false;
+    }
+    if (!RULE_HINT_SECTIONS.has(entry.section)) continue;
     if (/^##\s+/.test(entry.text) || entry.section === "frontmatter") continue;
+    if (entry.section === "test-design" && inPriorityRubricSubsection) continue;
     const sutHits = namesOfTheSystem(entry.text, { trackerPattern, roles });
     const hasOutcome = OUTCOME.test(entry.text);
     if (!sutHits.length && !hasOutcome) continue;
@@ -478,4 +492,74 @@ export function validateConventions(parsed, options = {}) {
   }
 
   return { errors, warnings, secrets };
+}
+
+/**
+ * Extracts per-tier priority rubric overrides (`P0`–`P3`) from non-fenced lines inside a
+ * `### Priority` or `### Priority Rubric` subsection under `## Test Design`.
+ * @param {ConventionsParsed} parsed
+ * @returns {Partial<Record<"P0" | "P1" | "P2" | "P3", string>>}
+ */
+export function extractPriorityRubricOverrides(parsed) {
+  /** @type {Partial<Record<"P0" | "P1" | "P2" | "P3", string>>} */
+  const overrides = {};
+  let inSubsection = false;
+  /** @type {"P0" | "P1" | "P2" | "P3" | null} */
+  let activeTier = null;
+  /** @type {string[]} */
+  let activeLines = [];
+
+  const flush = () => {
+    if (activeTier !== null) {
+      const text = activeLines.join(" ").replace(/\s+/g, " ").trim();
+      if (text) overrides[activeTier] = text;
+    }
+    activeTier = null;
+    activeLines = [];
+  };
+
+  for (const entry of parsed.lines) {
+    if (entry.fenced) continue;
+    if (entry.section !== "test-design") {
+      flush();
+      inSubsection = false;
+      continue;
+    }
+    if (/^##\s+/.test(entry.text)) {
+      flush();
+      inSubsection = false;
+      continue;
+    }
+    if (/^###\s+priority(?:\s+rubric)?\s*$/i.test(entry.text)) {
+      flush();
+      inSubsection = true;
+      continue;
+    }
+    if (/^###(?:\s|$)/.test(entry.text)) {
+      flush();
+      inSubsection = false;
+      continue;
+    }
+    if (!inSubsection) continue;
+
+    const trimmed = entry.text.trim();
+    if (!trimmed) {
+      flush();
+      continue;
+    }
+    const tierMatch = /^(?:[-*+]\s+|\d+\.\s+)?(?:\*\*|`)?(P[0-3])(?:\*\*|`)*(?:\s*[:—–](?:\*\*|`)*\s+|\s+-(?:\*\*|`)*\s+)(.+)$/i.exec(trimmed);
+    if (tierMatch) {
+      flush();
+      activeTier = /** @type {"P0" | "P1" | "P2" | "P3"} */ (tierMatch[1].toUpperCase());
+      activeLines.push(tierMatch[2].trim());
+      continue;
+    }
+    if (activeTier !== null && /^\s+\S/.test(entry.text)) {
+      activeLines.push(trimmed);
+    } else {
+      flush();
+    }
+  }
+  flush();
+  return overrides;
 }

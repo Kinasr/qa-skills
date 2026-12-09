@@ -30,7 +30,7 @@ node <this skill's directory>/../../scripts/qa.mjs ask <query...> [--feature <sl
 ## Steps
 
 1. **Search the v2 knowledge graph.** Extract 2–6 concise domain keywords and synonyms from the user's question (rather than passing a full prose sentence verbatim) and run `qa.mjs ask <query...> [--feature <slug>] [--limit <n>]` (default limit is 25). When `--feature <slug>` is omitted, search across all Features; when matches are partial or empty, note any graph diagnostics returned and retry with alternative domain synonyms if needed.
-2. **Verify quotes in `.qa/features/`.** Read only the cited `.qa/features/<feature>.md` Feature files and `.qa/features/<feature>/<scenario>.md` scenario files to inspect full Rule statements and linked Test Cases.
+2. **Verify quotes in `.qa/features/`.** Read only the cited `.qa/features/<feature>/rules.md` Feature files and `.qa/features/<feature>/<scenario>.md` scenario files to inspect full Rule statements and linked Test Cases.
 3. **Answer from quoted Rules only.**
    - Quote each governing Rule verbatim with its Feature, Rule ID, and `file:line` citation; never restate a Rule or infer unstated claims.
    - If a Rule carries a Waiver, state its reason and never recommend writing a Test Case for it.

@@ -1,6 +1,6 @@
 # Picking and verifying Tier model labels
 
-A **Tier** binds a delegation weight in `.qa/project.md` (`schema_version: 8`) under `tiers`:
+A **Tier** binds a delegation weight in `.qa/project.md` (`schema_version: 10`) under `tiers`:
 
 - `deep`: hard judgement and auditing
 - `standard`: test case filling and design

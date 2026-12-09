@@ -48,6 +48,7 @@ import { toPosix } from "./schema.mjs";
  *   mode: ExecutionMode,
  *   dirty: boolean,
  *   plan_id: string | null,
+ *   task_id?: string | null,
  *   local_override?: boolean,
  *   automations: ExecutionAutomationEntry[],
  *   cases: ExecutionCaseEntry[],
@@ -91,6 +92,7 @@ export const REQUIRED_EXECUTION_FRONTMATTER_KEYS = Object.freeze([
 /** @type {readonly string[]} */
 export const OPTIONAL_EXECUTION_FRONTMATTER_KEYS = Object.freeze([
   "plan_id",
+  "task_id",
   "local_override",
 ]);
 

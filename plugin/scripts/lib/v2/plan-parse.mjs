@@ -10,12 +10,17 @@ import { CASE_ID } from "./keys.mjs";
 import { normalizeText } from "./parse.mjs";
 import {
   ARCHIVED_PLAN_FRONTMATTER_KEYS,
+  BASELINE_MODES,
   OPEN_PLAN_FRONTMATTER_KEYS,
+  OPTIONAL_PLAN_FRONTMATTER_KEYS,
+  isValidBaselineMode,
   isValidPlanStatus,
   isValidReleaseId,
+  sortAndCountPlanCases,
 } from "./plan-schema.mjs";
 
-/** @import { ArchivedPlanDoc, Disposition, OpenPlanDoc, PlanRefusal, PlanStatus, Priority } from "./plan-schema.mjs" */
+/** @import { CasePriority } from "./schema.mjs" */
+/** @import { ArchivedPlanDoc, BaselineMode, Disposition, InclusionSource, OpenPlanDoc, PlanCounts, PlanRefusal, PlanStatus, RiskTier } from "./plan-schema.mjs" */
 
 /**
  * Input shape accepted by `renderOpenPlan`.
@@ -23,6 +28,7 @@ import {
  *   release_id: string,
  *   status?: "open",
  *   base_ref: string | null,
+ *   baseline?: BaselineMode,
  *   tasks: readonly string[],
  *   include_cases: readonly string[],
  *   include_features: readonly string[],
@@ -39,6 +45,7 @@ import {
  *   head_sha: string | null,
  *   base_ref: string | null,
  *   base_commit: string | null,
+ *   baseline: BaselineMode,
  *   shipped_tasks: readonly string[],
  *   rolled_over_tasks: readonly string[],
  *   include_cases: readonly string[],
@@ -53,8 +60,10 @@ import {
  * @typedef {{
  *   id: string,
  *   feature: string,
- *   priority: Priority,
+ *   priority: CasePriority | null,
+ *   risk_tier: RiskTier,
  *   disposition: Disposition,
+ *   inclusion_sources?: readonly InclusionSource[],
  *   actions: readonly string[],
  *   min_hop: number | null,
  *   collision_reasons?: readonly string[],
@@ -65,16 +74,8 @@ import {
  */
 
 /**
- * Priority and disposition counts for `## Release Summary`.
- * @typedef {{
- *   total: number,
- *   P0: number,
- *   P1: number,
- *   P2: number,
- *   manual_required: number,
- *   automated_conditional: number,
- *   verified_skip: number,
- * }} ArchivedPlanCounts
+ * Orthogonal risk, priority, and disposition counts for `## Release Summary`.
+ * @typedef {PlanCounts} ArchivedPlanCounts
  */
 
 /**
@@ -96,7 +97,7 @@ import {
 
 /**
  * Result of `parsePlan`.
- * @typedef {{ ok: true, doc: OpenPlanDoc | (ArchivedPlanDoc & { body: string }) } | { ok: false, refusal: PlanRefusal }} ParsePlanResult
+ * @typedef {{ ok: true, doc: OpenPlanDoc | (ArchivedPlanDoc & { body: string }), warnings?: string[] } | { ok: false, refusal: PlanRefusal }} ParsePlanResult
  */
 
 /**
@@ -108,7 +109,10 @@ const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
 const CASE_TABLE_HEADERS = Object.freeze([
   "Case",
   "Feature",
+  "Risk Tier",
+  "Priority",
   "Disposition",
+  "Inclusion Sources",
   "Actions",
   "Min Hop",
   "Collision Reasons",
@@ -116,6 +120,13 @@ const CASE_TABLE_HEADERS = Object.freeze([
   "Automates",
   "Proof Rejection Reasons",
 ]);
+/** @type {Readonly<Record<InclusionSource, number>>} */
+const INCLUSION_ORDER = Object.freeze({
+  impact: 0,
+  audit_impact: 1,
+  explicit_include: 2,
+  baseline_p0: 3,
+});
 
 /**
  * Parses and validates an open `.qa/plans/<release-id>.md` or archived
@@ -182,7 +193,9 @@ export function parsePlan(text, options = {}) {
       doc: {
         ...fm.frontmatter,
         notes: body.notes,
+        ...(fm.warnings.length > 0 && { warnings: fm.warnings }),
       },
+      ...(fm.warnings.length > 0 && { warnings: fm.warnings }),
     };
   }
 
@@ -227,6 +240,14 @@ export function renderOpenPlan(doc) {
   const baseRefCheck = validateNullableScalar(doc.base_ref, "base_ref");
   if ("refusal" in baseRefCheck) return { ok: false, refusal: baseRefCheck.refusal };
 
+  const baseline = doc.baseline === undefined ? "all" : doc.baseline;
+  if (!isValidBaselineMode(baseline)) {
+    return fail("plan_invalid_frontmatter", `\`baseline\` must be one of ${BASELINE_MODES.join(", ")}.`, {
+      field: "baseline",
+      value: doc.baseline,
+    });
+  }
+
   const tasksCheck = validateHardenedIdList(doc.tasks, "tasks");
   if ("refusal" in tasksCheck) return { ok: false, refusal: tasksCheck.refusal };
 
@@ -244,6 +265,7 @@ export function renderOpenPlan(doc) {
     release_id: doc.release_id,
     status: "open",
     base_ref: baseRefCheck.value,
+    baseline,
     tasks: tasksCheck.items,
     include_cases: casesCheck.items,
     include_features: featuresCheck.items,
@@ -254,6 +276,7 @@ export function renderOpenPlan(doc) {
       scalarYamlLine("release_id", doc.release_id),
       scalarYamlLine("status", "open"),
       scalarYamlLine("base_ref", baseRefCheck.value),
+      scalarYamlLine("baseline", baseline),
       ...listYamlLines("tasks", tasksCheck.items),
       ...listYamlLines("include_cases", casesCheck.items),
       ...listYamlLines("include_features", featuresCheck.items),
@@ -306,6 +329,13 @@ export function renderArchivedPlan(doc, sections = {}) {
   const baseCommitCheck = validateNullableScalar(doc.base_commit, "base_commit");
   if ("refusal" in baseCommitCheck) return { ok: false, refusal: baseCommitCheck.refusal };
 
+  if (!isValidBaselineMode(doc.baseline)) {
+    return fail("plan_invalid_frontmatter", `Archived plan \`baseline\` must be one of ${BASELINE_MODES.join(", ")}.`, {
+      field: "baseline",
+      value: doc.baseline,
+    });
+  }
+
   const shippedCheck = validateHardenedIdList(doc.shipped_tasks, "shipped_tasks");
   if ("refusal" in shippedCheck) return { ok: false, refusal: shippedCheck.refusal };
 
@@ -335,6 +365,7 @@ export function renderArchivedPlan(doc, sections = {}) {
     head_sha: headShaCheck.value,
     base_ref: baseRefCheck.value,
     base_commit: baseCommitCheck.value,
+    baseline: doc.baseline,
     shipped_tasks: shippedCheck.items,
     rolled_over_tasks: rolledOverCheck.items,
     include_cases: casesCheck.items,
@@ -351,6 +382,7 @@ export function renderArchivedPlan(doc, sections = {}) {
       scalarYamlLine("head_sha", headShaCheck.value),
       scalarYamlLine("base_ref", baseRefCheck.value),
       scalarYamlLine("base_commit", baseCommitCheck.value),
+      scalarYamlLine("baseline", doc.baseline),
       ...listYamlLines("shipped_tasks", shippedCheck.items),
       ...listYamlLines("rolled_over_tasks", rolledOverCheck.items),
       ...listYamlLines("include_cases", casesCheck.items),
@@ -362,11 +394,12 @@ export function renderArchivedPlan(doc, sections = {}) {
   );
   if ("refusal" in yamlRes) return { ok: false, refusal: yamlRes.refusal };
 
-  const allCases = [...(sections.cases ?? [])];
-  const counts = sections.counts ?? deriveCounts(allCases);
-  const p0Cases = sortCaseRows(allCases.filter((c) => c.priority === "P0"));
-  const p1Cases = sortCaseRows(allCases.filter((c) => c.priority === "P1"));
-  const p2Cases = sortCaseRows(allCases.filter((c) => c.priority === "P2"));
+  const sorted = sortAndCountPlanCases(sections.cases ?? []);
+  const allCases = sorted.cases;
+  const counts = sections.counts ?? sorted.counts;
+  const manualCases = allCases.filter((c) => c.disposition === "manual_required");
+  const autoCases = allCases.filter((c) => c.disposition === "automated_conditional");
+  const skipCases = allCases.filter((c) => c.disposition === "verified_skip");
   const baseCheckStatus = sections.base_check_status ?? (baseCommitCheck.value !== null ? "checked" : "unchecked");
   const warnings = [...(sections.warnings ?? [])].sort(compareCodeUnits);
 
@@ -377,8 +410,11 @@ export function renderArchivedPlan(doc, sections = {}) {
     "## Release Summary",
     "",
     `- Total Cases: ${counts.total}`,
-    `- Priorities: P0=${counts.P0}, P1=${counts.P1}, P2=${counts.P2}`,
-    `- Dispositions: manual_required=${counts.manual_required}, automated_conditional=${counts.automated_conditional}, verified_skip=${counts.verified_skip}`,
+    `- Risk Tiers: high=${counts.by_risk_tier.high}, medium=${counts.by_risk_tier.medium}, baseline=${counts.by_risk_tier.baseline}`,
+    `- Dispositions: manual_required=${counts.by_disposition.manual_required}, automated_conditional=${counts.by_disposition.automated_conditional}, verified_skip=${counts.by_disposition.verified_skip}`,
+    `- Case Priorities: P0=${counts.by_priority.P0}, P1=${counts.by_priority.P1}, P2=${counts.by_priority.P2}, P3=${counts.by_priority.P3}, unclassified=${counts.by_priority.unclassified}`,
+    `- Baseline Mode: ${doc.baseline}`,
+    `- Unautomated Baseline P0: ${counts.unautomated_baseline_p0}`,
     `- Shipped Tasks: ${shippedCheck.items.length > 0 ? shippedCheck.items.join(", ") : "none"}`,
     `- Rolled-Over Tasks: ${rolledOverCheck.items.length > 0 ? rolledOverCheck.items.join(", ") : "none"}`,
     `- Base Check Status: ${singleLine(baseCheckStatus)}`,
@@ -388,9 +424,9 @@ export function renderArchivedPlan(doc, sections = {}) {
     parts.push(`- Risk Acceptance: ${riskAcceptCheck.value}`);
   }
 
-  parts.push("", "## P0 — Must Run", "", renderCaseTableOrNone(p0Cases));
-  parts.push("", "## P1 — Targeted Regression", "", renderCaseTableOrNone(p1Cases));
-  parts.push("", "## P2 — Automation & Verified Skips", "", renderCaseTableOrNone(p2Cases));
+  parts.push("", "## Manual Required", "", renderCaseTableOrNone(manualCases));
+  parts.push("", "## Automated Conditional", "", renderCaseTableOrNone(autoCases));
+  parts.push("", "## Verified Skip", "", renderCaseTableOrNone(skipCases));
 
   const uncovered = [...(sections.uncovered_affected_rules ?? [])].sort(compareCodeUnits);
   parts.push(
@@ -468,10 +504,15 @@ export function renderArchivedPlan(doc, sections = {}) {
 /**
  * @param {Record<string, unknown>} data
  * @param {Record<string, number>} keyLines
- * @returns {{ frontmatter: Omit<OpenPlanDoc, "notes"> } | { refusal: PlanRefusal }}
+ * @returns {{ frontmatter: Omit<OpenPlanDoc, "notes" | "warnings">, warnings: string[] } | { refusal: PlanRefusal }}
  */
 function validateOpenFrontmatter(data, keyLines) {
-  const keyCheck = validateFrontmatterKeySet(data, keyLines, OPEN_PLAN_FRONTMATTER_KEYS);
+  const keyCheck = validateFrontmatterKeySet(
+    data,
+    keyLines,
+    OPEN_PLAN_FRONTMATTER_KEYS,
+    OPTIONAL_PLAN_FRONTMATTER_KEYS,
+  );
   if (keyCheck) return { refusal: keyCheck };
 
   const releaseId = data.release_id;
@@ -488,6 +529,25 @@ function validateOpenFrontmatter(data, keyLines) {
   const baseRef = validateNullableScalar(data.base_ref, "base_ref", keyLines.base_ref);
   if ("refusal" in baseRef) return baseRef;
 
+  /** @type {BaselineMode} */
+  let baseline = "none";
+  /** @type {string[]} */
+  const warnings = [];
+  if (Object.hasOwn(data, "baseline")) {
+    if (!isValidBaselineMode(data.baseline)) {
+      return {
+        refusal: makeRefusal("plan_invalid_frontmatter", `\`baseline\` must be one of ${BASELINE_MODES.join(", ")}.`, {
+          field: "baseline",
+          value: data.baseline,
+          line: keyLines.baseline ?? 2,
+        }),
+      };
+    }
+    baseline = data.baseline;
+  } else {
+    warnings.push("legacy_baseline_defaulted_none");
+  }
+
   const tasks = validateHardenedIdList(data.tasks, "tasks", keyLines.tasks);
   if ("refusal" in tasks) return tasks;
 
@@ -502,10 +562,12 @@ function validateOpenFrontmatter(data, keyLines) {
       release_id: releaseId,
       status: "open",
       base_ref: baseRef.value,
+      baseline,
       tasks: tasks.items,
       include_cases: includeCases.items,
       include_features: includeFeatures.items,
     },
+    warnings,
   };
 }
 
@@ -515,7 +577,12 @@ function validateOpenFrontmatter(data, keyLines) {
  * @returns {{ frontmatter: Omit<ArchivedPlanDoc, "body"> } | { refusal: PlanRefusal }}
  */
 function validateArchivedFrontmatter(data, keyLines) {
-  const keyCheck = validateFrontmatterKeySet(data, keyLines, ARCHIVED_PLAN_FRONTMATTER_KEYS);
+  const keyCheck = validateFrontmatterKeySet(
+    data,
+    keyLines,
+    ARCHIVED_PLAN_FRONTMATTER_KEYS,
+    OPTIONAL_PLAN_FRONTMATTER_KEYS,
+  );
   if (keyCheck) return { refusal: keyCheck };
 
   const releaseId = data.release_id;
@@ -540,6 +607,25 @@ function validateArchivedFrontmatter(data, keyLines) {
 
   const baseCommit = validateNullableScalar(data.base_commit, "base_commit", keyLines.base_commit);
   if ("refusal" in baseCommit) return baseCommit;
+
+  /** @type {BaselineMode | null} */
+  let baseline = null;
+  if (Object.hasOwn(data, "baseline") && data.baseline !== null) {
+    if (!isValidBaselineMode(data.baseline)) {
+      return {
+        refusal: makeRefusal(
+          "plan_invalid_frontmatter",
+          `\`baseline\` must be one of ${BASELINE_MODES.join(", ")} or \`null\`.`,
+          {
+            field: "baseline",
+            value: data.baseline,
+            line: keyLines.baseline ?? 2,
+          },
+        ),
+      };
+    }
+    baseline = data.baseline;
+  }
 
   const shippedTasks = validateHardenedIdList(data.shipped_tasks, "shipped_tasks", keyLines.shipped_tasks);
   if ("refusal" in shippedTasks) return shippedTasks;
@@ -567,6 +653,7 @@ function validateArchivedFrontmatter(data, keyLines) {
       head_sha: headSha.value,
       base_ref: baseRef.value,
       base_commit: baseCommit.value,
+      baseline,
       shipped_tasks: shippedTasks.items,
       rolled_over_tasks: rolledOverTasks.items,
       include_cases: includeCases.items,
@@ -580,19 +667,20 @@ function validateArchivedFrontmatter(data, keyLines) {
 /**
  * @param {Record<string, unknown>} data
  * @param {Record<string, number>} keyLines
- * @param {readonly string[]} allowedKeys
+ * @param {readonly string[]} requiredKeys
+ * @param {readonly string[]} [optionalKeys]
  * @returns {PlanRefusal | null}
  */
-function validateFrontmatterKeySet(data, keyLines, allowedKeys) {
+function validateFrontmatterKeySet(data, keyLines, requiredKeys, optionalKeys = []) {
   for (const key of Object.keys(data)) {
-    if (!allowedKeys.includes(key)) {
+    if (!requiredKeys.includes(key) && !optionalKeys.includes(key)) {
       return makeRefusal("plan_invalid_frontmatter", `Unexpected frontmatter key \`${key}\`.`, {
         field: key,
         line: keyLines[key] ?? 2,
       });
     }
   }
-  for (const key of allowedKeys) {
+  for (const key of requiredKeys) {
     if (!Object.hasOwn(data, key)) {
       return makeRefusal("plan_invalid_frontmatter", `Missing required frontmatter key \`${key}\`.`, {
         field: key,
@@ -869,41 +957,6 @@ function renderAndVerifyYaml(yamlLines, expected) {
 }
 
 /**
- * @param {readonly ArchivedPlanCaseRow[]} cases
- * @returns {ArchivedPlanCounts}
- */
-function deriveCounts(cases) {
-  /** @type {ArchivedPlanCounts} */
-  const counts = {
-    total: cases.length,
-    P0: 0,
-    P1: 0,
-    P2: 0,
-    manual_required: 0,
-    automated_conditional: 0,
-    verified_skip: 0,
-  };
-  for (const c of cases) {
-    counts[c.priority]++;
-    counts[c.disposition]++;
-  }
-  return counts;
-}
-
-/**
- * @param {readonly ArchivedPlanCaseRow[]} rows
- * @returns {ArchivedPlanCaseRow[]}
- */
-function sortCaseRows(rows) {
-  return [...rows].sort((a, b) => {
-    const hopA = a.min_hop ?? Number.POSITIVE_INFINITY;
-    const hopB = b.min_hop ?? Number.POSITIVE_INFINITY;
-    if (hopA !== hopB) return hopA - hopB;
-    return compareCodeUnits(a.id, b.id);
-  });
-}
-
-/**
  * @param {readonly ArchivedPlanCaseRow[]} rows
  * @returns {string}
  */
@@ -912,7 +965,12 @@ function renderCaseTableOrNone(rows) {
   const tableRows = rows.map((c) => [
     c.id,
     c.feature,
+    c.risk_tier,
+    c.priority ?? "unclassified",
     c.disposition,
+    [...(c.inclusion_sources ?? [])].sort(
+      (a, b) => (INCLUSION_ORDER[a] ?? 99) - (INCLUSION_ORDER[b] ?? 99),
+    ),
     [...c.actions].sort(compareCodeUnits),
     c.min_hop,
     [...(c.collision_reasons ?? [])].sort(compareCodeUnits),

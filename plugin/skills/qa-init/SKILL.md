@@ -1,12 +1,12 @@
 ---
 name: qa-init
-description: Initialize or update `.qa/project.md` (`schema_version: 8`), `.qa/` scaffolding, and the Agent pointer in `AGENTS.md` or `CLAUDE.md` from repository evidence.
+description: Initialize or update `.qa/project.md` (`schema_version: 10`), `.qa/` scaffolding, and the Agent pointer in `AGENTS.md` or `CLAUDE.md` from repository evidence.
 disable-model-invocation: true
 ---
 
 # /qa-init
 
-`/qa-init` initializes a v2 `.qa/` directory (`schema_version: 8`) or updates an existing v2 `.qa/project.md` from repository evidence, and offers to write or upgrade the Agent pointer in `AGENTS.md` or `CLAUDE.md`.
+`/qa-init` initializes a v2 `.qa/` directory (`schema_version: 10`) or updates an existing v2 `.qa/project.md` from repository evidence, and offers to write or upgrade the Agent pointer in `AGENTS.md` or `CLAUDE.md`.
 
 ## Invariants
 
@@ -30,16 +30,16 @@ Commands that take `--input <file>` read JSON from a file you write in an OS tem
 | Action | Purpose |
 |---|---|
 | `state` | Inspect `.qa/` initialization state, existing `schema_version`, loaded project configuration, and the Agent pointer status in `AGENTS.md` and `CLAUDE.md` |
-| `apply --input <file>` | Validate and atomically write `.qa/` files only (`.qa/project.md` with `schema_version: 8`, optional `.qa/project.local.md` local Target overrides, optional `.qa/conventions.md`, scaffold `.qa/` directories) and update `.gitignore` |
+| `apply --input <file>` | Validate and atomically write `.qa/` files only (`.qa/project.md` with `schema_version: 10`, optional `.qa/project.local.md` local Target overrides, optional `.qa/conventions.md`, scaffold `.qa/` directories) and update `.gitignore` |
 | `pointer --input <file>` | Validate file hashes and atomically write or upgrade the Agent pointer in `AGENTS.md` or `CLAUDE.md` (and optional `@AGENTS.md` import) outside `.qa/` |
 
 **`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what failed and how to proceed without citing internal refusal codes, and stop.
 
 ## Steps
 
-1. **Check current initialization state.** Run `init state` first. If `.qa/` already holds a v1 or unsupported schema, report the refusal cleanly and stop. If `init state` reports a standing or validation issue on `.qa/project.local.md` or `.qa/access.local.md` (such as a tracked or unignored local file) or a linked-worktree notice that the main checkout holds local files not read here, explain it in plain words without blocking setup. On an existing `schema_version: 8` `.qa/project.md`, preserve existing settings unless the engineer asks to change them; if the engineer updates a shared Target currently shadowed by `.qa/project.local.md`, warn that the local override remains active on this checkout. Check the Agent pointer state returned by `init state` (whether a pointer is missing, present, outdated, edited, or in conflict; whether the guidance folder is writable; target file; `@AGENTS.md` import state; package-level scope; and the template block).
+1. **Check current initialization state.** Run `init state` first. If `.qa/` already holds a v1 or unsupported schema, report the refusal cleanly and stop. If `init state` reports a standing or validation issue on `.qa/project.local.md` or `.qa/access.local.md` (such as a tracked or unignored local file) or a linked-worktree notice that the main checkout holds local files not read here, explain it in plain words without blocking setup. On an existing `schema_version: 9` or `10` `.qa/project.md`, preserve existing settings unless the engineer asks to change them (note that `9` stays readable, while Test Case `priority` authoring and re-classification require `schema_version: 10`); if the engineer updates a shared Target currently shadowed by `.qa/project.local.md`, warn that the local override remains active on this checkout. Check the Agent pointer state returned by `init state` (whether a pointer is missing, present, outdated, edited, or in conflict; whether the guidance folder is writable; target file; `@AGENTS.md` import state; package-level scope; and the template block).
 2. **Gather project configuration and Agent pointer proposal.** Inspect build manifests, test directories, runner configs (`playwright`, `gradle`, `maven`), and guidance files (`AGENTS.md`, `CLAUDE.md`, `README*`) to propose:
-   - `schema_version: 8` in `.qa/project.md` frontmatter (`type: project`, `key: project`)
+   - `schema_version: 10` in `.qa/project.md` frontmatter (`type: project`, `key: project`)
    - `targets`: named non-production HTTP(S) origins (`{ <name>: <origin-url> }`) without credentials in URLs; ask the engineer when unknown. If the engineer wants a machine-local origin (such as a LAN host or personal port) without editing committed `.qa/project.md`, offer an opt-in `.qa/project.local.md` containing only `targets` for existing shared slugs (never `schema_version`, other keys, or local-only slugs).
    - `stack`, `test_runner`, `module_paths`, `annotation_map` (inline YAML map, e.g. `annotation_map: {automation_key: [tag]}`), and `automation_key_pattern` or `automation_key_mint` when detected or requested. For Playwright (`ts-playwright`), `@` prefixes on `{ tag: '@...' }` are stripped before matching `automation_key_pattern`, so define `automation_key_pattern` without a leading `@` (e.g. `aut_[0-9a-z]{8}`).
 
@@ -49,7 +49,7 @@ Commands that take `--input <file>` read JSON from a file you write in an OS tem
      ---
      type: project
      key: project
-     schema_version: 8
+     schema_version: 10
      targets:
        local: http://localhost:3000
      stack: ts-playwright
@@ -62,7 +62,7 @@ Commands that take `--input <file>` read JSON from a file you write in an OS tem
      ```
 
    - `tiers` (`deep`, `standard`, `light`) and optional `concurrency_cap`, following [the Tier reference](references/tiers.md) (unpicked Tiers default to `inherit`)
-   - optional `.qa/conventions.md` guidance under canonical `##` headings (`## General`, `## Test Design`, `## Test Code`, `## Test Data & Execution`, `## Bug Reports`, `## Requirements & Deep Dive`)
+   - optional `.qa/conventions.md` guidance under canonical `##` headings (`## General`, `## Test Design`, `## Test Code`, `## Test Data & Execution`, `## Bug Reports`, `## Requirements & Deep Dive`, `## Audit`). When defining a team Test Case priority rubric that overrides the built-in defaults, place it inside `## Test Design` under a `### Priority` or `### Priority Rubric` subsection (omit the built-in default priority rubric from `.qa/conventions.md` so the file stays concise and avoids unnecessary warnings).
    - repo-root `.gitignore` lines for `.qa/auth` and `.qa/.cache/` (and when local overrides are used, offer appending `/.qa/project.local.md` and `/.qa/access.local.md` to root `.gitignore`, or explain that the engineer can add those lines to `.git/info/exclude` instead to keep `.gitignore` clean on an active branch; if a local file is already tracked in Git, remind them to untrack it with `git rm --cached` first)
    - **Agent pointer** (offer only when the guidance folder is writable and the pointer is missing or outdated): propose writing or upgrading the marked template block into the reported target file (`AGENTS.md` or `CLAUDE.md`; if neither exists yet, ask the engineer to choose `AGENTS.md` or `CLAUDE.md`), showing the target file and template block in chat. Do not offer a pointer write when the pointer is present, edited, in conflict, or not writable.
    - **`@AGENTS.md` import line** (offer as a separate item when the guidance folder is writable, the import is missing in `CLAUDE.md`, and the pointer is not in conflict—including when `AGENTS.md` is chosen for a new setup): propose appending `@AGENTS.md` to `CLAUDE.md`. Either item may be accepted or declined independently, and one reply can accept both.

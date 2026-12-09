@@ -2,11 +2,13 @@
 
 Shared procedure for read-only live application observation (Tier 4) using `qa.mjs probe`. Follow [audit-format.md](audit-format.md) for finding prefixes and the 4-Tier Source Authority Ladder.
 
+Apply the `conventions` (`## General` and `## Audit`) the `/qa-audit` orchestrator passes, or read those sections from `.qa/conventions.md` directly when running standalone. They steer audit workflow, scope focus, finding-priority rubric, and phrasing only and never override Invariants, the 4-Tier Source Authority Ladder, or committed `.qa/features/` Rules.
+
 ## 1. Strictly Read-Only Scope
 
 - **Non-production targets only:** `probe open` pins the URL origin against configured `targets` (shared `.qa/project.md` with any `.qa/project.local.md` override). Discover configured target URLs from CLI output (`qa.mjs init state` or `qa.mjs access check`) rather than reading `.qa/project.md` directly.
 - **No state mutations:** `qa-probe` never submits forms, never uploads files, never modifies browser routes interactively, and never accepts dialogs. State-mutating testing belongs in `/qa-execute`.
-- **No interactive login:** `--role <name>` resolves read-only `header_via` HTTP credentials and pre-saved `login_state` cookies from `.qa/access.md` (with `.qa/access.local.md` applied on top, or standalone `.qa/access.local.md`; legacy `train/access.md` cannot be combined with `.qa/access.local.md`). If a role requires password/form sign-in without saved state, stop and instruct the engineer to save state with `/qa-access`; never ask the engineer for credentials or passwords.
+- **CLI-owned pre-login, never agent-driven login:** `--role <name>` resolves `header_via` HTTP credentials, pre-saved `login_state` cookies, or password-based Access notes from `.qa/access.md` (with `.qa/access.local.md` applied on top, or standalone `.qa/access.local.md`; legacy `train/access.md` cannot be combined with `.qa/access.local.md`). For password-based notes, `qa.mjs probe open` performs an isolated CLI-owned pre-login and hands off temporary storage state to the read-only probe session—the agent never sees passwords or invokes interactive login commands. If a role requires SSO, MFA, or multi-step sign-in without saved state, stop and instruct the engineer to save state with `/qa-access`; never ask the engineer for credentials or passwords.
 - **No `.qa/observations/`:** never read from or write to `.qa/observations/`. All probe evidence goes into `## Observed Facts` via `audit reconcile` (when orchestrated) or into chat (when standalone).
 
 ## 2. Shared 40-Action Budget and CLI Calls
@@ -59,5 +61,11 @@ node <this skill's directory>/../../scripts/qa.mjs graph lookup <id>
 
 Format each observed fact as a concise, chronological single-line statement naming the route/endpoint, observed state or status, and any discrepancy against Tiers 1–3 or `.qa/` Rules:
 
-- **Under `/qa-audit`:** return `observed_facts` (single-line strings) plus any `C-xx` / `G-xx` / `W-xx` / `Q-xx` `upsert_findings` for `qa.mjs audit reconcile <task-id> --input <file>`.
-- **Standalone (`/qa-probe`):** print `## Observed Facts` and any discrepancies against `.qa/` Rules in chat only. Do not write `.qa/audits/` or `.qa/observations/`.
+- **Under `/qa-audit`:** return `observed_facts` (single-line strings) plus any `C-xx` / `G-xx` / `W-xx` / `Q-xx` `upsert_findings` (with `priority` where assigned), `V-xx` `upsert_verified` candidates, and `I-xx` `upsert_impacts` candidates (cross-feature UI/state couplings or sanity check areas, deduplicated against compact existing `I-xx` entries) for `qa.mjs audit reconcile <task-id> --input <file>`.
+- **Settled findings:** omit `status` when updating a `[settled:...]` finding, since `audit reconcile` never changes it. Report a regression against a settled finding as a new `[open]` `C-xx` with `implicates` naming its settled Rule(s) (see [audit-format.md](audit-format.md)).
+- **Standalone (`/qa-probe`):** print `## Observed Facts`, any Verified behaviors (`V-xx`), and any discrepancies against `.qa/` Rules in chat only. Do not write `.qa/audits/` or `.qa/observations/`.
+
+## 5. Verified Behaviors and Priority
+
+- Report a `V-xx` only for live behavior the task's change directly exercises and that matches Tiers 1–3: `[pending-rule]` when no committed Rule covers it, or `[matches:rule_<8>[,rule_<8>...]]` when committed Rule(s) do. Apply the diff-scoped inclusion bar in [audit-format.md](audit-format.md), and never report behavior you did not observe in this probe.
+- Assign each finding a Finding Priority (`P0`–`P3`) using the `## Audit` rubric from the `conventions` when it defines one, otherwise the built-in rubric in [audit-format.md](audit-format.md); omit `priority` on a delta re-audit for findings whose severity has not changed so the stored value stays.

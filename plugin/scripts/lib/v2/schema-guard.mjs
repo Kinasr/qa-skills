@@ -4,7 +4,7 @@
 // ignores every other key. Pure: the caller reads the file.
 import { isMap, parseYaml } from "../dialect.mjs";
 import { automationKeyPattern, compileKeyPattern } from "../keys.mjs";
-import { SCHEMA_VERSION } from "./schema.mjs";
+import { MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION } from "./schema.mjs";
 import { diagnostic, normalizeText } from "./parse.mjs";
 
 /** @import { Diagnostic } from "./parse.mjs" */
@@ -12,6 +12,10 @@ import { diagnostic, normalizeText } from "./parse.mjs";
 // The v1 line a v1 tree belongs to; the refusal names it so the user knows which release to use.
 /** @type {string} */
 export const LAST_V1_RELEASE = "0.15";
+
+// The last release that reads `schema_version: 8` trees.
+/** @type {string} */
+export const LAST_V8_RELEASE = "0.16";
 
 /**
  * A refusal of the tree as a whole: its code, facts and hint.
@@ -49,7 +53,8 @@ export function readProject(projectText) {
   if (typeof declared !== "number" || !Number.isInteger(declared) || declared < 1) {
     return { refusal: malformed(declared, "`schema_version` must be a whole number.") };
   }
-  if (declared < SCHEMA_VERSION) return { refusal: v1(declared) };
+  if (declared < 8) return { refusal: v1(declared) };
+  if (declared < MIN_V2_SCHEMA_VERSION) return { refusal: upgradeRequired(declared) };
   if (declared > SCHEMA_VERSION) {
     return { refusal: { code: "schema_newer", declared, supported: SCHEMA_VERSION, hint: `This .qa/ needs a newer qa-skills; this one supports schema_version ${SCHEMA_VERSION}.` } };
   }
@@ -120,6 +125,25 @@ export function checkAutomationKeys(nodes, project) {
 }
 
 /**
+ * Enforces `project.version === SCHEMA_VERSION` for operations that author or mutate
+ * `schema_version: 10` fields (such as Test Case `priority`). Never auto-edits `.qa/project.md`.
+ * @param {Project} project
+ * @returns {{ ok: true } | { ok: false, refusal: SchemaRefusal }}
+ */
+export function requireWriteSchemaVersion(project) {
+  if (project.version >= SCHEMA_VERSION) return { ok: true };
+  return {
+    ok: false,
+    refusal: {
+      code: "schema_upgrade_required",
+      declared: project.version,
+      supported: SCHEMA_VERSION,
+      hint: `This .qa/ uses schema_version ${project.version}; Test Case \`priority\` writes require schema_version ${SCHEMA_VERSION}. Set \`schema_version: ${SCHEMA_VERSION}\` in \`.qa/project.md\` and run \`node plugin/scripts/qa.mjs graph lint\` to upgrade.`,
+    },
+  };
+}
+
+/**
  * The schema check alone: `null`, or the refusal `readProject` gives.
  * @param {string | null} projectText
  * @returns {SchemaRefusal | null}
@@ -135,6 +159,26 @@ export function checkSchema(projectText) {
  */
 function v1(declared) {
   return { code: "schema_v1_unsupported", declared, hint: `This .qa/ uses the v1 schema. Use a v1 qa-skills release (${LAST_V1_RELEASE}.x) with it.` };
+}
+
+/**
+ * @param {number} declared
+ * @returns {SchemaRefusal}
+ */
+function upgradeRequired(declared) {
+  const steps = [
+    "Rename any existing `.qa/features/<slug>/rules.md` (any case) that is a Test Scenario file, so the next step does not overwrite it.",
+    "For each Feature run `mkdir -p .qa/features/<slug>` and `git mv .qa/features/<slug>.md .qa/features/<slug>/rules.md`.",
+    `Set \`schema_version: ${SCHEMA_VERSION}\` in \`.qa/project.md\`.`,
+    "Run `node plugin/scripts/qa.mjs graph lint` to verify.",
+    `Commit the cutover before running \`impact\` or \`plan\`, or stay on qa-skills ${LAST_V8_RELEASE}.x with schema_version 8.`,
+  ];
+  return {
+    code: "schema_upgrade_required",
+    declared,
+    supported: SCHEMA_VERSION,
+    hint: `This .qa/ uses schema_version ${declared}; this qa-skills supports ${SCHEMA_VERSION}. Upgrade by hand: ${steps.map((s, i) => `${i + 1}. ${s}`).join(" ")}`,
+  };
 }
 
 /**

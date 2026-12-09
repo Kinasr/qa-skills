@@ -4,7 +4,7 @@
 // lint-skills reads the spec unchanged), and `ctx` is v2's. Modes: `check`, `graph`, `mint`,
 // `impact`, `probe`, `audit`, `feature`, `plan`, `init`, `access`, `ask`, `show`, `design`,
 // `execute`, `tester`, `bug`, `codegen`, `codefix`, `sync`, `publish`, `next`.
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ACCESS_DEFAULT_DEPS, accessMode } from "./access.mjs";
 import { ASK_DEFAULT_DEPS, askMode } from "./ask.mjs";
@@ -31,8 +31,9 @@ import { SYNC_DEFAULT_DEPS, syncMode } from "./sync.mjs";
 import { TESTER_DEFAULT_DEPS, testerMode } from "./tester.mjs";
 import { CASE_ID, RULE_ID, drawId } from "./keys.mjs";
 import { normalizeText, parseFile } from "./parse.mjs";
-import { LINT_CODES, inGraph, toPosix } from "./schema.mjs";
-import { checkAutomationKeys } from "./schema-guard.mjs";
+import { resolvesInside } from "../paths.mjs";
+import { LINT_CODES, classifyFeaturePath, featurePathRefusal, toPosix } from "./schema.mjs";
+import { checkAutomationKeys, requireWriteSchemaVersion } from "./schema-guard.mjs";
 import { usageError } from "./args.mjs";
 
 /** @import { WorkingGraph } from "./graph-index.mjs" */
@@ -109,30 +110,92 @@ const check = {
     const path = toPosix(relPath).replace(/^\.\//, "");
     const fromInput = ctx.options.input !== undefined;
     if (fromInput && ctx.options.stdin) throw usageError("Give `--input <file>` or `--stdin`, not both.", { mode: "check" });
-    if (!inGraph(path)) return { exit: 0, json: { mode: "check", ok: true, in_graph: false, diagnostics: [] } };
-    const text = fromInput || ctx.options.stdin ? ctx.readInput() : readExisting(ctx.root, path);
+    const layout = featurePathRefusal(path);
+    if (layout) return { exit: 1, json: { mode: "check", ok: false, refusals: [layout] } };
+    if (classifyFeaturePath(path).status !== "graph") {
+      return { exit: 0, json: { mode: "check", ok: true, in_graph: false, diagnostics: [] } };
+    }
+    let text;
+    if (fromInput || ctx.options.stdin) text = ctx.readInput();
+    else {
+      const existing = readExisting(ctx.root, path);
+      if (!existing.ok) return { exit: 1, json: { mode: "check", ok: false, refusals: [existing.refusal] } };
+      text = existing.content;
+    }
     const fragment = parseFile(path, text);
     const diagnostics = [...fragment.diagnostics, ...ctx.project.diagnostics, ...checkAutomationKeys(fragment.nodes, ctx.project)].sort(byDiagnostic);
     const errors = diagnostics.filter((d) => d.severity === "error");
     if (errors.length) {
       return { exit: 1, json: { mode: "check", ok: false, refusals: errors.map((d) => ({ ...d, hint: LINT_CODES[d.code].hint })) } };
     }
+    if (fragment.nodes.some((n) => n.kind === "case" && n.priority !== null)) {
+      const verCheck = requireWriteSchemaVersion(ctx.project);
+      if (!verCheck.ok) {
+        return { exit: 1, json: { mode: "check", ok: false, refusals: [{ ...verCheck.refusal, path }] } };
+      }
+    }
     return { exit: 0, json: { mode: "check", ok: true, in_graph: true, diagnostics } };
   },
 };
 
 /**
- * The existing file at `path` under `.qa/`, for `check` with neither `--input` nor `--stdin`.
+ * The existing file at `path` (`features/<feature>/<name>.md`) under `.qa/`, for `check` with
+ * neither `--input` nor `--stdin`. Each segment is looked up by its exact name in a directory
+ * listing, so a case-insensitive file system cannot answer for another casing. A link at any
+ * segment refuses `path_traversal`; an on-disk `rules.md` casing variant refuses
+ * `invalid_rules_filename` with its own path; a missing file or other casing mismatch is a usage
+ * error.
  * @param {string} root
  * @param {string} path
- * @returns {string}
+ * @returns {{ ok: true, content: string } | { ok: false, refusal: { code: string, path: string, paths: string[], hint: string } }}
  */
 function readExisting(root, path) {
-  try {
-    return readFileSync(join(root, path), "utf8");
-  } catch {
-    throw usageError("No file at that path under .qa/; pass the proposed content with `--input <file>`.", { mode: "check", path });
+  const missing = () => usageError("No file at that path under .qa/; pass the proposed content with `--input <file>`.", { mode: "check", path });
+  const segments = path.split("/");
+  let dir = root;
+  for (let i = 0; i < segments.length; i += 1) {
+    const segment = segments[i];
+    const walked = segments.slice(0, i).join("/");
+    const rel = (/** @type {string} */ name) => (walked ? `${walked}/${name}` : name);
+    /** @type {import("node:fs").Dirent[]} */
+    let listing;
+    try {
+      listing = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      throw missing();
+    }
+    const last = i === segments.length - 1;
+    if (last && segment === "rules.md") {
+      const variant = listing.find((e) => e.name !== segment && e.name.toLowerCase() === segment);
+      if (variant) return { ok: false, refusal: layoutFallback(rel(variant.name)) };
+    }
+    const entry = listing.find((e) => e.name === segment);
+    if (!entry) throw missing();
+    if (entry.isSymbolicLink()) return { ok: false, refusal: traversal(rel(segment)) };
+    dir = join(dir, segment);
   }
+  if (!resolvesInside(root, path)) return { ok: false, refusal: traversal(path) };
+  try {
+    return { ok: true, content: readFileSync(join(root, path), "utf8") };
+  } catch {
+    throw missing();
+  }
+}
+
+/**
+ * @param {string} path
+ * @returns {{ code: string, path: string, paths: string[], hint: string }}
+ */
+function traversal(path) {
+  return { code: "path_traversal", path, paths: [path], hint: "A symbolic link under `.qa/features/` is not followed; replace it with a real folder or file." };
+}
+
+/**
+ * @param {string} path
+ * @returns {{ code: string, path: string, paths: string[], hint: string }}
+ */
+function layoutFallback(path) {
+  return { code: "invalid_rules_filename", path, paths: [path], hint: "Rename the file to lowercase `rules.md`; the name is reserved for Feature Rules in any case." };
 }
 
 /**

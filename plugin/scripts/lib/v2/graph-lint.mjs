@@ -4,6 +4,7 @@
 // or a `graph` command; only `impact` refuses on some of its codes (R1). Pure.
 import { byCodeUnit, byDiagnostic, findCycles, inbound, lookup } from "./graph.mjs";
 import { diagnostic } from "./parse.mjs";
+import { P0_INFLATION_MAX_COUNT, P0_INFLATION_MAX_RATIO, P0_INFLATION_MIN_SUITE, featureRulesPath } from "./schema.mjs";
 import { checkAutomationKeys } from "./schema-guard.mjs";
 
 /** @import { Graph } from "./graph.mjs" */
@@ -26,6 +27,8 @@ export function lintGraph(g, project) {
     ...unresolved(g),
     ...cycles(g),
     ...uncovered(g),
+    ...missingFeatureRules(g),
+    ...checkP0Inflation(g),
   ];
   const seen = new Set();
   return diagnostics.sort(byDiagnostic).filter((d) => {
@@ -76,6 +79,47 @@ function cycles(g) {
 function uncovered(g) {
   return g.nodes.filter((n) => n.kind === "rule" && !inbound(g, n.id, "verifies").length)
     .map((n) => diagnostic("rule_uncovered", n.path, n.line, [n.id]));
+}
+
+/**
+ * Each Feature with scenario files but no `rules.md`, anchored at the missing `rules.md`, with the
+ * Feature's case locations in `related`. A present `rules.md` with no Rules is not missing.
+ * @param {Graph} g
+ * @returns {Diagnostic[]}
+ */
+function missingFeatureRules(g) {
+  const ruleFeatures = new Set(g.rule_features ?? []);
+  return (g.case_features ?? []).filter((slug) => !ruleFeatures.has(slug)).sort(byCodeUnit).map((slug) => {
+    const prefix = `features/${slug}/`;
+    const related = g.nodes.filter((n) => n.kind === "case" && n.path.startsWith(prefix))
+      .map((n) => `${n.path}:${n.line}`).sort(byCodeUnit);
+    return diagnostic("feature_rules_missing", featureRulesPath(slug), 1, [slug], related);
+  });
+}
+
+/**
+ * Emits a soft `p0_baseline_inflated` warning anchored on `project.md:1` when `P0` Test Cases
+ * exceed the count threshold or exceed the ratio threshold in suites of at least `P0_INFLATION_MIN_SUITE`.
+ * @param {Graph} g
+ * @returns {Diagnostic[]}
+ */
+export function checkP0Inflation(g) {
+  /** @type {string[]} */
+  const p0Ids = [];
+  let totalCases = 0;
+  for (const n of g.nodes) {
+    if (n.kind !== "case") continue;
+    totalCases++;
+    if (n.priority === "P0") p0Ids.push(n.id);
+  }
+  p0Ids.sort(byCodeUnit);
+  if (
+    p0Ids.length > P0_INFLATION_MAX_COUNT ||
+    (totalCases >= P0_INFLATION_MIN_SUITE && p0Ids.length / totalCases > P0_INFLATION_MAX_RATIO)
+  ) {
+    return [diagnostic("p0_baseline_inflated", "project.md", 1, p0Ids)];
+  }
+  return [];
 }
 
 /**

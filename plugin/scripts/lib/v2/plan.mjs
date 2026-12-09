@@ -1,7 +1,7 @@
 // @ts-check
 // Single-writer `plan` mode engine for `qa.mjs` (Wave 3b): implements `create`, `update`,
 // `list`, `cancel`, `cases`, `close`, and `view` over `.qa/plans/<release-id>.md`,
-// `.qa/audits/<TASK-ID>.md`, `.qa/audits/archive/<release-id>/`, and `.qa/features/*.md`.
+// `.qa/audits/<TASK-ID>.md`, `.qa/audits/archive/<release-id>/`, and `.qa/features/<feature>/*.md`.
 import { existsSync, readdirSync, readFileSync, realpathSync } from "node:fs";
 import { join, relative, resolve } from "node:path";
 import { scrubText } from "../credentials.mjs";
@@ -11,28 +11,36 @@ import { readQaAtResult, resolveRef } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { isContained } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
-import { normalizeTouchedCodePath, parseAudit, renderAudit } from "./audit-parse.mjs";
-import { isValidTaskId } from "./audit-schema.mjs";
+import { loadActiveAuditDoc } from "./audit.mjs";
+import { normalizeTouchedCodePath, renderAudit, scrubAuditDoc } from "./audit-parse.mjs";
+import { derivePendingSettlements, isValidTaskId } from "./audit-schema.mjs";
 import { buildGraph as buildProofGraph, byCodeUnit, lookup, union } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { classifyFeatureStatus, loadWorkingGraph, scanRefFeatureFiles, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { writeHtmlSnapshot } from "./html-snapshot.mjs";
 import { hasCaseInsensitiveMatch } from "./id-rules.mjs";
 import { checkComplete, loadRefGraph } from "./impact.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { normalizeText, parseFile } from "./parse.mjs";
-import { synthesizePlan } from "./plan-engine.mjs";
+import { collectPlanAuditFindings, sortPlanWarnings, synthesizePlan } from "./plan-engine.mjs";
 import { parsePlan, renderArchivedPlan, renderOpenPlan } from "./plan-parse.mjs";
 import {
+  BASELINE_MODES,
   DISPOSITIONS,
   PLAN_REFUSAL_CODES,
-  PRIORITIES,
+  PRIORITY_FILTER_VALUES,
+  RISK_TIERS,
+  countPlanCases,
+  filterPlanCases,
   isOpenPlanPath,
+  isValidBaselineMode,
   isValidReleaseId,
+  normalizePriorityFilter,
   validateProofPayload,
 } from "./plan-schema.mjs";
 import { extractRawCaseBlocks, verifyPlanProof } from "./proof-verify.mjs";
-import { inGraph, toPosix } from "./schema.mjs";
+import { fileKind, inGraph, toPosix } from "./schema.mjs";
 import { readProject } from "./schema-guard.mjs";
+import { makeScrubber, readProvenanceMeta } from "./show.mjs";
 import { renderArchivedPlanHtml, renderPlanHtml } from "./view-html.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
@@ -44,7 +52,7 @@ export { PLAN_REFUSAL_CODES };
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 /** @import { BaseGraphStatus, CaseProofVerdict, SynthesizedPlan, TaskStalenessEntry } from "./plan-engine.mjs" */
 /** @import { ArchivedPlanSections } from "./plan-parse.mjs" */
-/** @import { ArchivedPlanDoc, Disposition, OpenPlanDoc, PlanRefusal, Priority, ProofPayload } from "./plan-schema.mjs" */
+/** @import { ArchivedPlanDoc, BaselineMode, Disposition, OpenPlanDoc, PlanRefusal, PriorityFilterValue, ProofPayload, RiskTier } from "./plan-schema.mjs" */
 /** @import { RawCaseBlock } from "./proof-verify.mjs" */
 /** @import { ArchivedPlanViewDoc, PlanViewModel, ViewMeta } from "./view-html.mjs" */
 
@@ -65,7 +73,7 @@ export { PLAN_REFUSAL_CODES };
  *   resolveCommit: (repoDir: string, ref: string) => string | null,
  *   resolveCommits: (dir: string, ids: readonly string[]) => { ok: boolean | null, resolved: Map<string, string | null> },
  *   resolveRef: (dir: string | undefined, ref: unknown) => string | null,
- *   readQaAtResult: (repo: { top: string, prefix: string } | null, commit: string | null | undefined) => { ok: true, files: Map<string, string> } | { ok: false, error: string },
+ *   readQaAtResult: (repo: { top: string, prefix: string } | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
  *   runGit: (dir: string, args: readonly string[]) => { status: number | null, stdout: string, stderr: string },
  *   runGitBuffer: (dir: string, args: readonly string[]) => { status: number | null, stdout: Buffer, stderr: Buffer },
  * }} PlanGitDeps
@@ -230,6 +238,34 @@ function readBaseOption(ctx, action) {
 }
 
 /**
+ * Reads an optional `--baseline <all|automated|impacted|none>` value from `ctx.options`.
+ * @param {V2Context} ctx
+ * @param {string} action
+ * @returns {BaselineMode | undefined}
+ */
+function readBaselineOption(ctx, action) {
+  const raw = ctx.options.baseline;
+  if (raw === undefined) return undefined;
+  const val = typeof raw === "string" ? raw.trim() : "";
+  if (!isValidBaselineMode(val)) {
+    throw usageError(
+      `Invalid \`--baseline\` value \`${String(raw)}\`; expected one of ${BASELINE_MODES.join(", ")}.`,
+      { mode: "plan", action, option: "baseline", value: raw },
+    );
+  }
+  return val;
+}
+
+/**
+ * Returns the warning hint when a legacy open plan omitted the `baseline` frontmatter key.
+ * @param {string} releaseId
+ * @returns {string}
+ */
+function legacyBaselineHint(releaseId) {
+  return `Open plan \`${releaseId}\` omits \`baseline\` frontmatter and defaulted to \`"none"\` to avoid expanding in-flight scope. Run \`plan update ${releaseId} --baseline <all|automated|impacted|none>\` to persist an explicit baseline mode.`;
+}
+
+/**
  * Safely lists entries of `dirPath`, returning `[]` when missing or unreadable.
  * @param {PlanDeps} deps
  * @param {string} dirPath
@@ -271,23 +307,6 @@ function parseNullPaths(output) {
 }
 
 /**
- * Loads known secrets bundle safely for scrubbing (`loadKnownSecrets` fallback to empty bundle).
- * @param {PlanDeps} deps
- * @param {string} root
- * @returns {(value: unknown) => string}
- */
-function makeScrubber(deps, root) {
-  /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
-  let bundle = { entries: [], headerNames: [] };
-  try {
-    bundle = deps.scrub.loadKnownSecrets(root);
-  } catch {
-    // Fall back to baseline 7-pattern and auth-header scrubbing if secrets cannot be loaded.
-  }
-  return (value) => deps.scrub.scrubText(value, bundle.entries, bundle.headerNames);
-}
-
-/**
  * Scrubs all string fields inside a `PlanViewModel` (via `loadKnownSecrets` + `scrubText`)
  * before rendering HTML with `view-html.mjs`.
  * @param {PlanDeps} deps
@@ -301,6 +320,7 @@ export function scrubPlanModel(deps, root, model) {
     release_id: scrub(model.release_id),
     ...(model.status !== undefined && { status: model.status }),
     ...(model.base_ref !== undefined && { base_ref: model.base_ref === null ? null : scrub(model.base_ref) }),
+    ...(model.baseline !== undefined && { baseline: model.baseline }),
     ...(model.tasks !== undefined && { tasks: model.tasks.map(scrub) }),
     ...(model.include_cases !== undefined && { include_cases: model.include_cases.map(scrub) }),
     ...(model.include_features !== undefined && { include_features: model.include_features.map(scrub) }),
@@ -333,6 +353,18 @@ export function scrubPlanModel(deps, root, model) {
         finding_id: scrub(h.finding_id),
         features: h.features.map(scrub),
         text: scrub(h.text),
+        ...(h.finding_priority !== undefined && { finding_priority: h.finding_priority }),
+      })),
+    }),
+    ...(model.audit_findings !== undefined && {
+      audit_findings: model.audit_findings.map((f) => ({
+        task_id: scrub(f.task_id),
+        id: scrub(f.id),
+        prefix: f.prefix,
+        priority: f.priority,
+        status: scrub(f.status),
+        summary: scrub(f.summary),
+        pending_settlement: f.pending_settlement,
       })),
     }),
     ...(model.uncovered_affected_rules !== undefined && {
@@ -408,6 +440,7 @@ function scrubArchivedPlanDoc(deps, root, doc) {
     head_sha: doc.head_sha === null ? null : scrub(doc.head_sha),
     base_ref: doc.base_ref === null ? null : scrub(doc.base_ref),
     base_commit: doc.base_commit === null ? null : scrub(doc.base_commit),
+    baseline: doc.baseline ?? null,
     shipped_tasks: doc.shipped_tasks.map(scrub),
     rolled_over_tasks: doc.rolled_over_tasks.map(scrub),
     include_cases: doc.include_cases.map(scrub),
@@ -665,33 +698,29 @@ export function computeBatchedStaleness(deps, repo, currentHeadCommit, audits) {
 }
 
 /**
- * Extracts raw `### tc_<8>` case blocks across all working-tree `.qa/features/*\/*.md` files.
+ * Extracts raw `### tc_<8>` case blocks across all working-tree `.qa/features/<feature>/<scenario>.md`
+ * files (`rules.md` is skipped), or the layout refusal from the working-tree scan.
  * @param {PlanDeps} deps
  * @param {string} qaRoot
- * @returns {Map<string, RawCaseBlock>}
+ * @returns {{ ok: true, blocks: Map<string, RawCaseBlock> } | { ok: false, refusal: PlanRefusal }}
  */
 function extractWorkingRawCaseBlocks(deps, qaRoot) {
+  const scan = scanWorkingFeatureFiles(qaRoot, deps.fs);
+  if (!scan.ok) return scan;
   /** @type {Map<string, RawCaseBlock>} */
   const blocks = new Map();
-  const featuresDir = join(qaRoot, "features");
-  for (const entry of safeReaddir(deps, featuresDir).sort((a, b) => byCodeUnit(a.name, b.name))) {
-    if (!entry.isDirectory()) continue;
-    const subDir = join(featuresDir, entry.name);
-    for (const inner of safeReaddir(deps, subDir).sort((a, b) => byCodeUnit(a.name, b.name))) {
-      if (!inner.isFile()) continue;
-      const relPath = `features/${entry.name}/${inner.name}`;
-      if (!inGraph(relPath)) continue;
-      try {
-        const text = deps.fs.readFile(join(subDir, inner.name), "utf8");
-        for (const [id, block] of extractRawCaseBlocks(relPath, text)) {
-          if (!blocks.has(id)) blocks.set(id, block);
-        }
-      } catch {
-        // Working graph completeness already checked before proof loading.
+  for (const relPath of scan.files) {
+    if (fileKind(relPath)?.kind !== "case") continue;
+    try {
+      const text = deps.fs.readFile(join(qaRoot, ...relPath.split("/")), "utf8");
+      for (const [id, block] of extractRawCaseBlocks(relPath, text)) {
+        if (!blocks.has(id)) blocks.set(id, block);
       }
+    } catch {
+      // Working graph completeness already checked before proof loading.
     }
   }
-  return blocks;
+  return { ok: true, blocks };
 }
 
 /**
@@ -755,7 +784,9 @@ export function loadProofContext(deps, ctx, repo, proofPath) {
   const validated = validateProofPayload(parsedJson);
   if (!validated.ok) return { ok: false, refusal: { ...validated.refusal, path: proofPath } };
   const proof = validated.proof;
-  const targetRawBlocks = extractWorkingRawCaseBlocks(deps, ctx.root);
+  const targetScan = extractWorkingRawCaseBlocks(deps, ctx.root);
+  if (!targetScan.ok) return { ok: false, refusal: targetScan.refusal };
+  const targetRawBlocks = targetScan.blocks;
 
   /** @type {Set<string>} */
   const pinReasons = new Set();
@@ -829,6 +860,8 @@ export function loadProofContext(deps, ctx, repo, proofPath) {
     const projectRes = readProject(readAt.files.get("project.md") ?? null);
     if ("refusal" in projectRes) {
       pinReasons.add("proof_schema_unsupported");
+    } else if (!scanRefFeatureFiles(readAt.files, readAt.symlinks ?? new Set(), { side: "proof", ref: resolvedCommit, commit: resolvedCommit }).ok) {
+      pinReasons.add("proof_graph_incomplete");
     } else {
       const fragments = [...readAt.files]
         .filter(([relPath]) => inGraph(relPath))
@@ -845,7 +878,7 @@ export function loadProofContext(deps, ctx, repo, proofPath) {
         proofGraph = candidateGraph;
         proofRawBlocks = new Map();
         for (const [relPath, text] of readAt.files) {
-          if (!inGraph(relPath)) continue;
+          if (fileKind(relPath)?.kind !== "case") continue;
           for (const [id, block] of extractRawCaseBlocks(relPath, text)) {
             if (!proofRawBlocks.has(id)) proofRawBlocks.set(id, block);
           }
@@ -1000,29 +1033,6 @@ function findArchivedPlanDir(deps, root, releaseId) {
 }
 
 /**
- * Scans `.qa/audits/archive/*\/<TASK-ID>.md` filenames case-insensitively (metadata-only).
- * @param {PlanDeps} deps
- * @param {string} root
- * @param {string} taskId
- * @returns {Array<{ releaseId: string, relPath: string }>}
- */
-function findArchivedAuditMatches(deps, root, taskId) {
-  const archiveDir = join(root, "audits", "archive");
-  const target = `${taskId.toLowerCase()}.md`;
-  /** @type {Array<{ releaseId: string, relPath: string }>} */
-  const matches = [];
-  for (const relDir of safeReaddir(deps, archiveDir).filter((e) => e.isDirectory()).sort((a, b) => byCodeUnit(a.name, b.name))) {
-    const releasePath = join(archiveDir, relDir.name);
-    for (const file of safeReaddir(deps, releasePath).filter((e) => e.isFile() && e.name.toLowerCase() !== "plan.md").sort((a, b) => byCodeUnit(a.name, b.name))) {
-      if (file.name.toLowerCase() === target) {
-        matches.push({ releaseId: relDir.name, relPath: `audits/archive/${relDir.name}/${file.name}` });
-      }
-    }
-  }
-  return matches;
-}
-
-/**
  * Loads an active `.qa/audits/<TASK-ID>.md` document, distinguishing archived tasks from missing ones.
  * @param {PlanDeps} deps
  * @param {string} root
@@ -1030,69 +1040,7 @@ function findArchivedAuditMatches(deps, root, taskId) {
  * @returns {{ ok: true, doc: AuditDoc, relPath: string } | { ok: false, refusal: PlanRefusal }}
  */
 function loadActiveAudit(deps, root, taskId) {
-  if (!isValidTaskId(taskId)) {
-    return {
-      ok: false,
-      refusal: { code: "invalid_task_id", task_id: taskId, hint: `Invalid task ID \`${taskId}\`.` },
-    };
-  }
-
-  const relPath = `audits/${taskId}.md`;
-  const absPath = join(root, "audits", `${taskId}.md`);
-  if (!deps.fs.exists(absPath)) {
-    const archivedMatches = findArchivedAuditMatches(deps, root, taskId);
-    if (archivedMatches.length > 0) {
-      const first = archivedMatches[0];
-      return {
-        ok: false,
-        refusal: {
-          code: "audit_already_archived",
-          task_id: taskId,
-          release_id: first.releaseId,
-          path: first.relPath,
-          suggested_task_id: `${taskId}-r2`,
-          hint: `Audit \`${taskId}\` is already archived at \`.qa/${first.relPath}\` (release \`${first.releaseId}\`).`,
-        },
-      };
-    }
-    return {
-      ok: false,
-      refusal: {
-        code: "audit_not_found",
-        task_id: taskId,
-        path: relPath,
-        hint: `No active audit file at \`.qa/${relPath}\`.`,
-      },
-    };
-  }
-
-  /** @type {string} */
-  let text;
-  try {
-    text = deps.fs.readFile(absPath, "utf8");
-  } catch {
-    return {
-      ok: false,
-      refusal: { code: "audit_not_found", task_id: taskId, path: relPath, hint: `Cannot read \`.qa/${relPath}\`.` },
-    };
-  }
-
-  const parsed = parseAudit(text);
-  if (!parsed.ok) return { ok: false, refusal: { ...parsed.refusal, path: relPath } };
-  if (parsed.doc.task_id !== taskId) {
-    return {
-      ok: false,
-      refusal: {
-        code: "audit_invalid_frontmatter",
-        field: "task_id",
-        expected: taskId,
-        actual: parsed.doc.task_id,
-        path: relPath,
-        hint: `Audit \`task_id\` (\`${parsed.doc.task_id}\`) does not match \`${taskId}\`.`,
-      },
-    };
-  }
-  return { ok: true, doc: parsed.doc, relPath };
+  return loadActiveAuditDoc(deps, root, taskId, { archivedCode: "audit_already_archived" });
 }
 
 /**
@@ -1290,22 +1238,31 @@ function validateGraphInclusions(deps, root, includeCases, includeFeatures) {
   }
 
   for (const slug of includeFeatures) {
-    if (
-      slug.includes("/")
-      || slug.includes("\\")
-      || hasControlOrBreak(slug)
-      || !working.graph.nodes.some((n) => n.feature === slug)
-    ) {
+    const status = slug.includes("/") || slug.includes("\\") || hasControlOrBreak(slug)
+      ? "absent"
+      : classifyFeatureStatus(working.graph, slug);
+    if (status === "absent") {
       return {
         code: "feature_not_found",
         feature: slug,
         hint: `Included feature \`${slug}\` has no Rules or Cases in the working graph.`,
       };
     }
+    if (status === "rules_missing") {
+      return {
+        code: "feature_rules_missing",
+        feature: slug,
+        hint: `Included feature \`${slug}\` has scenario files but no \`features/${slug}/rules.md\`; run \`/qa-deep-dive ${slug}\` first.`,
+      };
+    }
   }
 
   return null;
 }
+
+// Base failures that only mean "this ref predates the current schema". Every other base failure
+// (a newer or malformed schema, a legacy layout, a mis-cased `Rules.md`, a symlink) fails closed.
+const PRE_CUTOVER_BASE_CAUSES = ["qa_missing", "schema_v1_unsupported", "schema_upgrade_required"];
 
 /**
  * Computes full live synthesis (graph completeness, `--base` union + unaudited files,
@@ -1362,8 +1319,20 @@ function evaluateLivePlan(deps, ctx, planDoc, audits, explicitBase, proofPath) {
       readQaAtResult: deps.git.readQaAtResult,
     });
     if ("refusal" in baseSide) {
-      if (baseSide.refusal.code === "base_schema_mismatch") {
-        baseStatus = { status: "base_graph_absent", ref: effectiveBaseRef, hint: baseSide.refusal.hint };
+      const cause = baseSide.refusal.cause;
+      if (
+        baseSide.refusal.code === "base_schema_mismatch"
+        && typeof cause === "string"
+        && PRE_CUTOVER_BASE_CAUSES.includes(cause)
+      ) {
+        const declared = typeof baseSide.refusal.declared === "number" ? baseSide.refusal.declared : null;
+        baseStatus = {
+          status: "base_graph_absent",
+          ref: effectiveBaseRef,
+          cause,
+          declared,
+          hint: `\`${effectiveBaseRef}\` predates the current .qa/ schema; Rule-diff comparison against it was skipped across the schema cutover.`,
+        };
       } else {
         return { ok: false, refusal: baseSide.refusal };
       }
@@ -1380,6 +1349,8 @@ function evaluateLivePlan(deps, ctx, planDoc, audits, explicitBase, proofPath) {
   if (!proofRes.ok) return proofRes;
   const proofCtx = proofRes.context;
 
+  const effectiveBaseline = planDoc.baseline ?? "none";
+
   /** @type {Map<string, CaseProofVerdict> | null} */
   let proofVerdicts = null;
   if (proofCtx.hasProof) {
@@ -1388,6 +1359,7 @@ function evaluateLivePlan(deps, ctx, planDoc, audits, explicitBase, proofPath) {
       baseGraph,
       baseStatus,
       audits,
+      baselineMode: effectiveBaseline,
       includeCases: planDoc.include_cases,
       includeFeatures: planDoc.include_features,
       unauditedFiles,
@@ -1411,6 +1383,7 @@ function evaluateLivePlan(deps, ctx, planDoc, audits, explicitBase, proofPath) {
     baseGraph,
     baseStatus,
     audits,
+    baselineMode: effectiveBaseline,
     includeCases: planDoc.include_cases,
     includeFeatures: planDoc.include_features,
     unauditedFiles,
@@ -1471,6 +1444,7 @@ function runCreate(deps, [releaseId], ctx) {
   const baseOpt = readBaseOption(ctx, "create");
   if (!baseOpt.ok) return refuse(baseOpt.refusal);
   const baseRef = baseOpt.value ?? null;
+  const baseline = readBaselineOption(ctx, "create") ?? "all";
 
   const tasks = uniqueOrder(readValuesOption(ctx, "task", "create"));
   const includeCases = uniqueOrder(readValuesOption(ctx, "include-case", "create"));
@@ -1493,6 +1467,7 @@ function runCreate(deps, [releaseId], ctx) {
     release_id: releaseId,
     status: "open",
     base_ref: baseRef,
+    baseline,
     tasks,
     include_cases: includeCases,
     include_features: includeFeatures,
@@ -1518,6 +1493,7 @@ function runCreate(deps, [releaseId], ctx) {
       path: relPath,
       status: "open",
       base_ref: baseRef,
+      baseline,
       tasks,
       include_cases: includeCases,
       include_features: includeFeatures,
@@ -1545,6 +1521,7 @@ function runUpdate(deps, [releaseId], ctx) {
   if (baseOpt.value !== undefined && clearBase) {
     throw usageError("Give `--base <ref>` or `--clear-base`, not both.", { mode: "plan", action: "update" });
   }
+  const baselineOpt = readBaselineOption(ctx, "update");
 
   const addTasks = uniqueOrder(readValuesOption(ctx, "add-task", "update"));
   const removeTasks = uniqueOrder(readValuesOption(ctx, "remove-task", "update"));
@@ -1581,6 +1558,7 @@ function runUpdate(deps, [releaseId], ctx) {
   const removeFeatureSet = new Set(removeFeatures);
 
   const nextBaseRef = clearBase ? null : (baseOpt.value ?? doc.base_ref);
+  const nextBaseline = baselineOpt ?? doc.baseline;
   const nextTasks = uniqueOrder([...doc.tasks.filter((t) => !removeTaskSet.has(t)), ...addTasks]);
   const nextIncludeCases = uniqueOrder([...doc.include_cases.filter((c) => !removeCaseSet.has(c)), ...includeCases]);
   const nextIncludeFeatures = uniqueOrder([...doc.include_features.filter((f) => !removeFeatureSet.has(f)), ...includeFeatures]);
@@ -1603,6 +1581,7 @@ function runUpdate(deps, [releaseId], ctx) {
     release_id: doc.release_id,
     status: "open",
     base_ref: nextBaseRef,
+    baseline: nextBaseline,
     tasks: nextTasks,
     include_cases: nextIncludeCases,
     include_features: nextIncludeFeatures,
@@ -1627,6 +1606,7 @@ function runUpdate(deps, [releaseId], ctx) {
       path: relPath,
       status: "open",
       base_ref: nextBaseRef,
+      baseline: nextBaseline,
       tasks: nextTasks,
       include_cases: nextIncludeCases,
       include_features: nextIncludeFeatures,
@@ -1646,8 +1626,10 @@ function runList(deps, ctx) {
   const archived = ctx.options.archived === true;
   if (!archived) {
     const plansDir = join(ctx.root, "plans");
-    /** @type {Array<{ release_id: string, path: string, status: "open", base_ref: string | null, tasks_count: number }>} */
+    /** @type {Array<{ release_id: string, path: string, status: "open", base_ref: string | null, baseline: BaselineMode, tasks_count: number }>} */
     const plans = [];
+    /** @type {Array<{ code: string, release_id: string, hint: string }>} */
+    const warnings = [];
     for (const entry of safeReaddir(deps, plansDir).sort((a, b) => byCodeUnit(a.name, b.name))) {
       if (!entry.isFile()) continue;
       const relPath = `plans/${entry.name}`;
@@ -1662,8 +1644,16 @@ function runList(deps, ctx) {
         path: relPath,
         status: parsed.doc.status,
         base_ref: parsed.doc.base_ref,
+        baseline: parsed.doc.baseline,
         tasks_count: parsed.doc.tasks.length,
       });
+      if (parsed.doc.warnings?.includes("legacy_baseline_defaulted_none")) {
+        warnings.push({
+          code: "legacy_baseline_defaulted_none",
+          release_id: parsed.doc.release_id,
+          hint: legacyBaselineHint(parsed.doc.release_id),
+        });
+      }
     }
     plans.sort((a, b) => byCodeUnit(a.release_id, b.release_id));
     return {
@@ -1675,12 +1665,13 @@ function runList(deps, ctx) {
         archived: false,
         count: plans.length,
         plans,
+        warnings: sortPlanWarnings(warnings),
       },
     };
   }
 
   const archiveDir = join(ctx.root, "audits", "archive");
-  /** @type {Array<{ release_id: string, path: string, status: "archived", closed_at: string, shipped_count: number, rolled_over_count: number }>} */
+  /** @type {Array<{ release_id: string, path: string, status: "archived", closed_at: string, baseline: BaselineMode | null, shipped_count: number, rolled_over_count: number }>} */
   const plans = [];
   for (const entry of safeReaddir(deps, archiveDir).sort((a, b) => byCodeUnit(a.name, b.name))) {
     if (!entry.isDirectory() || !isValidReleaseId(entry.name)) continue;
@@ -1697,6 +1688,7 @@ function runList(deps, ctx) {
       path: relPath,
       status: parsed.doc.status,
       closed_at: parsed.doc.closed_at,
+      baseline: parsed.doc.baseline,
       shipped_count: parsed.doc.shipped_tasks.length,
       rolled_over_count: parsed.doc.rolled_over_tasks.length,
     });
@@ -1711,6 +1703,7 @@ function runList(deps, ctx) {
       archived: true,
       count: plans.length,
       plans,
+      warnings: [],
     },
   };
 }
@@ -1792,16 +1785,32 @@ function runCases(deps, [releaseId], ctx) {
     proofPath = rawProof.trim();
   }
 
-  const priorityFilters = readValuesOption(ctx, "priority", "cases");
-  for (const p of priorityFilters) {
-    if (!/** @type {readonly string[]} */ (PRIORITIES).includes(p)) {
-      throw usageError(`Invalid \`--priority\` value \`${p}\`; expected one of ${PRIORITIES.join(", ")}.`, {
+  const riskFilters = /** @type {RiskTier[]} */ ([]);
+  for (const r of readValuesOption(ctx, "risk", "cases")) {
+    if (!/** @type {readonly string[]} */ (RISK_TIERS).includes(r)) {
+      throw usageError(`Invalid \`--risk\` value \`${r}\`; expected one of ${RISK_TIERS.join(", ")}.`, {
+        mode: "plan",
+        action: "cases",
+        option: "risk",
+        value: r,
+      });
+    }
+    riskFilters.push(/** @type {RiskTier} */ (r));
+  }
+
+  /** @type {PriorityFilterValue[]} */
+  const priorityFilters = [];
+  for (const rawP of readValuesOption(ctx, "priority", "cases")) {
+    const p = normalizePriorityFilter(rawP);
+    if (p === null) {
+      throw usageError(`Invalid \`--priority\` value \`${rawP}\`; expected one of ${PRIORITY_FILTER_VALUES.join(", ")}.`, {
         mode: "plan",
         action: "cases",
         option: "priority",
-        value: p,
+        value: rawP,
       });
     }
+    priorityFilters.push(p);
   }
 
   const dispositionFilters = readValuesOption(ctx, "disposition", "cases");
@@ -1839,28 +1848,35 @@ function runCases(deps, [releaseId], ctx) {
   const live = evaluateLivePlan(deps, ctx, doc, audits, baseOpt.value, proofPath);
   if (!live.ok) return refuse(live.refusal);
 
-  const pSet = new Set(/** @type {Priority[]} */ (priorityFilters));
-  const dSet = new Set(/** @type {Disposition[]} */ (dispositionFilters));
-  const fSet = new Set(featureFilters);
-
-  const filteredCases = live.synthesized.cases.filter((c) => {
-    if (pSet.size > 0 && !pSet.has(c.priority)) return false;
-    if (dSet.size > 0 && !dSet.has(c.disposition)) return false;
-    if (fSet.size > 0 && !fSet.has(c.feature)) return false;
-    return true;
+  const hasFilters =
+    riskFilters.length > 0 ||
+    dispositionFilters.length > 0 ||
+    featureFilters.length > 0 ||
+    priorityFilters.length > 0;
+  const filtered = filterPlanCases({
+    cases: live.synthesized.cases,
+    priorityFilters,
+    riskFilters,
+    dispositionFilters: /** @type {Disposition[]} */ (dispositionFilters),
+    featureFilters,
   });
+  const filteredCases = filtered.cases;
 
-  const counts = pSet.size === 0 && dSet.size === 0 && fSet.size === 0
-    ? live.synthesized.counts
-    : {
-      total: filteredCases.length,
-      P0: filteredCases.filter((c) => c.priority === "P0").length,
-      P1: filteredCases.filter((c) => c.priority === "P1").length,
-      P2: filteredCases.filter((c) => c.priority === "P2").length,
-      manual_required: filteredCases.filter((c) => c.disposition === "manual_required").length,
-      automated_conditional: filteredCases.filter((c) => c.disposition === "automated_conditional").length,
-      verified_skip: filteredCases.filter((c) => c.disposition === "verified_skip").length,
-    };
+  const counts = hasFilters
+    ? countPlanCases(filteredCases, live.synthesized.counts.unautomated_baseline_p0)
+    : live.synthesized.counts;
+
+  const warnings = [...live.synthesized.warnings];
+  if (doc.warnings?.includes("legacy_baseline_defaulted_none")) {
+    warnings.push({
+      code: "legacy_baseline_defaulted_none",
+      hint: legacyBaselineHint(doc.release_id),
+    });
+  }
+  if (filtered.unclassifiedWarning !== null) {
+    warnings.push(filtered.unclassifiedWarning);
+  }
+  const sortedWarnings = sortPlanWarnings(warnings);
 
   return {
     exit: 0,
@@ -1868,8 +1884,9 @@ function runCases(deps, [releaseId], ctx) {
       mode: "plan",
       action: "cases",
       ok: true,
-      contract_version: 1,
+      contract_version: 2,
       release_id: doc.release_id,
+      baseline: doc.baseline,
       proof_pinned: live.proofPinned,
       proof_rejection_reasons: live.proofRejectionReasons,
       counts,
@@ -1881,7 +1898,7 @@ function runCases(deps, [releaseId], ctx) {
       unaudited_files: live.synthesized.unaudited_files,
       unaudited_rules: live.synthesized.unaudited_rules,
       task_staleness: live.synthesized.task_staleness,
-      warnings: live.synthesized.warnings,
+      warnings: sortedWarnings,
     },
   };
 }
@@ -2034,13 +2051,15 @@ function runClose(deps, [releaseId], ctx) {
           hint: `Shipped task \`${audit.task_id}\` has unfixed defect finding(s) (${unfixedDefects.map((f) => f.id).join(", ")}). Mark \`[resolved:defect-fixed]\` or pass \`--accept-risk <reason>\`.`,
         });
       }
-      const pendingPromotions = audit.findings.filter((f) => f.prefix === "W" && f.status === "resolved:promote-to-rule");
-      if (pendingPromotions.length > 0) {
+      const pendingSettlements = derivePendingSettlements(audit.findings, audit.verified ?? []);
+      if (pendingSettlements.length > 0) {
+        const pendingIds = pendingSettlements.map((p) => p.id).join(", ");
         return refuse({
           code: "shipped_task_has_pending_promotion",
           task_id: audit.task_id,
-          findings: pendingPromotions.map((f) => f.id),
-          hint: `Shipped task \`${audit.task_id}\` has pending rule promotion(s) (${pendingPromotions.map((f) => f.id).join(", ")}). Settle via \`audit settle\` or pass \`--accept-risk <reason>\`.`,
+          findings: pendingSettlements.filter((p) => p.kind === "finding").map((p) => p.id),
+          pending_settlements: pendingSettlements,
+          hint: `Shipped task \`${audit.task_id}\` has pending Rule settlement(s) (${pendingIds}). Settle via \`audit settle\`, mark findings \`[resolved:no-rule]\` or \`V-xx\` \`[invalidated]\` via \`audit reconcile\`, or pass \`--accept-risk <reason>\`.`,
         });
       }
       if (audit.status !== "settled" && audit.status !== "clean") {
@@ -2147,6 +2166,7 @@ function runClose(deps, [releaseId], ctx) {
       head_sha: live.headCommit,
       base_ref: live.effectiveBaseRef === null ? null : scrub(live.effectiveBaseRef),
       base_commit: live.baseCommit,
+      baseline: doc.baseline,
       shipped_tasks: shippedTasks,
       rolled_over_tasks: rolledOverTasks,
       include_cases: doc.include_cases,
@@ -2164,23 +2184,7 @@ function runClose(deps, [releaseId], ctx) {
   const deletes = [relPath];
 
   for (const audit of shippedAudits) {
-    const renderedAudit = renderAudit({
-      task_id: audit.task_id,
-      status: "archived",
-      head_sha: audit.head_sha,
-      ticket_updated_at: audit.ticket_updated_at,
-      features_touched: audit.features_touched,
-      rules_touched: audit.rules_touched,
-      code_touched: audit.code_touched,
-      input_digests: audit.input_digests,
-      findings: audit.findings.map((f) => ({
-        ...f,
-        summary: scrub(f.summary),
-        body: scrub(f.body),
-      })),
-      observed_facts: audit.observed_facts.map(scrub),
-      decisions: audit.decisions.map(scrub),
-    });
+    const renderedAudit = renderAudit(scrubAuditDoc({ ...audit, status: "archived" }, scrub));
     if (!renderedAudit.ok) return refuse(renderedAudit.refusal);
     writes.push({ path: `${archiveDir}/${audit.task_id}.md`, content: renderedAudit.text, absent: true });
     deletes.push(`audits/${audit.task_id}.md`);
@@ -2198,6 +2202,7 @@ function runClose(deps, [releaseId], ctx) {
       release_id: doc.release_id,
       archive_dir: archiveDir,
       plan_path: archivedPlanPath,
+      baseline: doc.baseline,
       shipped_tasks: shippedTasks,
       rolled_over_tasks: rolledOverTasks,
       proof_commit_sha: proofPath !== undefined ? live.proofCommitSha : null,
@@ -2208,24 +2213,6 @@ function runClose(deps, [releaseId], ctx) {
       warnings,
     },
   };
-}
-
-/**
- * Checks git `HEAD` SHA and `.qa/` uncommitted edits indicator for ADR-0032 HTML provenance banners.
- * @param {PlanDeps} deps
- * @param {string} root
- * @returns {{ headSha: string, qaDirty: boolean }}
- */
-function readProvenanceMeta(deps, root) {
-  const repo = deps.git.repositoryOf(root);
-  const headSha = repo ? (deps.git.resolveCommit(repo.top, "HEAD") ?? "none") : "none";
-  let qaDirty = false;
-  if (repo) {
-    const relQa = repo.prefix.replace(/\\/g, "/").replace(/\/+$/, "") || ".";
-    const statusRes = deps.git.runGit(repo.top, ["status", "--porcelain", "-z", "--", relQa]);
-    qaDirty = statusRes.status === 0 && statusRes.stdout.length > 0;
-  }
-  return { headSha, qaDirty };
 }
 
 /**
@@ -2367,11 +2354,21 @@ function runView(deps, [releaseId], ctx) {
   const scrub = makeScrubber(deps, ctx.root);
   const { headSha, qaDirty } = readProvenanceMeta(deps, ctx.root);
 
+  const warnings = [...live.synthesized.warnings];
+  if (doc.warnings?.includes("legacy_baseline_defaulted_none")) {
+    warnings.push({
+      code: "legacy_baseline_defaulted_none",
+      hint: legacyBaselineHint(doc.release_id),
+    });
+  }
+  const sortedWarnings = sortPlanWarnings(warnings);
+
   /** @type {PlanViewModel} */
   const rawModel = {
     release_id: doc.release_id,
     status: "open",
     base_ref: live.effectiveBaseRef,
+    baseline: doc.baseline,
     tasks: doc.tasks,
     include_cases: doc.include_cases,
     include_features: doc.include_features,
@@ -2388,6 +2385,7 @@ function runView(deps, [releaseId], ctx) {
       };
     }),
     test_hints: live.synthesized.test_hints,
+    audit_findings: collectPlanAuditFindings(audits),
     uncovered_affected_rules: live.synthesized.uncovered_affected_rules.map((id) => {
       const node = lookup(live.targetGraph, id);
       return node?.kind === "rule" ? { id, feature: node.feature, title: node.title } : id;
@@ -2403,7 +2401,7 @@ function runView(deps, [releaseId], ctx) {
       };
     }),
     task_staleness: live.synthesized.task_staleness,
-    warnings: live.synthesized.warnings,
+    warnings: sortedWarnings,
   };
 
   const scrubbedModel = scrubPlanModel(deps, ctx.root, rawModel);
@@ -2439,7 +2437,7 @@ function runView(deps, [releaseId], ctx) {
       archived: false,
       path: relPath,
       snapshot_path: snapRes.path,
-      warnings: live.synthesized.warnings,
+      warnings: sortedWarnings,
     },
   };
 }
@@ -2451,13 +2449,14 @@ function runView(deps, [releaseId], ctx) {
  */
 export function planMode(deps = PLAN_DEFAULT_DEPS) {
   return {
-    usage: "plan <create <release-id> [--task <id>]... [--base <ref>] [--include-case <tc_8>]... [--include-feature <slug>]... [--input <file>] | update <release-id> [--add-task <id>]... [--remove-task <id>]... [--base <ref>] [--clear-base] [--include-case <tc_8>]... [--remove-case <tc_8>]... [--include-feature <slug>]... [--remove-feature <slug>]... [--input <file>] | list [--archived] | cancel <release-id> | cases <release-id> [--base <ref>] [--proof <file>] [--priority <P0|P1|P2>]... [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>]... [--summary-only] | close <release-id> [--rollover <task-id>]... [--base <ref>] [--proof <file>] [--accept-risk <reason>] | view <release-id> [--base <ref>] [--proof <file>]>",
+    usage: "plan <create <release-id> [--task <id>]... [--base <ref>] [--baseline <all|automated|impacted|none>] [--include-case <tc_8>]... [--include-feature <slug>]... [--input <file>] | update <release-id> [--add-task <id>]... [--remove-task <id>]... [--base <ref>] [--clear-base] [--baseline <all|automated|impacted|none>] [--include-case <tc_8>]... [--remove-case <tc_8>]... [--include-feature <slug>]... [--remove-feature <slug>]... [--input <file>] | list [--archived] | cancel <release-id> | cases <release-id> [--base <ref>] [--proof <file>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>]... [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>]... [--summary-only] | close <release-id> [--rollover <task-id>]... [--base <ref>] [--proof <file>] [--accept-risk <reason>] | view <release-id> [--base <ref>] [--proof <file>]>",
     actions: {
       create: {
-        usage: "plan create <release-id> [--task <id>]... [--base <ref>] [--include-case <tc_8>]... [--include-feature <slug>]... [--input <file>]",
+        usage: "plan create <release-id> [--task <id>]... [--base <ref>] [--baseline <all|automated|impacted|none>] [--include-case <tc_8>]... [--include-feature <slug>]... [--input <file>]",
         options: {
           task: "values",
           base: "value",
+          baseline: "value",
           "include-case": "values",
           "include-feature": "values",
           input: "value",
@@ -2466,12 +2465,13 @@ export function planMode(deps = PLAN_DEFAULT_DEPS) {
         run: (args, ctx) => runCreate(deps, args, ctx),
       },
       update: {
-        usage: "plan update <release-id> [--add-task <id>]... [--remove-task <id>]... [--base <ref>] [--clear-base] [--include-case <tc_8>]... [--remove-case <tc_8>]... [--include-feature <slug>]... [--remove-feature <slug>]... [--input <file>]",
+        usage: "plan update <release-id> [--add-task <id>]... [--remove-task <id>]... [--base <ref>] [--clear-base] [--baseline <all|automated|impacted|none>] [--include-case <tc_8>]... [--remove-case <tc_8>]... [--include-feature <slug>]... [--remove-feature <slug>]... [--input <file>]",
         options: {
           "add-task": "values",
           "remove-task": "values",
           base: "value",
           "clear-base": "flag",
+          baseline: "value",
           "include-case": "values",
           "remove-case": "values",
           "include-feature": "values",
@@ -2494,10 +2494,11 @@ export function planMode(deps = PLAN_DEFAULT_DEPS) {
         run: (args, ctx) => runCancel(deps, args, ctx),
       },
       cases: {
-        usage: "plan cases <release-id> [--base <ref>] [--proof <file>] [--priority <P0|P1|P2>]... [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>]... [--summary-only]",
+        usage: "plan cases <release-id> [--base <ref>] [--proof <file>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>]... [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>]... [--summary-only]",
         options: {
           base: "value",
           proof: "value",
+          risk: "values",
           priority: "values",
           disposition: "values",
           feature: "values",

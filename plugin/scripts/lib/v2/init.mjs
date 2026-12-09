@@ -29,7 +29,7 @@ import {
 import { isUsageError, usageError } from "./args.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
-import { toPosix } from "./schema.mjs";
+import { PASSTHROUGH_WRITE_CODES, toPosix } from "./schema.mjs";
 import { overlayTargets, parseLocalProject, readProject } from "./schema-guard.mjs";
 import { scanTextForSecrets, writeQaV2 } from "./write-qa.mjs";
 
@@ -45,6 +45,7 @@ import { scanTextForSecrets, writeQaV2 } from "./write-qa.mjs";
  */
 export const INIT_REFUSAL_CODES = Object.freeze([
   "schema_v1_unsupported",
+  "schema_upgrade_required",
   "schema_malformed",
   "schema_newer",
   "init_invalid_payload",
@@ -171,6 +172,8 @@ const DEFAULT_CONVENTIONS_MD = [
   "## Bug Reports",
   "",
   "## Requirements & Deep Dive",
+  "",
+  "## Audit",
   "",
 ].join("\n");
 
@@ -338,7 +341,7 @@ function dropV1KeysFromProjectMd(projectMd) {
  * @returns {InitRefusal}
  */
 function mapWriteRefusal(refusal) {
-  if (INIT_REFUSAL_CODES.includes(refusal.code)) return refusal;
+  if (INIT_REFUSAL_CODES.includes(refusal.code) || PASSTHROUGH_WRITE_CODES.includes(refusal.code)) return refusal;
   if (refusal.code === "invalid_input") {
     return { ...refusal, code: "init_invalid_payload" };
   }

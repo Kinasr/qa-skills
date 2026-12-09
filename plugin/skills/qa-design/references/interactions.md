@@ -6,7 +6,7 @@ project Conventions in `.qa/conventions.md` (`## General` and `## Test Design`) 
 
 ## 1. Atomic and Multi-Rule Flow layers
 
-Split a Feature's `.qa/features/<feature>/<scenario>.md` files across two complementary layers:
+Split a Feature's `.qa/features/<feature>/<scenario>.md` files across two complementary layers (`rules.md` in any casing is reserved for Feature Rules, never a scenario filename):
 
 - **Atomic scenario files** (`<topic>.md` or `<rule-group>.md`): test one Rule's partitions,
   boundary limits, permissions, and negative conditions cleanly. Each Atomic case verifies a single
@@ -19,10 +19,13 @@ Split a Feature's `.qa/features/<feature>/<scenario>.md` files across two comple
 
 Size every Test Case in both layers as one manual pass from one starting setup.
 
-## 2. Frozen v2 Case keys (`verifies`, `requires`, `observed_via`, `automates`)
+## 2. Frozen v2 Case keys (`priority`, `verifies`, `requires`, `observed_via`, `automates`)
 
 Every `### tc_<8> <Short Title>` block carries a fenced `yaml` block restricted to these keys:
 
+- `priority:` (required on newly authored cases; uppercase scalar `P0 | P1 | P2 | P3`): static
+  criticality of the Test Case. Never write a list (`[P0]` or `- P0`), lowercase (`p0`), empty
+  value, or `null`.
 - `verifies:` (required, block list of `rule_<8>`): Rules whose required behavior this case tests.
 - `requires:` (optional, block list of `rule_<8>`): Rules that must hold for setup without being the
   behavior under test.
@@ -31,9 +34,10 @@ Every `### tc_<8> <Short Title>` block carries a fenced `yaml` block restricted 
 - `automates:` (optional, block list of `@AutomationKey` strings): omit during design unless preserving
   already-bound Automation keys on existing cases.
 
-Write every key as a YAML block list (`- item`), never an inline `[...]` array, and never emit v1
-keys (`roles`, `level`, `tags`, `automatable`, `manual`, `review_by`, `tracker`, `suite_key`,
-`mirror`, `retired`, `covers`, `relies_on`).
+Write every list key (`verifies`, `requires`, `observed_via`, `automates`) as a YAML block list
+(`- item`), never an inline `[...]` array, and never emit v1 keys (`roles`, `level`, `tags`,
+`automatable`, `manual`, `review_by`, `tracker`, `suite_key`, `mirror`, `retired`, `covers`,
+`relies_on`).
 
 ## 3. Actor-side prose and `As <Role>, ` prefix
 
@@ -64,3 +68,28 @@ existing sibling Case summaries from `qa.mjs design brief <feature>` and across 
   and expected outcome without testing a distinct partition or interaction path.
 - Merge or drop redundant drafts inline; keep a second case only when setup, Role, or interaction
   behavior differs meaningfully.
+
+## 6. Priority assignment and re-classification
+
+Assign uppercase scalar `priority: P0 | P1 | P2 | P3` using the built-in rubric returned by
+`qa.mjs design brief` / `qa.mjs design classify-brief`, overriding tiers only when `.qa/conventions.md`
+defines custom guidance under `## Test Design` (`### Priority` or `### Priority Rubric`):
+
+- `P0`: release-blocking critical-path journey (core end-to-end happy path or revenue/data-loss
+  blocker); keep `P0` scarce.
+- `P1`: major functionality (high-impact path, permissions/security, data integrity invariant, or
+  major failure mode; default tier for security checks unless overridden).
+- `P2`: normal coverage (standard edge case, boundary condition, or validation error).
+- `P3`: minor coverage (rare corner case, cosmetic UI check, or low-impact fallback).
+
+When backfilling or re-calibrating existing suites:
+
+1. Start with `design classify-brief --summary-only` (optionally scoped to `<feature>`, adding
+   `--all` when re-calibrating already-classified cases), then fetch pages via
+   `design classify-brief [<feature>] [--all] --limit 50 --offset <m>`.
+2. Present bounded human-in-the-loop chat diff cards of 25–50 cases per batch, leading with proposed
+   `P0` cases, showing each case's ID, title, current vs. proposed priority, and concise rubric
+   rationale.
+3. After explicit engineer confirmation, apply `{ "updates": [{ "id": "tc_<8>", "priority": "P0" | "P1" | "P2" | "P3" }] }`
+   (passing `"overwrite": true` in the JSON payload only when overwriting already-classified cases is
+   confirmed) via `design classify-write --input <file>`.

@@ -217,13 +217,14 @@ _Avoid_: open question, query, free-form question
 
 **Convention**:
 Plain-Markdown guidance in `.qa/conventions.md` under canonical `##` topic headings (`## General`,
-`## Test Design`, `## Test Code`, `## Test Data & Execution`, `## Bug Reports`,
-`## Requirements & Deep Dive`) that steers the *form* and *workflow* of what the agent writes and
-how it prepares data or reports: case phrasing, test-code idioms, setup recipes, or bug-draft
-templates. Never a claim about how the system under test behaves (that is a Rule), never overrides
-a Feature Rule or Framework Invariant, and never enters `/qa-impact` judge briefs. Held
-project-wide, human-editable without frontmatter, and nothing in `.qa/features/` ever references
-one.
+`## Test Design` — optionally holding a `### Priority` or `### Priority Rubric` subsection for
+team Test Case priority overrides — `## Test Code`, `## Test Data & Execution`, `## Bug Reports`,
+`## Requirements & Deep Dive`, `## Audit`) that steers the *form* and *workflow* of what the agent
+writes and how it prepares data or reports: case phrasing, test-code idioms, setup recipes,
+bug-draft templates, or audit workflow, scope focus, and phrasing. Never a claim about how the
+system under test behaves (that is a Rule), never overrides a Feature Rule, Framework Invariant, or
+the Audit Authority Ladder, and never enters `/qa-impact` judge briefs. Held project-wide,
+human-editable without frontmatter, and nothing in `.qa/features/` ever references one.
 _Avoid_: rule, style guide, template, pattern
 
 **Invariant**:
@@ -460,6 +461,16 @@ _Avoid_: metadata, framework fields, state
 These terms belong to the v2 `.qa/` layout. v1 terms marked "v1 only" keep their meaning for v1
 trees.
 
+**Priority**:
+In `schema_version: 10`, a Test Case's closed uppercase scalar criticality (`P0 | P1 | P2 | P3`),
+distinct from dynamic release planning fields. `P0` is kept scarce for release-blocking
+critical-path journeys; `P1` covers major functionality, security/permissions, data integrity, or
+major failure modes; `P2` covers normal edge cases and validations; and `P3` covers minor or
+cosmetic checks. Teams may override the built-in rubric in `.qa/conventions.md` under
+`## Test Design` (`### Priority` or `### Priority Rubric`). Also called **Test Case Priority** where it
+could be confused with **Finding Priority**.
+_Avoid_: Risk Tier, Disposition, smoke tag, Finding Priority
+
 **Verifies**:
 A v2 Test Case's edge to a Rule whose behaviour the case checks. Every v2 case verifies at least one
 Rule. A change that reaches the Rule makes the case a Logic Regression candidate.
@@ -512,7 +523,8 @@ _Avoid_: depth, distance, level
 **Graph lint**:
 The v2 command (`qa.mjs graph lint`) that reports relational problems across the whole graph, such
 as a reference to a Rule that does not exist or a dependency cycle. It never blocks a write. The
-avoid list of Scan applies to v1 prose; this is the v2 command's name.
+avoid list of Scan applies to v1 prose; this is the v2 command's name. Schema and layout refusals
+fire during discovery, before `graph lint` runs.
 _Avoid_: validation, scan
 
 **Check**:
@@ -524,11 +536,61 @@ _Avoid_: validate, lint
 ### v2 modular audits and security
 
 **Audit Report**:
-The persistent task audit document at `.qa/audits/<TASK-ID>.md` (`status: "open" | "archived"`,
+The persistent task audit document at `.qa/audits/<TASK-ID>.md` (`status: "open" | "clean" | "settled" | "archived"`,
 `input_digests`, `Implicates:` links) recording contradictions (`C-xx`), gaps (`G-xx`), white-box
-QA risks (`W-xx`), open questions (`Q-xx`), scrubbed `## Observed Facts`, and `## Decisions`,
-managed by `/qa-audit` and consumed by `/qa-deep-dive` and `/qa-plan`.
+QA risks (`W-xx`), open questions (`Q-xx`), optional `## Verified` behaviors (`V-xx`), optional
+non-blocking `## Impact` entries (`I-xx`), scrubbed `## Observed Facts`, and `## Decisions`,
+managed by `/qa-audit` and consumed by `/qa-deep-dive`, `/qa-plan`, and `/qa-execute`.
 _Avoid_: scan report, judge brief, observation file
+
+**Audit Impact**:
+Pre-settlement, non-blocking task-scoped change and regression hypotheses (`## Impact` / `I-xx`)
+recorded in `.qa/audits/<TASK-ID>.md` across `direct_change`, `cross_feature_regression`, and
+`sanity_check` tiers, with terminal `[dismissed]` tombstones and monotonic IDs. Modeled
+`direct_change` and `cross_feature_regression` pointers feed `/qa-plan` under
+`InclusionSource: "audit_impact"` without triggering Graph Collisions, while `sanity_check` stays
+per-task in `/qa-execute`. Distinct from **Rule-Graph Impact** (`/qa-impact`, post-settlement
+`.qa/features/` graph diff via `depends_on` edges).
+_Avoid_: Rule-Graph Impact, finding, blocking risk
+
+**`Affects:`**:
+The single-line graph pointer metadata immediately below an `I-xx` heading in `## Impact`,
+listing syntax-validated `feature:<slug>`, `rule_<8>`, or `tc_<8>` targets (including unmodeled
+Features before `/qa-deep-dive`). Distinct from **Target** (`--target <name>`, the deployed
+Application target origin under test) and `C-xx` **`Implicates:`** (blocking conflict scope).
+_Avoid_: Target, Implicates, dependency edge
+
+**Verified Behavior**:
+A `V-xx` entry in an Audit Report's optional `## Verified` section recording a behavior the task's
+change directly exercises and the audit confirmed working (never a passive baseline invariant). Its
+single token is `[pending-rule]` (no committed Rule yet), `[matches:rule_<8>[,...]]` (an existing
+Rule covers it), `[settled:rule_<8>[,...]]` (settled into Rule(s)), or terminal `[invalidated]` (a
+later change broke it or a scope cut dropped it). Invalidating one that carried `[matches:...]` or
+`[settled:...]` opens an `[open]` `C-xx` with `Implicates:` naming the Rule. A `V-xx` never carries
+a priority.
+_Avoid_: passed check, test result, Rule candidate
+
+**Pending Settlement**:
+An Audit Report item still waiting for a Rule decision: a `V-xx [pending-rule]`, a `W-xx
+[resolved:promote-to-rule]`, or a bare `[resolved]` `C-xx`/`G-xx`/`Q-xx`. It blocks the audit from
+becoming `settled` and blocks `plan close` for a shipped task (even a `clean` audit with zero
+findings) until it is settled into one or more Rules via `audit settle`, a finding is marked
+`[resolved:no-rule]`, a `V-xx` is marked `[invalidated]`, or the engineer accepts the risk.
+Reported as `pending_settlements`.
+_Avoid_: unsettled finding, pending promotion
+
+**Resolved: no Rule** (`[resolved:no-rule]`):
+A status on a `C-xx`, `G-xx`, or `Q-xx` finding recording that the engineer answered it and decided
+no Rule should be written. It never settles into a Rule and is not a Pending Settlement.
+_Avoid_: dismissed, won't fix
+
+**Finding Priority**:
+An optional triage tag `[P0]`-`[P3]` on a `C-xx`/`G-xx`/`W-xx`/`Q-xx` finding, written before the
+status token (`P0` is the most severe; omitted means unprioritized). Assigned from the team rubric in
+`.qa/conventions.md` `## Audit` or the built-in rubric in the audit format contract. It only orders
+triage output (`audit check` `priority_order`, `audit view`, `audit deferred`, `plan view`) and never
+changes status, settlement, or any `/qa-plan` gate. Distinct from **Priority** (Test Case Priority).
+_Avoid_: severity gate, Test Case Priority, Risk Tier
 
 **Audit Authority Ladder**:
 The 4-tier evidence precedence used by `/qa-audit` and `/qa-audit-spec` when resolving conflicts
@@ -539,7 +601,8 @@ _Avoid_: priority order, truth table
 A code-derived edge-case, concurrency, state, or failure-mode risk (`W-xx`) surfaced by
 `/qa-audit-code` against diffed implementation files, resolved as `[resolved:defect]` (feeding
 `qa.mjs bug draft --audit`), `[resolved:test-hint]` (feeding scrubbed tester briefs in
-`/qa-execute`), or `[resolved:defect-fixed]`.
+`/qa-execute`), `[resolved:defect-fixed]`, or `[resolved:promote-to-rule]` (pending promotion
+into a Feature Rule via `/qa-deep-dive`).
 _Avoid_: proposed rule, static warning, code review comment
 
 **Delta Re-audit**:
@@ -558,23 +621,26 @@ _Avoid_: hook guard, host admission, sandbox
 
 **Release Plan**:
 An open release manifest at `.qa/plans/<release-id>.md` holding authoritative release inputs
-(`release_id`, `status: "open"`, `base_ref`, active task IDs, baseline case/feature inclusions,
-and `## Notes`) with zero derived case tables while open, managed by `/qa-plan`.
+(`release_id`, `status: "open"`, `base_ref`, `baseline` mode `all | automated | impacted | none`,
+active task IDs, explicit case/feature inclusions, and `## Notes`) with zero derived case tables
+while open, managed by `/qa-plan`.
 _Avoid_: test plan, sprint board, release checklist
 
 **Risk Tier**:
-The severity (`P0` or `P1`) assigned to a Test Case in a Release Plan before proof gating: `P0` for
-direct `verifies` hits (hop 0) or any **Graph Collision**, and `P1` for indirect (`hop > 0`),
-`requires`, `observed_via`, unscoped Feature risks, or explicit baseline inclusions. Distinct from
-delegation **Tier** (`deep`, `standard`, `light` model weights) and **Impact Action**
-(`logic_regression`, `setup_review`, `assertion_review`).
+The impact-based severity (`high`, `medium`, or `baseline`) assigned to a Test Case in a Release
+Plan before proof gating: `high` for direct `verifies` hits (hop 0) or any **Graph Collision**,
+`medium` for indirect (`hop > 0`), `requires`, `observed_via`, unscoped Feature risks, or explicit
+`--include-case` / `--include-feature` inclusions, and `baseline` for automatic `P0` baseline
+inclusions added solely via `--baseline`. Orthogonal to static Test Case **Priority** (`P0`–`P3`)
+and **Disposition**, and distinct from delegation **Tier** (`deep`, `standard`, `light` model weights)
+and **Impact Action** (`logic_regression`, `setup_review`, `assertion_review`).
 _Avoid_: Tier, Impact Action, severity level
 
 **Disposition**:
-How a Release Plan resolves a Test Case: `manual_required` (must be tested manually; retains `P0`
-or `P1` priority), `automated_conditional` (has bound Automations with no Graph Collision and zero
-open regressions, but lacks a valid Execution Proof; priority `P2`), or `verified_skip` (passed all
-fail-closed Execution Proof and regression checks; priority `P2`).
+How a Release Plan resolves a Test Case, orthogonal to **Risk Tier** and static **Priority**:
+`manual_required` (must be tested manually), `automated_conditional` (has bound Automations with
+no Graph Collision and zero open regressions, but lacks a valid Execution Proof), or `verified_skip`
+(passed all fail-closed Execution Proof and regression checks).
 _Avoid_: Verdict, Case outcome, Execution result
 
 **Execution Proof**:
@@ -586,11 +652,11 @@ granting `verified_skip`.
 _Avoid_: Execution record, test report, coverage proof
 
 **Graph Collision**:
-A cross-task integration risk in a Release Plan that escalates impacted Test Cases to `P0`
-`manual_required` across three conditions: two or more tasks reach the same Rule directly or via
-`depends_on` forward closure, impact the same multi-rule Test Case, or touch the same Feature while
-at least one task is unscoped on that Feature. Exact-file `code_touched` overlaps are reported
-separately as advisory file overlaps without escalating unrelated cases.
+A cross-task integration risk in a Release Plan that escalates impacted Test Cases to `high` Risk
+Tier and `manual_required` Disposition across three conditions: two or more tasks reach the same Rule
+directly or via `depends_on` forward closure, impact the same multi-rule Test Case, or touch the same
+Feature while at least one task is unscoped on that Feature. Exact-file `code_touched` overlaps are
+reported separately as advisory file overlaps without escalating unrelated cases.
 _Avoid_: Conflict, file overlap, merge conflict
 
 **Audit Archive**:
@@ -613,9 +679,10 @@ _Avoid_: feature mirror, inline tracker metadata, tracker-state.json
 
 **Published digest**:
 The canonical SHA-256 hex digest (`published_digest`) stored per `tc_<8>` entry in
-`.qa/tracker/<feature>.json`. Computed from the raw `### tc_<8>` block after stripping block or flow
-`automates:` lines and collapsing consecutive blank lines inside its YAML fence, so `/qa-codegen` and
-`/qa-sync` `automates:` edits never trigger false `/qa-publish` diffs.
+`.qa/tracker/<feature>.json`. Computed from the raw `### tc_<8>` block after stripping `automates:`
+and `priority:` lines and collapsing consecutive blank lines inside its YAML fence, so `/qa-codegen`
+`automates:` edits, `/qa-sync`, and `/qa-design` priority re-classification never trigger false
+`/qa-publish` diffs.
 _Avoid_: case digest, review digest, watermark digest
 
 **Bug**:
@@ -837,10 +904,18 @@ _Avoid_: verdict, status, pass/fail
 **Execution record**:
 A dated, committed, write-once record of one `/qa-execute` Run's Automation results and Execution
 results (in v2, `.qa/executions/<run-id>.md` written with `absent: true` by `qa.mjs execute ingest`
-and merged into `ProofPayload` JSON by `qa.mjs execute proof`), never edited afterwards. Held beside
-the knowledge, never in it: no Feature cites it and no question of whether the knowledge changed ever
-sees it. It never carries a secret.
+and merged into `ProofPayload` JSON by `qa.mjs execute proof`, carrying optional `plan_id` or
+`task_id` provenance), never edited afterwards. Held beside the knowledge, never in it: no Feature
+cites it and no question of whether the knowledge changed ever sees it. It never carries a secret.
 _Avoid_: report, log, test run
+
+**Task Execution Plan**:
+A read-only Markdown summary and structured JSON projection generated for one `<task-id>`
+(`qa.mjs execute task-plan <task-id>`) under `$TMPDIR/qa-skills/task-plans/` (or `--out` outside
+the repository root) without writing `.qa/plans/`, creating `<run-dir>`, reading Access notes, or
+running Automations or Executions. Distinct from a committed **Release Plan** (`/qa-plan`) and a
+live **Execution** (`qa.mjs execute plan --task <task-id>`).
+_Avoid_: Release Plan, dry run, execution preview
 
 **Case outcome**:
 What one Run says about one Test Case across the levels it ran at: Failed if any level failed,

@@ -5,14 +5,14 @@
 ![Node >= 22](https://img.shields.io/badge/node-%3E%3D22-339933)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue)
 
-19 `/qa-*` skills and one zero-dependency Node CLI (`qa.mjs`). Everything they learn lives in your repo's `.qa/` folder (`schema_version: 8`).
+19 `/qa-*` skills and one zero-dependency Node CLI (`qa.mjs`). Everything they learn lives in your repo's `.qa/` folder (`schema_version: 10`).
 
 - 🛡️ **Audit before writing knowledge.** Spot contradictions, gaps, and white-box code risks across prompts, specs, diffs, and live probes.
 - 📄 **Settle normative Rules.** Turn settled behaviour into a lean Feature knowledge graph (`verifies`, `requires`, `observed_via`, `depends_on`, `automates`).
 - 🧪 **Design, plan, and run.** Generate Test Cases, detect cross-task collisions and release risk, run manual/automated suites, and verify execution proofs.
 - 🐞 **Close the loop.** Compute deterministic cross-feature impact, draft evidence-gated bugs, repair test code, and sync tracker sidecars.
 
-**Identical hookless execution across hosts.** Works across Claude Code, Codex, Antigravity, Cursor, and other MCP/CLI hosts with no host-version gating. The [support matrix](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md)
+**Identical hookless execution across hosts.** Works across Claude Code, Codex, Antigravity, Cursor, and other MCP/CLI hosts with no host-version gating. The [support matrix](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md)
 says what is tested, what the CLI does with your data and what a Run keeps.
 
 ## 🔄 How it works
@@ -37,7 +37,7 @@ flowchart LR
 
 - **An agentic coding host** (Claude Code, Codex, Antigravity, Cursor, or another MCP/CLI host).
   `/qa-execute` executes the same hookless CLI flow (`plugin/scripts/qa.mjs`) on every host with no
-  host-version gating or acknowledgement flags ([details](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#hosts)).
+  host-version gating or acknowledgement flags ([details](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#hosts)).
 - **Node 22 or newer**, Git, and a repository with at least one commit.
 - **`playwright-cli` 0.1.22 or newer.** Playwright Test in your project does not replace it.
 
@@ -51,7 +51,7 @@ flowchart LR
 > [!WARNING]
 > Executions create and change real application data, and you clean up what they leave behind.
 > Anything the app shows (page text, screenshots, browser artifacts) can carry credentials, so
-> confidentiality is not guaranteed. Read [data handling](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#data-handling)
+> confidentiality is not guaranteed. Read [data handling](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#data-handling)
 > before you point it at an application.
 
 ### Install
@@ -72,7 +72,7 @@ Every skill runs only when you invoke it (`disable-model-invocation: true`, zero
 context) and prints the bare `/qa-<cmd>` command for the next step when it finishes. Five core
 steps for reference:
 
-1. **Configure.** Run `/qa-skills:qa-init` to scaffold `.qa/project.md` (`schema_version: 8`) with
+1. **Configure.** Run `/qa-skills:qa-init` to scaffold `.qa/project.md` (`schema_version: 10`) with
    your application targets and optional automation config; a fresh setup names one next step at
    close.
 2. **Log in** (if your app needs it). Run `/qa-skills:qa-access` to record Access notes in
@@ -80,9 +80,10 @@ steps for reference:
    its close hands off to `/qa-skills:qa-deep-dive` or `/qa-skills:qa-audit`.
 3. **Audit & settle Rules.** Run `/qa-skills:qa-audit` on your task prompt/spec/diff (or go directly
    to `/qa-skills:qa-deep-dive first-feature file:docs/requirements.md`) to settle normative Rules
-   into `.qa/features/<slug>.md`.
+   into `.qa/features/<slug>/rules.md`.
 4. **Design test cases.** Run `/qa-skills:qa-design first-feature` to generate Test Cases with
-   typed graph edges (`verifies`, `requires`, `observed_via`) under `.qa/features/<slug>/`.
+   static `priority` (`P0`–`P3`) and typed graph edges (`verifies`, `requires`, `observed_via`) in
+   `.qa/features/<slug>/<scenario>.md`.
 5. **Plan & execute.** Run `/qa-skills:qa-execute first-feature --target staging` (or group tasks
    into a release with `/qa-skills:qa-plan`), then review `.qa/executions/` before committing; if
    fixes or bug drafts remain, its close prints `/qa-codefix --run <dir>` and/or
@@ -107,13 +108,13 @@ standing skill descriptions injected into non-QA turns):
 | Tier | Skill | What it does |
 | --- | --- | --- |
 | **Core Pipeline (7)** | `qa-audit` | Runs the modular 4-tier task audit (`qa-audit-spec`, `qa-audit-code`, `qa-probe`) with delta re-audits and records open risks in `.qa/audits/<TASK-ID>.md`. |
-| | `qa-deep-dive` | Normative Rule settler: settles clean audit findings or direct references into `.qa/features/*.md` Rules and runs `graph lint`. |
-| | `qa-design` | Generates Test Scenarios and Test Cases with typed graph edges (`verifies`, `requires`, `observed_via`) and checks touched-scope `graph lint`. |
+| | `qa-deep-dive` | Normative Rule settler: settles clean audit findings or direct references into `.qa/features/<slug>/rules.md` Rules and runs `graph lint`. |
+| | `qa-design` | Generates Test Scenarios and Test Cases with static `priority` (`P0`–`P3`) and typed graph edges (`verifies`, `requires`, `observed_via`), backfills priorities in place, and checks touched-scope `graph lint`. |
 | | `qa-impact` | Traverses the in-memory knowledge graph from `--base <ref>` to emit deterministic candidates (`logic_regression`, `setup_review`, `assertion_review`) and check annotations. |
 | | `qa-plan` | Synthesizes sprint and release plans across active task audits, flags 3-rule Graph Collisions and unaudited changes, verifies `--proof`, and archives closed releases. |
 | | `qa-execute` | Runs plan- or scope-driven manual and automated Test Cases against a target, scrubs and ingests `.qa/executions/<run-id>.md` records, and exports commit-pinned proof JSON. |
 | | `qa-next` | Summarizes uncovered Rules, open audits, open release plans, latest executions, and unpublished bug drafts (with optional HTML snapshot). |
-| **Setup (2)** | `qa-init` | Scaffolds or inspects `schema_version: 8` `.qa/` state (`.qa/project.md` and `.gitignore` updates) and offers the Agent pointer in `AGENTS.md`/`CLAUDE.md`. |
+| **Setup (2)** | `qa-init` | Scaffolds or inspects `schema_version: 10` `.qa/` state (`.qa/project.md` and `.gitignore` updates) and offers the Agent pointer in `AGENTS.md`/`CLAUDE.md`. |
 | | `qa-access` | Sets up and validates Access notes in `.qa/access.md`, `.qa/auth.example`, and auth ignore rules. |
 | **Optional Extensions (10)** | `qa-audit-spec` | Audits a task prompt and spec against existing `.qa/` Rules and deferred questions, printing findings in chat. |
 | | `qa-audit-code` | Audits branch and working-tree code changes against specs and `.qa/` Rules with white-box QA risk analysis, printing findings in chat. |
@@ -133,11 +134,11 @@ standing skill descriptions injected into non-QA turns):
 
 | Path | Holds |
 | --- | --- |
-| `.qa/project.md` | Project configuration (`schema_version: 8`) |
+| `.qa/project.md` | Project configuration (`schema_version: 10`) |
 | `.qa/access.md` | Access notes (plus `.qa/auth.example` template) |
 | `.qa/conventions.md` | Optional plain-Markdown team conventions |
 | `.qa/fixtures/` | Optional committed upload fixtures for executions |
-| `.qa/features/` | Features (`<slug>.md`) and Test Scenarios (`<slug>/<scenario>.md`) |
+| `.qa/features/` | One folder per Feature: Rules (`<slug>/rules.md`) and Test Scenarios (`<slug>/<scenario>.md`) |
 | `.qa/audits/` | Active task audits and immutable archived release bundles (`archive/<release-id>/`) |
 | `.qa/plans/` | Open release plan manifests |
 | `.qa/executions/` | Write-once Execution records (`<run-id>.md`) |
@@ -151,7 +152,7 @@ Run directories in the OS temp directory hold pinned case text, briefs, reports 
 artifacts. Ordinary artifacts survive ingest; ingest removes temporary auth, while your saved login
 files stay yours to renew or delete.
 
-The [storage and lifecycle table](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#storage-and-lifecycle)
+The [storage and lifecycle table](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#storage-and-lifecycle)
 covers retention, retry and reset deletion, crash leftovers, model costs, concurrency and incomplete Runs.
 
 </details>
@@ -174,10 +175,10 @@ covers retention, retry and reset deletion, crash leftovers, model costs, concur
   suite is configured for CI on Linux and Windows.
 - Knowledge, design and running cases through the Tester work on any test stack. Binding,
   running bound Automations, generating and repairing test code need a supported stack: Kotlin with JUnit 5, or
-  TypeScript/JavaScript with Playwright Test ([stack coverage](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#test-stacks)).
+  TypeScript/JavaScript with Playwright Test ([stack coverage](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#test-stacks)).
 
 Exact configurations, stack coverage and the full data-handling rules are in the
-[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#data-handling).
+[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#data-handling).
 
 </details>
 

@@ -3,13 +3,12 @@
 // working graph (`rules`, `cases`, `uncovered_rules`, `lint_diagnostics`, `summary`) and, when
 // `--html` is set, writes a scrubbed zero-JS ADR-0032 HTML snapshot under `$TMPDIR/qa-skills/`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { scrubText } from "../credentials.mjs";
 import { resolveCommit, runGit } from "../git.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { byCodeUnit, inbound, lookup, outbound } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { writeHtmlSnapshot } from "./html-snapshot.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
@@ -149,7 +148,12 @@ export function readProvenanceMeta(deps, root) {
 function scrubShowModel(scrub, model) {
   return {
     feature: model.feature === null ? null : scrub(model.feature),
-    ...(model.summary !== undefined && { summary: { ...model.summary } }),
+    ...(model.summary !== undefined && {
+      summary: {
+        ...model.summary,
+        ...(model.summary.by_priority !== undefined && { by_priority: { ...model.summary.by_priority } }),
+      },
+    }),
     ...(model.rules !== undefined && {
       rules: model.rules.map((r) => ({
         id: scrub(r.id),
@@ -167,6 +171,7 @@ function scrubShowModel(scrub, model) {
         feature: scrub(c.feature),
         ...(c.title !== undefined && { title: scrub(c.title) }),
         ...(c.path !== undefined && { path: scrub(c.path) }),
+        ...(c.priority !== undefined && { priority: c.priority }),
         ...(c.verifies !== undefined && { verifies: c.verifies.map(scrub) }),
         ...(c.requires !== undefined && { requires: c.requires.map(scrub) }),
         ...(c.observed_via !== undefined && { observed_via: c.observed_via.map(scrub) }),
@@ -208,11 +213,7 @@ function runShow(deps, args, ctx) {
   if ("refusal" in working) return refuse(working.refusal);
 
   if (feature !== null) {
-    const inGraphNodes = working.graph.nodes.some((n) => n.feature === feature);
-    const onDisk =
-      deps.fs.exists(join(ctx.root, "features", `${feature}.md`)) ||
-      deps.fs.exists(join(ctx.root, "features", feature));
-    if (!inGraphNodes && !onDisk) {
+    if (classifyFeatureStatus(working.graph, feature) === "absent") {
       return refuse({
         code: "feature_unknown",
         feature,
@@ -257,6 +258,7 @@ function runShow(deps, args, ctx) {
       path: c.path,
       line: c.line,
       title: c.title,
+      priority: c.priority,
       verifies: outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit),
       requires: outbound(working.graph, c.id, "requires").map((e) => e.to).sort(byCodeUnit),
       observed_via: outbound(working.graph, c.id, "observed_via").map((e) => e.to).sort(byCodeUnit),
@@ -264,24 +266,30 @@ function runShow(deps, args, ctx) {
     };
   });
 
+  const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 };
+  for (const c of cases) {
+    if (c.priority === null) byPriority.unclassified++;
+    else byPriority[c.priority]++;
+  }
+
   const uncoveredRules = rules.filter((r) => !r.covered).map((r) => r.id).sort(byCodeUnit);
   const lintDiagnostics = feature === null
     ? allDiagnostics
     : allDiagnostics.filter(
         (d) =>
-          d.path === `features/${feature}.md` ||
           d.path.startsWith(`features/${feature}/`) ||
           d.ids.some((id) => lookup(working.graph, id)?.feature === feature),
       );
 
   const summary = {
     features: feature !== null
-      ? 1
-      : new Set([...rules.map((r) => r.feature), ...cases.map((c) => c.feature)]).size,
+      ? (classifyFeatureStatus(working.graph, feature) === "exists" ? 1 : 0)
+      : (working.graph.rule_features ?? []).length,
     rules: rules.length,
     cases: cases.length,
     uncovered_rules: uncoveredRules.length,
     automated_cases: cases.filter((c) => c.automates.length > 0).length,
+    by_priority: byPriority,
     errors: lintDiagnostics.filter((d) => d.severity === "error").length,
     warnings: lintDiagnostics.filter((d) => d.severity === "warning").length,
   };

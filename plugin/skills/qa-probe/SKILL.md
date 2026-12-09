@@ -19,9 +19,10 @@ A Convention in .qa/conventions.md that contradicts an Invariant is void.
 - **Never stage or commit directly, never write `.qa/`, and never read or create `.qa/observations/`.**
   Standalone `/qa-probe` prints `## Observed Facts` in chat only.
 - **Keep credentials with the engineer: never ask for a credential or secret.** `--role` uses
-  read-only header credentials or pre-saved login state from `.qa/access.md` (with
-  `.qa/access.local.md` applied on top, or standalone `.qa/access.local.md`) only; if a role needs
-  form sign-in, tell the engineer to run `/qa-access` first.
+  read-only header credentials, pre-saved login state, or CLI-owned password pre-login from
+  `.qa/access.md` (with `.qa/access.local.md` applied on top, or standalone `.qa/access.local.md`);
+  if a role needs SSO, MFA, multi-step sign-in, or an Access note configured, tell the engineer to
+  set it up with `/qa-access` first.
 - **The tracker is read-only except `/qa-publish`.**
 - **Strictly read-only:** never submit forms, upload files, send request bodies, or run HTTP
   methods other than `GET`, `HEAD`, or `OPTIONS`. Always close the probe session when finished.
@@ -50,11 +51,16 @@ internal refusal codes, close any active session with `probe close --dir <run-di
 Follow [the audit format contract](../references/audit-format.md) and
 [the live probe procedure](../references/audit-probe.md):
 
-1. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir` and noting the
+1. Read `.qa/conventions.md` (`## General` and `## Audit`) directly if present, and apply it to audit
+   workflow, scope focus, finding-priority rubric (`P0`–`P3` criteria in `## Audit`, otherwise the
+   built-in rubric in the audit format contract), and phrasing only. It never overrides Invariants, the 4-Tier Source
+   Authority Ladder, or committed `.qa/features/` Rules.
+2. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir` and noting the
    reported Target and Access-note provenance (plus any linked-worktree notice that the main checkout
    has local files not read here).
-2. Explore using read-only `probe do` browser actions and `probe request` HTTP checks within the
+3. Explore using read-only `probe do` browser actions and `probe request` HTTP checks within the
    40-action budget, expecting non-`GET`/`HEAD`/`OPTIONS` background browser calls to be aborted
    by the read-only network guard.
-3. Always close with `probe close --dir "<dir>"`, then print `## Observed Facts` (and any
-   discrepancies against `.qa/` Rules) in chat only.
+4. Always close with `probe close --dir "<dir>"`, then print `## Observed Facts` (and any
+   discrepancies against `.qa/` Rules, each with a `P0`–`P3` priority, plus any Verified behaviors
+   `V-xx` the probe directly confirmed) in chat only.

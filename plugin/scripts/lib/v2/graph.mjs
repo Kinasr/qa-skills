@@ -12,7 +12,7 @@ import { diagnostic } from "./parse.mjs";
 /**
  * @typedef {"base" | "target" | "both"} EdgeOrigin
  * @typedef {GraphEdge & { edge_origin?: EdgeOrigin }} Edge
- * @typedef {{ schema_version: 8, nodes: GraphNode[], edges: Edge[], diagnostics: Diagnostic[] }} Graph
+ * @typedef {{ schema_version: number, nodes: GraphNode[], edges: Edge[], diagnostics: Diagnostic[], rule_features: string[], case_features: string[] }} Graph
  * @typedef {{ hop: number, path: string[] }} Reach
  * @typedef {"verifies" | "requires" | "observed_via"} CaseEdgeType
  * @typedef {{
@@ -92,11 +92,21 @@ export function buildGraph(fragments) {
       diagnostics.push(diagnostic("id_duplicate", copies[0].path, copies[0].line, [id], copies.slice(1).map((c) => `${c.path}:${c.line}`)));
     }
   }
+  /** @type {Set<string>} */
+  const ruleFeatures = new Set();
+  /** @type {Set<string>} */
+  const caseFeatures = new Set();
+  for (const f of fragments) {
+    if (f.source) (f.source.kind === "rule" ? ruleFeatures : caseFeatures).add(f.source.feature);
+    for (const n of f.nodes) (n.kind === "rule" ? ruleFeatures : caseFeatures).add(n.feature);
+  }
   return {
     schema_version: SCHEMA_VERSION,
     nodes: nodes.sort((a, b) => byCodeUnit(a.id, b.id)),
     edges: dedupeEdges(fragments.flatMap((f) => f.edges)),
     diagnostics: diagnostics.sort(byDiagnostic),
+    rule_features: [...ruleFeatures].sort(byCodeUnit),
+    case_features: [...caseFeatures].sort(byCodeUnit),
   };
 }
 
@@ -233,7 +243,19 @@ export function union(base, target) {
     nodes: [...nodes.values()].sort((a, b) => byCodeUnit(a.id, b.id)),
     edges: [...edges.values()].sort(byEdge),
     diagnostics: [],
+    rule_features: mergeSorted(base.rule_features, target.rule_features),
+    case_features: mergeSorted(base.case_features, target.case_features),
   };
+}
+
+/**
+ * Sorted union of two optional string lists (hand-built graphs may omit them).
+ * @param {readonly string[] | undefined} a
+ * @param {readonly string[] | undefined} b
+ * @returns {string[]}
+ */
+function mergeSorted(a, b) {
+  return [...new Set([...(a ?? []), ...(b ?? [])])].sort(byCodeUnit);
 }
 
 /**

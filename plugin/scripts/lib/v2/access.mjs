@@ -29,6 +29,7 @@ import { isUsageError, usageError } from "./args.mjs";
 import { resolveRepoQaPrefix } from "./init.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
+import { PASSTHROUGH_WRITE_CODES } from "./schema.mjs";
 import { checkAccessCoherence, scanTextForSecrets, validateAccessDocument, writeQaV2 } from "./write-qa.mjs";
 
 /** @import { AccessCoherenceNote, ValidatedAccessNote } from "../access-validate.mjs" */
@@ -603,7 +604,7 @@ function runCheck(deps, ctx) {
  * @returns {AccessRefusal}
  */
 function mapWriteRefusal(refusal) {
-  if (ACCESS_REFUSAL_CODES.includes(refusal.code)) return refusal;
+  if (ACCESS_REFUSAL_CODES.includes(refusal.code) || PASSTHROUGH_WRITE_CODES.includes(refusal.code)) return refusal;
   if (refusal.code === "invalid_input") return { ...refusal, code: "access_invalid" };
   return { ...refusal, code: "write_failed" };
 }

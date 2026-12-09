@@ -15,11 +15,11 @@ import { parseBug, renderBug } from "./bug-parse.mjs";
 import { isBugPath } from "./bug-schema.mjs";
 import { isPlainObject, readProjectRawText } from "./codegen.mjs";
 import { byCodeUnit, lookup, outbound } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { classifyFeatureStatus, loadWorkingGraph, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
 import { normalizeText } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
-import { inGraph, toPosix } from "./schema.mjs";
+import { PASSTHROUGH_WRITE_CODES, fileKind, toPosix } from "./schema.mjs";
 import {
   computePublishedDigest,
   findActiveTrackerKeyConflict,
@@ -43,6 +43,7 @@ import { writeQaV2 } from "./write-qa.mjs";
 export const PUBLISH_REFUSAL_CODES = Object.freeze([
   "tracker_unconfigured",
   "feature_unknown",
+  "feature_rules_missing",
   "publish_invalid_payload",
   "digest_mismatch",
   "bug_published_immutable",
@@ -223,20 +224,23 @@ export function safeReaddirEntries(fs, dirPath) {
 }
 
 /**
- * Checks whether a valid feature slug exists in the working graph or `.qa/features/`.
- * @param {Pick<PublishFsDeps, "exists">} fs
- * @param {string} qaRoot
+ * The refusal for a feature slug that has no `rules.md` (`feature_unknown` when absent or invalid,
+ * `feature_rules_missing` when only scenario files exist), or `null` when the feature exists.
  * @param {WorkingGraph} working
  * @param {string} feature
- * @returns {boolean}
+ * @returns {PublishRefusal | null}
  */
-export function featureExistsInWorkingTree(fs, qaRoot, working, feature) {
-  if (!isValidFeatureSlug(feature)) return false;
-  if (working.graph.nodes.some((n) => n.feature === feature)) return true;
-  return (
-    fs.exists(join(qaRoot, "features", `${feature}.md`)) ||
-    fs.exists(join(qaRoot, "features", feature))
-  );
+export function featureStatusRefusal(working, feature) {
+  const status = isValidFeatureSlug(feature) ? classifyFeatureStatus(working.graph, feature) : "absent";
+  if (status === "exists") return null;
+  if (status === "rules_missing") {
+    return {
+      code: "feature_rules_missing",
+      feature,
+      hint: `Feature \`${feature}\` has scenario files but no \`features/${feature}/rules.md\`; run \`/qa-deep-dive ${feature}\` first.`,
+    };
+  }
+  return { code: "feature_unknown", feature, hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.` };
 }
 
 /**
@@ -324,7 +328,7 @@ export function loadTrackerSidecars(fs, qaRoot, featureScope, invalidCode) {
  * @param {Pick<PublishFsDeps, "exists" | "readdir" | "readFile">} fs
  * @param {string} qaRoot
  * @param {ReadonlyMap<string, string>} [overrideFiles]
- * @returns {Map<string, { feature: string, path: string, rawBlock: string, digest: string }>}
+ * @returns {{ ok: true, digests: Map<string, { feature: string, path: string, rawBlock: string, digest: string }> } | { ok: false, refusal: PublishRefusal }}
  */
 export function collectWorkingCaseDigests(fs, qaRoot, overrideFiles = new Map()) {
   /** @type {Map<string, { feature: string, path: string, rawBlock: string, digest: string }>} */
@@ -332,18 +336,13 @@ export function collectWorkingCaseDigests(fs, qaRoot, overrideFiles = new Map())
   /** @type {Set<string>} */
   const candidateRelPaths = new Set();
 
-  const featuresDir = join(qaRoot, "features");
-  for (const dirEntry of safeReaddirEntries(fs, featuresDir)) {
-    if (!dirEntry.isDirectory()) continue;
-    const subDir = join(featuresDir, dirEntry.name);
-    for (const fileEntry of safeReaddirEntries(fs, subDir)) {
-      if (!fileEntry.isFile()) continue;
-      const relPath = `features/${dirEntry.name}/${fileEntry.name}`;
-      if (inGraph(relPath)) candidateRelPaths.add(relPath);
-    }
+  const scan = scanWorkingFeatureFiles(qaRoot, fs);
+  if (!scan.ok) return scan;
+  for (const relPath of scan.files) {
+    if (fileKind(relPath)?.kind === "case") candidateRelPaths.add(relPath);
   }
   for (const relPath of overrideFiles.keys()) {
-    if (inGraph(relPath)) candidateRelPaths.add(relPath);
+    if (fileKind(relPath)?.kind === "case") candidateRelPaths.add(relPath);
   }
 
   for (const relPath of [...candidateRelPaths].sort(byCodeUnit)) {
@@ -370,7 +369,7 @@ export function collectWorkingCaseDigests(fs, qaRoot, overrideFiles = new Map())
     }
   }
 
-  return byCaseId;
+  return { ok: true, digests: byCaseId };
 }
 
 /**
@@ -471,12 +470,9 @@ function runBrief(deps, args, ctx) {
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse("brief", working.refusal);
 
-  if (feature !== null && !featureExistsInWorkingTree(deps.fs, ctx.root, working, feature)) {
-    return refuse("brief", {
-      code: "feature_unknown",
-      feature,
-      hint: `Feature \`${feature}\` was not found under \`.qa/features/\`.`,
-    });
+  if (feature !== null) {
+    const statusRefusal = featureStatusRefusal(working, feature);
+    if (statusRefusal) return refuse("brief", statusRefusal);
   }
 
   const projectRawText = readProjectRawText(deps.fs.readFile, ctx.root);
@@ -485,7 +481,9 @@ function runBrief(deps, args, ctx) {
   const sidecarsRes = loadTrackerSidecars(deps.fs, ctx.root, feature, "publish_invalid_payload");
   if (!sidecarsRes.ok) return refuse("brief", sidecarsRes.refusal);
 
-  const workingDigests = collectWorkingCaseDigests(deps.fs, ctx.root);
+  const digestsRes = collectWorkingCaseDigests(deps.fs, ctx.root);
+  if (!digestsRes.ok) return refuse("brief", digestsRes.refusal);
+  const workingDigests = digestsRes.digests;
   const caseNodes = working.graph.nodes
     .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case" && (feature === null || n.feature === feature))
     .sort((a, b) => byCodeUnit(a.feature, b.feature) || byCodeUnit(a.id, b.id));
@@ -541,7 +539,7 @@ function runBrief(deps, args, ctx) {
  * @returns {PublishRefusal}
  */
 function mapWriteRefusal(refusal) {
-  if (PUBLISH_REFUSAL_CODE_SET.has(refusal.code)) return refusal;
+  if (PUBLISH_REFUSAL_CODE_SET.has(refusal.code) || PASSTHROUGH_WRITE_CODES.includes(refusal.code)) return refusal;
   if (refusal.code === "tracker_invalid" || refusal.code === "invalid_input") {
     return { ...refusal, code: "publish_invalid_payload" };
   }
@@ -625,7 +623,9 @@ function runApply(deps, ctx) {
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse("apply", working.refusal);
 
-  const workingDigests = collectWorkingCaseDigests(deps.fs, ctx.root);
+  const digestsRes = collectWorkingCaseDigests(deps.fs, ctx.root);
+  if (!digestsRes.ok) return refuse("apply", digestsRes.refusal);
+  const workingDigests = digestsRes.digests;
 
   /** @type {Map<string, { path: string, doc: TrackerSidecarDoc }>} */
   let existingSidecars = new Map();
@@ -670,12 +670,12 @@ function runApply(deps, ctx) {
       });
     }
     const rawSlug = trackerMatch[1];
-    if (!isValidFeatureSlug(rawSlug) || !featureExistsInWorkingTree(deps.fs, ctx.root, working, rawSlug)) {
+    const statusRefusal = featureStatusRefusal(working, rawSlug);
+    if (statusRefusal) {
       return refuse("apply", {
-        code: "feature_unknown",
-        feature: rawSlug,
+        ...statusRefusal,
         path: relPath,
-        hint: `Feature \`${rawSlug}\` does not exist or has an invalid slug.`,
+        hint: statusRefusal.code === "feature_unknown" ? `Feature \`${rawSlug}\` does not exist or has an invalid slug.` : statusRefusal.hint,
       });
     }
     if (!resolvesInside(ctx.root, relPath)) {

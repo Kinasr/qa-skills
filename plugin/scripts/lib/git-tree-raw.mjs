@@ -13,6 +13,11 @@ export { repositoryOf } from "./git.mjs";
  */
 
 /**
+ * `.qa/`'s files and `features/` symlinks at a commit.
+ * @typedef {{ files: QaFiles, symlinks: Set<string> }} QaTree
+ */
+
+/**
  * The full id of the commit `ref` names, or null.
  * @param {string | undefined} dir
  * @param {unknown} ref
@@ -52,51 +57,56 @@ export function firstParentTouchingResult(dir, tip, paths) {
 
 // A commit's files never change, so each commit's `.qa/` is read from git once per process, by
 // `.qa/`'s prefix and the commit's full id; a read that fails is asked again next time.
-/** @type {Map<string, QaFiles>} */
+/** @type {Map<string, QaTree>} */
 const qaByCommit = new Map();
 
 /**
- * Every `.md` file under `.qa/` at `commit`, as rel path -> text, in a stable order, or an
- * explicit error when git cannot list or read them. Each call returns its own map.
+ * Every `.md` file under `.qa/` at `commit` (extension matched case-insensitively), as rel path ->
+ * text, in a stable order, plus the rel paths of every symlink at or under `features`, or an
+ * explicit error when git cannot list or read them. Each call returns its own map and set.
  * @param {Repository | null} repo
  * @param {string | null | undefined} commit
- * @returns {{ ok: true, files: QaFiles } | { ok: false, error: string }}
+ * @returns {{ ok: true, files: QaFiles, symlinks: Set<string> } | { ok: false, error: string }}
  */
 export function readQaAtResult(repo, commit) {
   if (!repo || !commit) return { ok: false, error: !repo ? "not inside a git repository" : "missing commit" };
   const key = `${repo.prefix}\0${commit}`;
-  /** @type {QaFiles | undefined} */
-  let files = qaByCommit.get(key);
-  if (!files) {
+  /** @type {QaTree | undefined} */
+  let entry = qaByCommit.get(key);
+  if (!entry) {
     const res = readFromGitResult(repo, commit);
     if (!res.ok) return res;
-    files = res.files;
-    if (/^[0-9a-f]{40,64}$/.test(commit)) qaByCommit.set(key, files);
+    entry = { files: res.files, symlinks: res.symlinks };
+    if (/^[0-9a-f]{40,64}$/.test(commit)) qaByCommit.set(key, entry);
   }
-  return { ok: true, files: new Map(files) };
+  return { ok: true, files: new Map(entry.files), symlinks: new Set(entry.symlinks) };
 }
 
 /**
  * `readQaAtResult`'s files, or an explicit error when git cannot list or read them.
  * @param {Repository} repo
  * @param {string} commit
- * @returns {{ ok: true, files: QaFiles } | { ok: false, error: string }}
+ * @returns {{ ok: true, files: QaFiles, symlinks: Set<string> } | { ok: false, error: string }}
  */
 function readFromGitResult(repo, commit) {
   /** @type {QaFiles} */
   const files = new Map();
+  /** @type {Set<string>} */
+  const symlinks = new Set();
   const ls = runGitBuffer(repo.top, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", repo.prefix || "."]);
   if (ls.status !== 0 || ls.error) return { ok: false, error: gitReason(ls, "ls-tree") };
   /** @type {Array<{ sha: string, rel: string }>} */
   const blobs = [];
   for (const entry of ls.stdout.toString("utf8").split("\0")) {
-    const m = entry.match(/^\d+ blob ([0-9a-f]+)\t(.*)$/s);
-    if (!m || !m[2].startsWith(repo.prefix)) continue;
-    const rel = m[2].slice(repo.prefix.length);
-    if (rel.endsWith(".md")) blobs.push({ sha: m[1], rel });
+    const m = entry.match(/^(\d+) blob ([0-9a-f]+)\t(.*)$/s);
+    if (!m || !m[3].startsWith(repo.prefix)) continue;
+    const rel = m[3].slice(repo.prefix.length);
+    if (m[1] === "120000") {
+      if (rel === "features" || rel.startsWith("features/")) symlinks.add(rel);
+    } else if (/\.md$/i.test(rel)) blobs.push({ sha: m[2], rel });
   }
   blobs.sort((x, y) => (x.rel < y.rel ? -1 : x.rel > y.rel ? 1 : 0));
-  if (blobs.length === 0) return { ok: true, files };
+  if (blobs.length === 0) return { ok: true, files, symlinks };
   const cat = runGitBuffer(repo.top, ["cat-file", "--batch"], { input: blobs.map((b) => `${b.sha}\n`).join("") });
   if (cat.status !== 0 || cat.error) return { ok: false, error: gitReason(cat, "cat-file") };
   const out = cat.stdout;
@@ -109,5 +119,5 @@ function readFromGitResult(repo, commit) {
     files.set(b.rel, out.toString("utf8", eol + 1, eol + 1 + size));
     at = eol + 1 + size + 1;
   }
-  return { ok: true, files };
+  return { ok: true, files, symlinks };
 }

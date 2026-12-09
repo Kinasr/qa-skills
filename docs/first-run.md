@@ -5,7 +5,7 @@ quickstart is the short version of this walk. Set up first: a compatible agentic
 (Claude Code, Codex, Antigravity, Cursor, or another MCP/CLI host), **Node >= 22**,
 `playwright-cli` **0.1.22 or newer**, and a repository with at least one commit — see the README's
 prerequisites and the
-[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md). The walk
+[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md). The walk
 supports trackerless, story-only, and test-management workflows; the examples use a synthetic
 library-loans application at `https://staging.example.test`.
 
@@ -13,7 +13,7 @@ library-loans application at `https://staging.example.test`.
 
 Before you start, prepare:
 
-- **Target origins, stack, and automation pattern** for configuring `.qa/project.md` (`schema_version: 8`).
+- **Target origins, stack, and automation pattern** for configuring `.qa/project.md` (`schema_version: 10`).
 - **Intended behaviour and optional task audit inputs** for auditing in `/qa-audit` and settling Features and Rules in `/qa-deep-dive`.
 - **Accounts and access, including saved-login capture and renewal** for setting up `/qa-access`.
 - **Any setup or API-operation details execution needs** for running cases in `/qa-execute`.
@@ -21,8 +21,8 @@ Before you start, prepare:
 ## 1. Set up the project
 
 Run `/qa-skills:qa-init` in your repository. It checks or scaffolds `.qa/project.md`
-(`schema_version: 8`) along with `.qa/features/`, `.qa/audits/`, `.qa/plans/`, `.qa/executions/`,
-`.qa/bugs/`, and `.qa/tracker/`. You confirm the proposed configuration before `qa.mjs init apply` writes `.qa/project.md`.
+(`schema_version: 10`) along with `.qa/features/`, `.qa/audits/`, `.qa/plans/`, `.qa/executions/`,
+`.qa/bugs/`, and `.qa/tracker/`. (Upgrading from `0.16.x` `schema_version: 8`? Follow [docs/cli.md](cli.md#upgrading-qa-from-schema_version-8-to-10); upgrading from `schema_version: 9`? See [docs/cli.md](cli.md#upgrading-qa-from-schema_version-9-to-10).) You confirm the proposed configuration before `qa.mjs init apply` writes `.qa/project.md`.
 
 Because `/qa-*` commands use `disable-model-invocation: true`, `/qa-init` also offers to write or
 upgrade the **Agent pointer** in `AGENTS.md` or `CLAUDE.md` (and an `@AGENTS.md` import in
@@ -84,7 +84,7 @@ before anything opens a login or browser. After editing `.qa/` files, validate t
   configured.
 - **Test management.** Configure your tracker mapping in `.qa/project.md` so `/qa-sync` and
   `/qa-publish` can maintain per-feature `.qa/tracker/<feature>.json` sidecars (`published_digest`).
-  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md#trackers)).
+  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#trackers)).
 
 **YAML quoting.** `.qa/` files use a restricted YAML dialect. Use double-quoted strings where
 quoting is needed, as in the Jira pattern above; a single-quoted string inside a nested flow map is
@@ -128,7 +128,7 @@ code diff to surface contradictions, gaps, and white-box QA risks into `.qa/audi
 under the 4-tier Source Authority Ladder (`User Prompt > Feature Spec/Tracker > Source Code/Diff > Live App Probe`).
 Use `/qa-skills:qa-probe` if you need strictly read-only live observation before settling Rules.
 
-Then settle normative Rules (`rule_<8>`) into `.qa/features/<slug>.md` with `/qa-skills:qa-deep-dive`:
+Then settle normative Rules (`rule_<8>`) into `.qa/features/<slug>/rules.md` with `/qa-skills:qa-deep-dive`:
 
 ```text
 /qa-skills:qa-deep-dive first-feature file:docs/requirements.md
@@ -145,10 +145,14 @@ normative and checking the whole graph via `qa.mjs graph lint`.
 ```
 
 `/qa-design` queries `qa.mjs design brief <feature>`, generates Test Scenarios under
-`.qa/features/<slug>/<scenario>.md` containing `### tc_<8>: <summary>` blocks with typed graph
-edges (`verifies`, `requires`, `observed_via`), and writes them atomically via `qa.mjs design write`.
-Every runnable Test Case needs `**Steps.**` and `**Expected result.**` sections. Test code comes
-later from `/qa-skills:qa-codegen`.
+`.qa/features/<slug>/<scenario>.md` containing `### tc_<8>: <summary>` blocks with static
+`priority` (`P0 | P1 | P2 | P3`) and typed graph edges (`verifies`, `requires`, `observed_via`), and
+writes them atomically via `qa.mjs design write`. To customize priority tiers beyond the built-in
+defaults, add a `### Priority` or `### Priority Rubric` subsection under `## Test Design` in
+`.qa/conventions.md`; to backfill existing unclassified suites in place without rewriting prose,
+run `/qa-design` re-classification (`design classify-brief` and `design classify-write`). Every
+runnable Test Case needs `**Steps.**` and `**Expected result.**` sections. Test code comes later
+from `/qa-skills:qa-codegen`.
 
 ## 5. Make a first Execution
 
@@ -299,7 +303,7 @@ overrides were active, and replace overridden local origins and hostnames with `
 after stripping URL query parameters. Binary screenshots and traces stay in the OS temp directory,
 and freeform codegen/console output is outside the text-redaction boundary.
 
-The [support document](https://github.com/Kinasr/qa-skills/blob/v0.16.1/docs/support.md) documents
+The [support document](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md) documents
 the full data-handling statement, storage and lifecycle, and operational limits — including that
 application-data confidentiality is not guaranteed and that non-production targets with test accounts
 are the supported use.

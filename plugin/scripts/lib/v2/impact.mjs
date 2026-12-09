@@ -7,11 +7,11 @@
 import { readQaAtResult, repositoryOf, resolveRef } from "../git-tree-raw.mjs";
 import { newRunDir } from "../run-dir.mjs";
 import { buildGraph, byCodeUnit, collectImpactedCases, compareArrays, findCycles, forwardClosure, lookup, outbound, union } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { loadWorkingGraph, scanRefFeatureFiles } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { parseFile } from "./parse.mjs";
 import { compareRules } from "./rule-compare.mjs";
-import { LINT_CODES, inGraph } from "./schema.mjs";
+import { LINT_CODES, MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION, inGraph } from "./schema.mjs";
 import { readProject } from "./schema-guard.mjs";
 
 /** @import { EdgeOrigin, Graph } from "./graph.mjs" */
@@ -28,7 +28,7 @@ import { readProject } from "./schema-guard.mjs";
  * @typedef {{
  *   repositoryOf: typeof repositoryOf,
  *   resolveRef: typeof resolveRef,
- *   readQaAtResult: typeof readQaAtResult,
+ *   readQaAtResult: (repo: Repository | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
  *   newRunDir: typeof newRunDir,
  *   fs?: IndexDeps,
  * }} ImpactDeps
@@ -104,11 +104,13 @@ export function loadRefGraph(repo, ref, side, deps = DEFAULT_DEPS) {
       const declared = projectText === null ? null : project.refusal.declared ?? null;
       const hint = projectText === null
         ? `\`${ref}\` has no v2 .qa/ (no project.md). Pass a base that already holds the v2 .qa/ tree.`
-        : `.qa/ at \`${ref}\` is not a schema_version 8 tree (${project.refusal.code}). Pass a base that already holds the v2 .qa/ tree.`;
-      return { refusal: { code: "base_schema_mismatch", ref, declared, hint } };
+        : `.qa/ at \`${ref}\` does not match schema_version ${MIN_V2_SCHEMA_VERSION}..${SCHEMA_VERSION} (${project.refusal.code}). Pass a base that already holds the v2 .qa/ tree.`;
+      return { refusal: { code: "base_schema_mismatch", ref, commit, cause: project.refusal.code, declared, supported: SCHEMA_VERSION, hint } };
     }
     return { refusal: { ...project.refusal, side, ref } };
   }
+  const scan = scanRefFeatureFiles(read.files, read.symlinks ?? new Set(), { side, ref, commit });
+  if (!scan.ok) return { refusal: scan.refusal };
   const fragments = [...read.files].filter(([path]) => inGraph(path)).map(([path, text]) => parseFile(path, text));
   return { graph: buildGraph(fragments), project: project.project, unreadable: [], commit };
 }
@@ -132,7 +134,7 @@ export function loadTargetGraph(where, deps = DEFAULT_DEPS) {
  * @param {string} code
  * @returns {boolean}
  */
-const blocks = (code) => (LINT_CODES[code].layer === "local" && LINT_CODES[code].severity === "error") || code === "id_duplicate" || code === "ref_unresolved";
+const blocks = (code) => (LINT_CODES[code].layer === "local" && LINT_CODES[code].severity === "error") || code === "id_duplicate" || code === "ref_unresolved" || code === "feature_rules_missing";
 
 /**
  * The `graph_incomplete` refusal for one side, or `null` when its graph is complete.

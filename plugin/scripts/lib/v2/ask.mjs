@@ -3,10 +3,9 @@
 // `graph-search.mjs` (`search`, `tokenize`) and `graph-lint.mjs` (`lintGraph`) with optional
 // `--feature <slug>` scoping and `--limit <n>` truncation (default 25).
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
 import { isUsageError, usageError } from "./args.mjs";
 import { lookup } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { search, tokenize } from "./graph-search.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
@@ -121,11 +120,7 @@ function runAsk(deps, args, ctx) {
   if ("refusal" in working) return refuse(working.refusal);
 
   if (feature !== null) {
-    const inGraphNodes = working.graph.nodes.some((n) => n.feature === feature);
-    const onDisk =
-      deps.fs.exists(join(ctx.root, "features", `${feature}.md`)) ||
-      deps.fs.exists(join(ctx.root, "features", feature));
-    if (!inGraphNodes && !onDisk) {
+    if (classifyFeatureStatus(working.graph, feature) === "absent") {
       return refuse({
         code: "feature_unknown",
         feature,
@@ -146,6 +141,7 @@ function runAsk(deps, args, ctx) {
       path: m.path,
       matched_fields: m.matched_fields,
       title: node?.title ?? "",
+      ...(node?.kind === "case" && { priority: node.priority }),
       ...(node?.kind === "rule" && {
         statement: node.statement,
         ...(node.elaboration && { elaboration: node.elaboration }),
@@ -158,7 +154,6 @@ function runAsk(deps, args, ctx) {
     ? allDiagnostics
     : allDiagnostics.filter(
         (d) =>
-          d.path === `features/${feature}.md` ||
           d.path.startsWith(`features/${feature}/`) ||
           d.ids.some((id) => lookup(working.graph, id)?.feature === feature),
       );

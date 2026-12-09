@@ -44,9 +44,14 @@ internal refusal codes, and stop.
 Follow [the audit format contract](../references/audit-format.md) and
 [the spec audit procedure](../references/audit-spec.md):
 
-1. Fetch any referenced external tracker issues (including every comment and any
+1. Read `.qa/conventions.md` (`## General` and `## Audit`) directly if present, and apply it to audit
+   workflow, scope focus, finding-priority rubric (`P0`–`P3` criteria in `## Audit`, otherwise the
+   built-in rubric in the audit format contract), and phrasing only. It never overrides Invariants, the 4-Tier Source
+   Authority Ladder, or committed `.qa/features/` Rules.
+2. Fetch any referenced external tracker issues (including every comment and any
    `` `[qa-skills] Parked questions:` `` comment) via host tools, and read local spec files in full.
-2. Search `.qa/features/` using multiple domain synonyms via `graph search`, inspect candidate
+3. Search `.qa/features/` using multiple domain synonyms via `graph search`, inspect candidate
    Features with `show <feature>` and matched Rules with `graph lookup <rule-or-case-id>`, and check active deferred questions via `audit deferred`.
-3. Report Findings (`C-xx` conflicts with implicated Rules/Features, `G-xx` gaps, `Q-xx` questions)
-   in chat only.
+4. Report Findings (`C-xx` conflicts with implicated Rules/Features, `G-xx` gaps, `Q-xx` questions),
+   each with a `P0`–`P3` priority, followed by any Verified behaviors (`V-xx` as `[pending-rule]` or
+   `[matches:...]`) in chat only.

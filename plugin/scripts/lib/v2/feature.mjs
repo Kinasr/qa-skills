@@ -2,16 +2,16 @@
 // Schema-gated Feature writer `feature` mode for `qa.mjs` (`/qa-deep-dive` Direct Mode, Wave 3a).
 // Validates `.qa/`-relative `{ writes, deletes }` payloads through `validateRuleWrites` and commits
 // atomically via `writeQaV2` without touching v1 modules.
-import { readdirSync, readFileSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { buildGraph, byCodeUnit, byDiagnostic } from "./graph.mjs";
-import { loadWorkingGraph } from "./graph-index.mjs";
+import { loadWorkingGraph, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { parseFile } from "./parse.mjs";
 import { validateRuleWrites } from "./rule-check.mjs";
-import { inGraph, toPosix } from "./schema.mjs";
+import { featurePathRefusal, fileKind, inGraph, toPosix } from "./schema.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { Diagnostic, Fragment } from "./parse.mjs" */
@@ -29,6 +29,9 @@ export const FEATURE_REFUSAL_CODES = Object.freeze([
   "path_not_allowed",
   "duplicate_path",
   "path_traversal",
+  "legacy_feature_layout",
+  "invalid_rules_filename",
+  "feature_rules_missing",
 ]);
 
 /**
@@ -50,7 +53,8 @@ export const FEATURE_REFUSAL_CODES = Object.freeze([
  * File-system and transactional writer dependencies for `featureMode`.
  * @typedef {{
  *   readFile: (path: string, encoding: "utf8") => string,
- *   readdir: (path: string, options: { withFileTypes: true }) => Array<{ name: string, isFile(): boolean, isDirectory(): boolean }>,
+ *   readdir: (path: string, options: { withFileTypes: true }) => Array<{ name: string, isFile(): boolean, isDirectory(): boolean, isSymbolicLink?(): boolean }>,
+ *   lstatSync?: (path: string) => { isSymbolicLink(): boolean },
  *   writeQa: (input: { root: string, writes: readonly GraphWriteEntry[], deletes?: readonly string[] }) => FeatureWriteResult,
  * }} FeatureFsDeps
  */
@@ -68,6 +72,7 @@ export const FEATURE_DEFAULT_DEPS = {
   fs: {
     readFile: readFileSync,
     readdir: readdirSync,
+    lstatSync,
     writeQa: writeQaV2,
   },
   loadWorkingGraph,
@@ -111,6 +116,16 @@ export function normalizeGraphChangeset(root, rawWrites, rawDeletes, allowDelete
     }
     const checked = checkGraphRelPath(root, entry.path, seen);
     if (!checked.ok) return checked;
+    if (fileKind(checked.relPath)?.kind === "case") {
+      return {
+        ok: false,
+        refusal: {
+          code: "path_not_allowed",
+          path: checked.relPath,
+          hint: `Path \`${checked.relPath}\` is not allowed in \`writes\`; scenario files must be written via \`/qa-design\`, while \`writes\` here accepts only \`features/<f>/rules.md\`.`,
+        },
+      };
+    }
     writes.push({ path: checked.relPath, content: entry.content });
   }
 
@@ -140,20 +155,23 @@ function checkGraphRelPath(root, rawPath, seen) {
     return { ok: false, refusal: { code: "path_traversal", path: rawPath, hint: `Unsafe path \`${rawPath}\`.` } };
   }
   const relPath = toPosix(rawPath);
+  const layout = featurePathRefusal(relPath);
+  if (layout) return { ok: false, refusal: layout };
   if (!inGraph(relPath)) {
     return {
       ok: false,
       refusal: {
         code: "path_not_allowed",
         path: relPath,
-        hint: `Path \`${relPath}\` is not allowed; only \`.qa/\`-relative \`features/<f>.md\` or \`features/<f>/<scenario>.md\` paths are permitted.`,
+        hint: `Path \`${relPath}\` is not allowed; \`writes\` accepts only \`.qa/\`-relative \`features/<f>/rules.md\` (and \`deletes\` accepts \`features/<f>/rules.md\` or \`features/<f>/<scenario>.md\`).`,
       },
     };
   }
-  if (seen.has(relPath)) {
+  const key = relPath.toLowerCase();
+  if (seen.has(key)) {
     return { ok: false, refusal: { code: "duplicate_path", path: relPath, hint: `Duplicate path \`${relPath}\` in changeset.` } };
   }
-  seen.add(relPath);
+  seen.add(key);
   if (!resolvesInside(root, relPath)) {
     return { ok: false, refusal: { code: "path_traversal", path: relPath, hint: `Path \`${relPath}\` resolves outside \`.qa/\`.` } };
   }
@@ -162,41 +180,23 @@ function checkGraphRelPath(root, rawPath, seen) {
 
 /**
  * Reads and parses all existing `features/` files under `qaRoot` except those in `excludePaths`.
+ * An excluded path with no exact-case file also excludes its case variant (the file a
+ * case-insensitive file system would overwrite); otherwise only the exact path is excluded. A layout refusal from the working-tree scan is returned as
+ * `{ ok: false, refusal }`; unreadable entries are left for `loadWorkingGraph` to report.
  * @param {string} qaRoot
- * @param {Pick<FeatureFsDeps, "readFile" | "readdir">} fs
+ * @param {Pick<FeatureFsDeps, "readFile" | "readdir" | "lstatSync">} fs
  * @param {ReadonlySet<string>} excludePaths
- * @returns {Fragment[]}
+ * @returns {{ ok: true, fragments: Fragment[] } | { ok: false, refusal: FeatureRefusal }}
  */
 export function collectUntouchedFragments(qaRoot, fs, excludePaths) {
-  /** @type {string[]} */
-  const relPaths = [];
-  /** @param {string} relDir */
-  const listDir = (relDir) => {
-    try {
-      return fs.readdir(join(qaRoot, ...relDir.split("/")), { withFileTypes: true });
-    } catch {
-      return [];
-    }
-  };
-
-  for (const entry of listDir("features")) {
-    const relPath = `features/${entry.name}`;
-    if (entry.isFile() && inGraph(relPath)) {
-      relPaths.push(relPath);
-    } else if (entry.isDirectory()) {
-      for (const inner of listDir(relPath)) {
-        const innerPath = `${relPath}/${inner.name}`;
-        if (inner.isFile() && inGraph(innerPath)) {
-          relPaths.push(innerPath);
-        }
-      }
-    }
-  }
-
+  const scan = scanWorkingFeatureFiles(qaRoot, fs);
+  if (!scan.ok) return scan;
+  const onDisk = new Set(scan.files);
+  const aliases = new Set([...excludePaths].filter((p) => !onDisk.has(p)).map((p) => p.toLowerCase()));
   /** @type {Fragment[]} */
   const fragments = [];
-  for (const relPath of relPaths.sort(byCodeUnit)) {
-    if (excludePaths.has(relPath)) continue;
+  for (const relPath of scan.files) {
+    if (excludePaths.has(relPath) || aliases.has(relPath.toLowerCase())) continue;
     try {
       const text = fs.readFile(join(qaRoot, ...relPath.split("/")), "utf8");
       fragments.push(parseFile(relPath, text));
@@ -204,30 +204,32 @@ export function collectUntouchedFragments(qaRoot, fs, excludePaths) {
       // Unreadable existing files are surfaced by `loadWorkingGraph`.
     }
   }
-  return fragments;
+  return { ok: true, fragments };
 }
 
 /**
  * Merges `nextFragments` over untouched fragments under `qaRoot`, rebuilds the graph, and returns
  * sorted error-severity diagnostics affecting or referencing `modifiedPaths`.
- * @param {Pick<FeatureFsDeps, "readFile" | "readdir">} fs
+ * @param {Pick<FeatureFsDeps, "readFile" | "readdir" | "lstatSync">} fs
  * @param {string} qaRoot
  * @param {{ project: Project }} working
  * @param {ReadonlySet<string>} modifiedPaths
  * @param {readonly Fragment[]} nextFragments
- * @returns {{ graph: Graph, blocking: Diagnostic[] }}
+ * @returns {{ ok: true, graph: Graph, blocking: Diagnostic[] } | { ok: false, refusal: FeatureRefusal }}
  */
 export function lintModifiedFeatures(fs, qaRoot, working, modifiedPaths, nextFragments) {
-  const untouchedFragments = collectUntouchedFragments(qaRoot, fs, modifiedPaths);
-  const graph = buildGraph([...untouchedFragments, ...nextFragments]);
+  const untouched = collectUntouchedFragments(qaRoot, fs, modifiedPaths);
+  if (!untouched.ok) return untouched;
+  const graph = buildGraph([...untouched.fragments, ...nextFragments]);
   const blocking = lintGraph(graph, working.project)
     .filter((d) => {
       if (d.severity !== "error") return false;
       if (modifiedPaths.has(d.path)) return true;
+      if (d.code === "feature_rules_missing" && [...modifiedPaths].some((p) => p.startsWith(`features/${d.ids[0]}/`))) return true;
       return d.related.some((loc) => modifiedPaths.has(loc.replace(/:\d+$/, "")));
     })
     .sort(byDiagnostic);
-  return { graph, blocking };
+  return { ok: true, graph, blocking };
 }
 
 /**
@@ -266,7 +268,9 @@ function runWrite(deps, ctx) {
   if ("refusal" in working) return refuse(working.refusal);
 
   const modifiedRelPaths = [...checked.writes.map((w) => w.path), ...checked.deletes];
-  const untouchedFragments = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
+  const untouched = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
+  if (!untouched.ok) return refuse(untouched.refusal);
+  const untouchedFragments = untouched.fragments;
   const nextFragments = checked.writes.map((w) => parseFile(w.path, w.content));
 
   const ruleCheck = validateRuleWrites({

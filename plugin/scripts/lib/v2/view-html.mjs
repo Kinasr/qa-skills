@@ -2,12 +2,13 @@
 // Pure zero-JS ADR-0032 HTML view renderer for `qa.mjs` (`audit`, `plan`, `show`, `next`).
 // Callers must run `scrubText` on all untrusted strings before passing models/metadata here.
 // Zero I/O, zero credential-loader imports, zero `<script>`, strict CSP.
-import { AUDIT_STATUSES, FINDING_LABELS } from "./audit-schema.mjs";
-import { DISPOSITIONS, PRIORITIES } from "./plan-schema.mjs";
+import { AUDIT_STATUSES, compareFindingsForDisplay, FINDING_LABELS, FINDING_PRIORITIES, IMPACT_TIERS } from "./audit-schema.mjs";
+import { DISPOSITIONS, RISK_TIERS, sortAndCountPlanCases } from "./plan-schema.mjs";
 import { EDGE_ACTION } from "./schema.mjs";
 
-/** @import { AuditStatus } from "./audit-schema.mjs" */
-/** @import { Disposition, Priority, RiskTier } from "./plan-schema.mjs" */
+/** @import { CasePriority } from "./schema.mjs" */
+/** @import { AuditStatus, FindingPrefix, FindingPriority, ImpactSummary, ImpactTier, PendingSettlementItem } from "./audit-schema.mjs" */
+/** @import { Disposition, InclusionSource, PlanCounts, RiskTier, BaselineMode } from "./plan-schema.mjs" */
 
 /**
  * ADR-0032 provenance metadata stamped into the header banner of every HTML snapshot.
@@ -29,11 +30,34 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   id: string,
  *   prefix?: string,
  *   label?: string,
+ *   priority?: FindingPriority | null,
  *   status: string,
  *   summary: string,
  *   implicates?: readonly string[],
  *   body?: string,
  * }} AuditViewFinding
+ */
+
+/**
+ * Pre-scrubbed `V-xx` Verified Behavior entry rendered in `renderAuditHtml`.
+ * @typedef {{
+ *   id: string,
+ *   status: string,
+ *   summary: string,
+ *   body?: string,
+ * }} AuditViewVerified
+ */
+
+/**
+ * Pre-scrubbed `I-xx` Audit Impact entry rendered in `renderAuditHtml`.
+ * @typedef {{
+ *   id: string,
+ *   tier: ImpactTier,
+ *   dismissed?: boolean,
+ *   affects?: readonly string[],
+ *   summary: string,
+ *   body?: string,
+ * }} AuditViewImpact
  */
 
 /**
@@ -49,6 +73,10 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   input_digests: readonly string[],
  *   open_risks: { total: number, C: number, G: number, W: number, Q: number },
  *   findings: readonly AuditViewFinding[],
+ *   verified?: readonly AuditViewVerified[],
+ *   impacts?: readonly AuditViewImpact[],
+ *   impact_summary?: ImpactSummary,
+ *   pending_settlements?: readonly PendingSettlementItem[],
  *   observed_facts: readonly string[],
  *   decisions: readonly string[],
  *   path?: string,
@@ -63,9 +91,10 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   feature: string,
  *   path?: string,
  *   title?: string,
- *   priority: Priority,
+ *   priority: CasePriority | null,
  *   risk_tier: RiskTier,
  *   disposition: Disposition,
+ *   inclusion_sources?: readonly InclusionSource[],
  *   actions?: readonly string[],
  *   min_hop?: number | null,
  *   collision?: boolean,
@@ -77,16 +106,8 @@ import { EDGE_ACTION } from "./schema.mjs";
  */
 
 /**
- * Priority and disposition counts for `renderPlanHtml`.
- * @typedef {{
- *   total: number,
- *   P0: number,
- *   P1: number,
- *   P2: number,
- *   manual_required: number,
- *   automated_conditional: number,
- *   verified_skip: number,
- * }} PlanViewCounts
+ * Orthogonal risk, priority, and disposition counts for `renderPlanHtml`.
+ * @typedef {PlanCounts} PlanViewCounts
  */
 
 /**
@@ -95,6 +116,7 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   release_id: string,
  *   status?: "open",
  *   base_ref?: string | null,
+ *   baseline?: BaselineMode | null,
  *   tasks?: readonly string[],
  *   include_cases?: readonly string[],
  *   include_features?: readonly string[],
@@ -104,7 +126,8 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   proof_rejection_reasons?: readonly string[],
  *   counts?: PlanViewCounts,
  *   cases?: readonly PlanViewCaseRow[],
- *   test_hints?: readonly { task_id: string, finding_id: string, features: readonly string[], text: string }[],
+ *   test_hints?: readonly { task_id: string, finding_id: string, features: readonly string[], text: string, finding_priority?: FindingPriority | null }[],
+ *   audit_findings?: readonly { task_id: string, id: string, prefix: FindingPrefix | "V", priority: FindingPriority | null, status: string, summary: string, pending_settlement: boolean }[],
  *   uncovered_affected_rules?: readonly (string | { id: string, feature?: string, title?: string })[],
  *   unscoped_feature_risks?: readonly { task_id: string, feature: string, hint: string }[],
  *   file_overlaps?: readonly { path: string, tasks: readonly string[] }[],
@@ -124,6 +147,7 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   head_sha: string | null,
  *   base_ref: string | null,
  *   base_commit: string | null,
+ *   baseline?: BaselineMode | null,
  *   shipped_tasks: readonly string[],
  *   rolled_over_tasks: readonly string[],
  *   include_cases: readonly string[],
@@ -155,6 +179,7 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   feature: string,
  *   title?: string,
  *   path?: string,
+ *   priority?: CasePriority | null,
  *   verifies?: readonly string[],
  *   requires?: readonly string[],
  *   observed_via?: readonly string[],
@@ -182,6 +207,7 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   cases: number,
  *   uncovered_rules?: number,
  *   automated_cases?: number,
+ *   by_priority?: { P0: number, P1: number, P2: number, P3: number, unclassified: number },
  *   errors?: number,
  *   warnings?: number,
  * }} ShowViewSummary
@@ -215,6 +241,7 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   task_id: string,
  *   status: string,
  *   open_risks?: { total?: number, C?: number, G?: number, W?: number, Q?: number },
+ *   pending_settlements?: number,
  *   path?: string,
  * }} NextViewOpenAudit
  */
@@ -265,18 +292,25 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   latest_executions?: readonly NextViewExecution[],
  *   unpublished_bugs?: readonly NextViewBug[],
  *   unautomated_cases?: number,
+ *   by_priority?: { P0: number, P1: number, P2: number, P3: number, unclassified: number },
+ *   unclassified_cases?: number,
  * }} NextViewModel
  */
 
 const CSP_CONTENT = "default-src 'none'; style-src 'unsafe-inline'; script-src 'none'; img-src 'none'; base-uri 'none'; form-action 'none';";
 
-const PRIORITY_RANK = /** @type {Readonly<Record<string, number>>} */ (
-  Object.fromEntries(PRIORITIES.map((p, idx) => [p, idx]))
-);
-
 const KNOWN_DISPOSITIONS = new Set(DISPOSITIONS);
+const KNOWN_RISK_TIERS = new Set(RISK_TIERS);
 const KNOWN_AUDIT_STATUSES = new Set(AUDIT_STATUSES);
+const KNOWN_IMPACT_TIERS = new Set(IMPACT_TIERS);
 const KNOWN_EDGE_ACTIONS = new Set(Object.values(EDGE_ACTION));
+/** @type {Readonly<Record<InclusionSource, number>>} */
+const INCLUSION_ORDER = Object.freeze({
+  impact: 0,
+  audit_impact: 1,
+  explicit_include: 2,
+  baseline_p0: 3,
+});
 
 /**
  * Code-unit comparator (deterministic across locales and platforms).
@@ -388,7 +422,13 @@ pre { padding: 10px; overflow-x: auto; white-space: pre-wrap; word-break: break-
 .badge-p0, .badge-open { background: var(--p0-bg); color: var(--p0); border-color: #fca5a5; }
 .badge-p1, .badge-dirty { background: var(--p1-bg); color: var(--p1); border-color: #fcd34d; }
 .badge-p2, .badge-clean, .badge-settled { background: var(--p2-bg); color: var(--p2); border-color: #86efac; }
+.badge-p3 { background: var(--arch-bg); color: var(--muted); border-color: var(--border); }
 .badge-archived { background: var(--arch-bg); color: var(--text); }
+.badge-finding-p0 { background: var(--p0-bg); color: var(--p0); border-color: #fca5a5; }
+.badge-finding-p1 { background: var(--p1-bg); color: var(--p1); border-color: #fcd34d; }
+.badge-finding-p2 { background: var(--p2-bg); color: var(--p2); border-color: #86efac; }
+.badge-finding-p3 { background: var(--arch-bg); color: var(--muted); border-color: var(--border); }
+.badge-finding-unprioritized { background: transparent; color: var(--muted); border-style: dashed; }
 .meta-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
@@ -576,6 +616,27 @@ function auditStatusBadgeClass(status) {
 }
 
 /**
+ * @param {FindingPriority | null | undefined} priority
+ * @returns {number}
+ */
+function findingPriorityRank(priority) {
+  const idx = priority == null ? -1 : FINDING_PRIORITIES.indexOf(priority);
+  return idx === -1 ? FINDING_PRIORITIES.length : idx;
+}
+
+/**
+ * Formats a finding priority badge (`P0`..`P3`) or `Unprioritized`, using dedicated `.badge-finding-*` classes.
+ * @param {FindingPriority | null | undefined} priority
+ * @returns {string}
+ */
+function formatFindingPriorityBadge(priority) {
+  if (priority === null || priority === undefined || !FINDING_PRIORITIES.includes(priority)) {
+    return '<span class="badge badge-finding-unprioritized">Unprioritized</span>';
+  }
+  return `<span class="badge badge-finding-${priority.toLowerCase()}">${escapeHtml(priority)}</span>`;
+}
+
+/**
  * Renders a zero-JS, strict-CSP HTML view for an active or archived task audit.
  * Callers must pass pre-scrubbed model and metadata strings (`scrubText` before calling).
  * @param {AuditViewModel} preScrubbedModel
@@ -587,7 +648,21 @@ export function renderAuditHtml(preScrubbedModel, meta) {
   const releaseId = meta.releaseId ?? preScrubbedModel.release_id ?? null;
   const viewMeta = { ...meta, archived, releaseId };
 
-  const findings = [...(preScrubbedModel.findings ?? [])].sort((a, b) => byCodeUnit(a.id, b.id));
+  const findings = [...(preScrubbedModel.findings ?? [])].sort(compareFindingsForDisplay);
+  const verified = [...(preScrubbedModel.verified ?? [])].sort(
+    (a, b) => Number(a.id.slice(2)) - Number(b.id.slice(2)) || byCodeUnit(a.id, b.id),
+  );
+  const impacts = [...(preScrubbedModel.impacts ?? [])].sort(
+    (a, b) => Number(a.id.slice(2)) - Number(b.id.slice(2)) || byCodeUnit(a.id, b.id),
+  );
+  const activeImpactCount = preScrubbedModel.impact_summary?.total_active ?? impacts.filter((item) => !item.dismissed).length;
+  const pendingSettlements = preScrubbedModel.pending_settlements ?? [];
+  /** @type {Record<string, number>} */
+  const priorityCounts = { P0: 0, P1: 0, P2: 0, P3: 0, Unprioritized: 0 };
+  for (const f of findings) {
+    const key = f.priority != null && FINDING_PRIORITIES.includes(f.priority) ? f.priority : "Unprioritized";
+    priorityCounts[key] += 1;
+  }
   const features = sortedStrings(preScrubbedModel.features_touched);
   const rules = sortedStrings(preScrubbedModel.rules_touched);
   const codeTouched = sortedStrings(preScrubbedModel.code_touched);
@@ -610,7 +685,12 @@ export function renderAuditHtml(preScrubbedModel, meta) {
     `  <div class="stat"><div class="stat-label">Gaps (G)</div><div class="stat-value">${escapeHtml(risks.G)}</div></div>`,
     `  <div class="stat"><div class="stat-label">White-Box (W)</div><div class="stat-value">${escapeHtml(risks.W)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Questions (Q)</div><div class="stat-value">${escapeHtml(risks.Q)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Pending Settlements</div><div class="stat-value">${escapeHtml(pendingSettlements.length)}</div></div>`,
+    ...(impacts.length > 0
+      ? [`  <div class="stat"><div class="stat-label">Active Impacts</div><div class="stat-value">${escapeHtml(activeImpactCount)}</div></div>`]
+      : []),
     `  <div class="stat"><div class="stat-label">Total Findings</div><div class="stat-value">${escapeHtml(findings.length)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Finding Priorities</div><div class="stat-value">P0:${escapeHtml(priorityCounts.P0)} / P1:${escapeHtml(priorityCounts.P1)} / P2:${escapeHtml(priorityCounts.P2)} / P3:${escapeHtml(priorityCounts.P3)} / Unprioritized:${escapeHtml(priorityCounts.Unprioritized)}</div></div>`,
     "</section>",
   ].join("\n");
 
@@ -637,6 +717,7 @@ export function renderAuditHtml(preScrubbedModel, meta) {
         '  <div class="card-head">',
         `    <strong><code>${escapeHtml(f.id)}</code></strong>`,
         `    <span class="muted">(${escapeHtml(label)})</span>`,
+        `    ${formatFindingPriorityBadge(f.priority)}`,
         `    <span class="badge ${badgeClass}">${escapeHtml(f.status)}</span>`,
         `    <span>${escapeHtml(f.summary)}</span>`,
         "  </div>",
@@ -647,6 +728,49 @@ export function renderAuditHtml(preScrubbedModel, meta) {
         "</article>",
       ].join("\n");
     }).join("\n");
+
+  const verifiedHtml = verified.length === 0
+    ? '<p class="muted">No verified behaviors recorded.</p>'
+    : verified.map((v) => {
+      const badgeClass = v.status === "pending-rule" ? "badge-p1" : v.status === "invalidated" ? "badge-p0" : "badge-p2";
+      return [
+        '<article class="card">',
+        '  <div class="card-head">',
+        `    <strong><code>${escapeHtml(v.id)}</code></strong>`,
+        '    <span class="muted">(Verified)</span>',
+        `    <span class="badge ${badgeClass}">${escapeHtml(v.status)}</span>`,
+        `    <span>${escapeHtml(v.summary)}</span>`,
+        "  </div>",
+        ...(v.body && v.body.trim().length > 0 ? [`  <pre>${escapeHtml(v.body)}</pre>`] : []),
+        "</article>",
+      ].join("\n");
+    }).join("\n");
+
+  const impactsHtml = impacts.map((item) => {
+    const affects = sortedStrings(item.affects);
+    const tierClass = !KNOWN_IMPACT_TIERS.has(item.tier)
+      ? ""
+      : item.tier === "direct_change"
+        ? "badge-p0"
+        : item.tier === "cross_feature_regression"
+          ? "badge-p1"
+          : "badge-p3";
+    return [
+      '<article class="card">',
+      '  <div class="card-head">',
+      `    <strong><code>${escapeHtml(item.id)}</code></strong>`,
+      '    <span class="muted">(Impact)</span>',
+      `    <span class="badge ${tierClass}">${escapeHtml(item.tier)}</span>`,
+      ...(item.dismissed ? ['    <span class="badge badge-archived">dismissed</span>'] : []),
+      `    <span>${escapeHtml(item.summary)}</span>`,
+      "  </div>",
+      ...(affects.length > 0
+        ? [`  <div><strong>Affects:</strong> ${affects.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ")}</div>`]
+        : []),
+      ...(item.body && item.body.trim().length > 0 ? [`  <pre>${escapeHtml(item.body)}</pre>`] : []),
+      "</article>",
+    ].join("\n");
+  }).join("\n");
 
   const scopeHtml = [
     "<h3>Features Touched</h3>",
@@ -663,7 +787,9 @@ export function renderAuditHtml(preScrubbedModel, meta) {
     banner,
     summaryStats,
     renderSection("Audit Metadata", metaTable, true),
+    renderSection(`Verified Behaviors (${verified.length})`, verifiedHtml, true),
     renderSection(`Findings (${findings.length})`, findingsHtml, true),
+    ...(impacts.length > 0 ? [renderSection(`Audit Impact (${activeImpactCount})`, impactsHtml, true)] : []),
     renderSection("Touched Scope & Digests", scopeHtml, true),
     renderSection(`Observed Facts (${observedFacts.length})`, renderListOrEmpty(observedFacts, "None."), true),
     renderSection(`Decisions (${decisions.length})`, renderListOrEmpty(decisions, "None."), true),
@@ -689,42 +815,40 @@ function formatDispositionBadge(disposition) {
 }
 
 /**
- * Computes case counts when omitted from a `PlanViewModel`.
- * @param {readonly PlanViewCaseRow[]} cases
- * @returns {PlanViewCounts}
+ * Formats a risk tier string safely with known-tier normalization.
+ * @param {string} riskTier
+ * @returns {string}
  */
-function derivePlanCounts(cases) {
-  /** @type {PlanViewCounts} */
-  const counts = {
-    total: cases.length,
-    P0: 0,
-    P1: 0,
-    P2: 0,
-    manual_required: 0,
-    automated_conditional: 0,
-    verified_skip: 0,
-  };
-  for (const c of cases) {
-    if (c.priority === "P0" || c.priority === "P1" || c.priority === "P2") counts[c.priority]++;
-    if (KNOWN_DISPOSITIONS.has(c.disposition)) counts[c.disposition]++;
-  }
-  return counts;
+function formatRiskTierBadge(riskTier) {
+  const cls = !KNOWN_RISK_TIERS.has(/** @type {RiskTier} */ (riskTier))
+    ? ""
+    : riskTier === "high"
+      ? "badge-p0"
+      : riskTier === "medium"
+        ? "badge-p1"
+        : "badge-p3";
+  return `<span class="badge ${cls}">${escapeHtml(riskTier)}</span>`;
 }
 
 /**
- * Sorts plan cases deterministically by `P0 -> P1 -> P2`, `min_hop ?? Infinity`, and `byCodeUnit(id)`.
- * @param {readonly PlanViewCaseRow[]} cases
- * @returns {PlanViewCaseRow[]}
+ * Formats a static Test Case priority badge (`P0`..`P3`) or muted `unclassified`.
+ * @param {CasePriority | null | undefined} priority
+ * @returns {string}
  */
-function sortPlanCases(cases) {
-  return [...cases].sort((a, b) => {
-    const pDiff = (PRIORITY_RANK[a.priority] ?? 99) - (PRIORITY_RANK[b.priority] ?? 99);
-    if (pDiff !== 0) return pDiff;
-    const hopA = a.min_hop ?? Number.POSITIVE_INFINITY;
-    const hopB = b.min_hop ?? Number.POSITIVE_INFINITY;
-    if (hopA !== hopB) return hopA - hopB;
-    return byCodeUnit(a.id, b.id);
-  });
+function formatCasePriorityBadge(priority) {
+  if (priority === null || priority === undefined) {
+    return '<span class="muted">unclassified</span>';
+  }
+  const cls = priority === "P0"
+    ? "badge-p0"
+    : priority === "P1"
+      ? "badge-p1"
+      : priority === "P2"
+        ? "badge-p2"
+        : priority === "P3"
+          ? "badge-p3"
+          : "";
+  return `<span class="badge ${cls}">${escapeHtml(priority)}</span>`;
 }
 
 /**
@@ -738,11 +862,13 @@ function renderPlanCasesTable(cases) {
   }
   const rows = cases.map((c) => {
     const actions = sortedStrings(c.actions).map((a) => (KNOWN_EDGE_ACTIONS.has(/** @type {import("./schema.mjs").ImpactAction} */ (a)) ? a : a));
+    const inclusionSources = [...(c.inclusion_sources ?? [])].sort(
+      (a, b) => (INCLUSION_ORDER[a] ?? 99) - (INCLUSION_ORDER[b] ?? 99),
+    );
     const collisions = sortedStrings(c.collision_reasons);
     const sources = sortedStrings(c.source_tasks);
     const automates = sortedStrings(c.automates);
     const rejections = sortedStrings(c.proof_rejection_reasons);
-    const priorityCls = c.priority === "P0" ? "badge-p0" : c.priority === "P1" ? "badge-p1" : "badge-p2";
     const idCell = c.title
       ? `<code>${escapeHtml(c.id)}</code><div>${escapeHtml(c.title)}</div>`
       : `<code>${escapeHtml(c.id)}</code>`;
@@ -753,12 +879,14 @@ function renderPlanCasesTable(cases) {
       "<tr>",
       `  <td>${idCell}</td>`,
       `  <td>${featureCell}</td>`,
-      `  <td><span class="badge ${priorityCls}">${escapeHtml(c.priority)}</span> <span class="muted">(${escapeHtml(c.risk_tier)})</span></td>`,
+      `  <td>${formatRiskTierBadge(c.risk_tier)}</td>`,
+      `  <td>${formatCasePriorityBadge(c.priority)}</td>`,
       `  <td>${formatDispositionBadge(c.disposition)}</td>`,
+      `  <td>${inclusionSources.length ? inclusionSources.map((s) => `<code>${escapeHtml(s)}</code>`).join(", ") : '<span class="muted">none</span>'}</td>`,
       `  <td>${actions.length ? actions.map((a) => `<code>${escapeHtml(a)}</code>`).join(", ") : '<span class="muted">none</span>'}</td>`,
       `  <td>${c.min_hop === null || c.min_hop === undefined ? '<span class="muted">unscoped</span>' : escapeHtml(c.min_hop)}</td>`,
       `  <td>${collisions.length ? collisions.map((r) => `<code>${escapeHtml(r)}</code>`).join(", ") : '<span class="muted">none</span>'}</td>`,
-      `  <td>${sources.length ? sources.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : '<span class="muted">baseline</span>'}</td>`,
+      `  <td>${sources.length ? sources.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : '<span class="muted">none</span>'}</td>`,
       `  <td>${automates.length ? automates.map((k) => `<code>${escapeHtml(k)}</code>`).join(", ") : '<span class="muted">none</span>'}</td>`,
       `  <td>${rejections.length ? rejections.map((r) => `<code>${escapeHtml(r)}</code>`).join(", ") : '<span class="muted">none</span>'}</td>`,
       "</tr>",
@@ -767,7 +895,7 @@ function renderPlanCasesTable(cases) {
 
   return [
     "<table>",
-    "<thead><tr><th>Case</th><th>Feature / Path</th><th>Priority</th><th>Disposition</th><th>Actions</th><th>Min Hop</th><th>Collisions</th><th>Source Tasks</th><th>Automates</th><th>Proof Rejections</th></tr></thead>",
+    "<thead><tr><th>Case</th><th>Feature / Path</th><th>Risk Tier</th><th>Test Case Priority</th><th>Disposition</th><th>Inclusion Sources</th><th>Actions</th><th>Min Hop</th><th>Collisions</th><th>Source Tasks</th><th>Automates</th><th>Proof Rejections</th></tr></thead>",
     `<tbody>\n${rows.join("\n")}\n</tbody>`,
     "</table>",
   ].join("\n");
@@ -795,8 +923,9 @@ function formatWarningText(w) {
  * @returns {string}
  */
 export function renderPlanHtml(preScrubbedModel, meta) {
-  const cases = sortPlanCases(preScrubbedModel.cases ?? []);
-  const counts = preScrubbedModel.counts ?? derivePlanCounts(cases);
+  const sorted = sortAndCountPlanCases(preScrubbedModel.cases ?? []);
+  const cases = sorted.cases;
+  const counts = preScrubbedModel.counts ?? sorted.counts;
   const tasks = sortedStrings(preScrubbedModel.tasks);
   const includeCases = sortedStrings(preScrubbedModel.include_cases);
   const includeFeatures = sortedStrings(preScrubbedModel.include_features);
@@ -815,8 +944,12 @@ export function renderPlanHtml(preScrubbedModel, meta) {
   const unauditedRules = [...(preScrubbedModel.unaudited_rules ?? [])].sort((a, b) => byCodeUnit(a.id, b.id));
   const staleness = [...(preScrubbedModel.task_staleness ?? [])].sort((a, b) => byCodeUnit(a.task_id, b.task_id));
   const testHints = [...(preScrubbedModel.test_hints ?? [])].sort(
-    (a, b) => byCodeUnit(a.task_id, b.task_id) || byCodeUnit(a.finding_id, b.finding_id),
+    (a, b) =>
+      findingPriorityRank(a.finding_priority) - findingPriorityRank(b.finding_priority) ||
+      byCodeUnit(a.task_id, b.task_id) ||
+      byCodeUnit(a.finding_id, b.finding_id),
   );
+  const auditFindings = [...(preScrubbedModel.audit_findings ?? [])].sort(compareFindingsForDisplay);
   const warnings = (preScrubbedModel.warnings ?? []).map(formatWarningText).sort(byCodeUnit);
 
   const banner = renderProvenanceBanner(
@@ -829,12 +962,14 @@ export function renderPlanHtml(preScrubbedModel, meta) {
   const summaryStats = [
     '<section class="summary-grid" aria-label="Plan Summary">',
     `  <div class="stat"><div class="stat-label">Total Cases</div><div class="stat-value">${escapeHtml(counts.total)}</div></div>`,
-    `  <div class="stat"><div class="stat-label">P0 Must Run</div><div class="stat-value">${escapeHtml(counts.P0)}</div></div>`,
-    `  <div class="stat"><div class="stat-label">P1 Targeted</div><div class="stat-value">${escapeHtml(counts.P1)}</div></div>`,
-    `  <div class="stat"><div class="stat-label">P2 Automation/Skip</div><div class="stat-value">${escapeHtml(counts.P2)}</div></div>`,
-    `  <div class="stat"><div class="stat-label">Manual Required</div><div class="stat-value">${escapeHtml(counts.manual_required)}</div></div>`,
-    `  <div class="stat"><div class="stat-label">Auto Conditional</div><div class="stat-value">${escapeHtml(counts.automated_conditional)}</div></div>`,
-    `  <div class="stat"><div class="stat-label">Verified Skip</div><div class="stat-value">${escapeHtml(counts.verified_skip)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">High Risk</div><div class="stat-value">${escapeHtml(counts.by_risk_tier.high)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Medium Risk</div><div class="stat-value">${escapeHtml(counts.by_risk_tier.medium)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Baseline</div><div class="stat-value">${escapeHtml(counts.by_risk_tier.baseline)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Manual Required</div><div class="stat-value">${escapeHtml(counts.by_disposition.manual_required)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Auto Conditional</div><div class="stat-value">${escapeHtml(counts.by_disposition.automated_conditional)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Verified Skip</div><div class="stat-value">${escapeHtml(counts.by_disposition.verified_skip)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Unautomated Baseline P0</div><div class="stat-value">${escapeHtml(counts.unautomated_baseline_p0)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Case Priorities</div><div class="stat-value">P0:${escapeHtml(counts.by_priority.P0)} / P1:${escapeHtml(counts.by_priority.P1)} / P2:${escapeHtml(counts.by_priority.P2)} / P3:${escapeHtml(counts.by_priority.P3)} / Unclassified:${escapeHtml(counts.by_priority.unclassified)}</div></div>`,
     "</section>",
   ].join("\n");
 
@@ -855,6 +990,7 @@ export function renderPlanHtml(preScrubbedModel, meta) {
     "<table><tbody>",
     `<tr><th>Release ID</th><td><code>${escapeHtml(preScrubbedModel.release_id)}</code></td></tr>`,
     `<tr><th>Base Ref</th><td><code>${escapeHtml(preScrubbedModel.base_ref ?? "none")}</code></td></tr>`,
+    `<tr><th>Baseline Mode</th><td><code>${escapeHtml(preScrubbedModel.baseline ?? "none")}</code></td></tr>`,
     `<tr><th>Proof Pinned</th><td>${preScrubbedModel.proof_pinned ? "yes" : "no"}${preScrubbedModel.proof_commit_sha ? ` (<code>${escapeHtml(preScrubbedModel.proof_commit_sha)}</code>)` : ""}</td></tr>`,
     `<tr><th>Tasks (${tasks.length})</th><td>${tasks.length ? tasks.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : '<span class="muted">none</span>'}</td></tr>`,
     `<tr><th>Include Cases</th><td>${includeCases.length ? includeCases.map((c) => `<code>${escapeHtml(c)}</code>`).join(", ") : '<span class="muted">none</span>'}</td></tr>`,
@@ -862,9 +998,9 @@ export function renderPlanHtml(preScrubbedModel, meta) {
     "</tbody></table>",
   ].join("\n");
 
-  const p0Cases = cases.filter((c) => c.priority === "P0");
-  const p1Cases = cases.filter((c) => c.priority === "P1");
-  const p2Cases = cases.filter((c) => c.priority === "P2");
+  const manualCases = cases.filter((c) => c.disposition === "manual_required");
+  const autoCases = cases.filter((c) => c.disposition === "automated_conditional");
+  const skipCases = cases.filter((c) => c.disposition === "verified_skip");
 
   const uncoveredHtml = uncoveredRules.length === 0
     ? '<p class="muted">None.</p>'
@@ -895,16 +1031,23 @@ export function renderPlanHtml(preScrubbedModel, meta) {
 
   const hintsHtml = testHints.length === 0
     ? '<p class="muted">None.</p>'
-    : `<table><thead><tr><th>Task</th><th>Finding</th><th>Features</th><th>Hint</th></tr></thead><tbody>\n${testHints.map((h) => `<tr><td><code>${escapeHtml(h.task_id)}</code></td><td><code>${escapeHtml(h.finding_id)}</code></td><td>${sortedStrings(h.features).map((f) => `<code>${escapeHtml(f)}</code>`).join(", ")}</td><td>${escapeHtml(h.text)}</td></tr>`).join("\n")}\n</tbody></table>`;
+    : `<table><thead><tr><th>Task</th><th>Finding</th><th>Finding Priority</th><th>Features</th><th>Hint</th></tr></thead><tbody>\n${testHints.map((h) => `<tr><td><code>${escapeHtml(h.task_id)}</code></td><td><code>${escapeHtml(h.finding_id)}</code></td><td>${formatFindingPriorityBadge(h.finding_priority)}</td><td>${sortedStrings(h.features).map((f) => `<code>${escapeHtml(f)}</code>`).join(", ")}</td><td>${escapeHtml(h.text)}</td></tr>`).join("\n")}\n</tbody></table>`;
+
+  const auditFindingsHtml = auditFindings.length === 0
+    ? ""
+    : `<table><thead><tr><th>Task</th><th>ID</th><th>Finding Priority</th><th>Status</th><th>Summary</th></tr></thead><tbody>\n${auditFindings.map((f) => `<tr><td><code>${escapeHtml(f.task_id)}</code></td><td><code>${escapeHtml(f.id)}</code></td><td>${formatFindingPriorityBadge(f.priority)}</td><td><code>${escapeHtml(f.status)}</code>${f.pending_settlement ? ' <span class="muted">(pending settlement)</span>' : ""}</td><td>${escapeHtml(f.summary)}</td></tr>`).join("\n")}\n</tbody></table>`;
 
   const sections = [
     banner,
     summaryStats,
     warningsHtml,
+    ...(auditFindings.length > 0
+      ? [renderSection("Audit Findings & Pending Settlements", auditFindingsHtml, true)]
+      : []),
     renderSection("Release Scope", scopeHtml, true),
-    renderSection(`P0 — Must Run (${p0Cases.length})`, renderPlanCasesTable(p0Cases), true),
-    renderSection(`P1 — Targeted Regression (${p1Cases.length})`, renderPlanCasesTable(p1Cases), true),
-    renderSection(`P2 — Automation & Verified Skips (${p2Cases.length})`, renderPlanCasesTable(p2Cases), true),
+    renderSection(`Manual Required (${manualCases.length})`, renderPlanCasesTable(manualCases), true),
+    renderSection(`Automated Conditional (${autoCases.length})`, renderPlanCasesTable(autoCases), true),
+    renderSection(`Verified Skip (${skipCases.length})`, renderPlanCasesTable(skipCases), true),
     renderSection(`Uncovered Affected Rules (${uncoveredRules.length})`, uncoveredHtml, true),
     renderSection(`Unscoped Feature Risks (${unscopedRisks.length})`, unscopedHtml, true),
     renderSection(`File Overlaps (Advisory) (${fileOverlaps.length})`, overlapsHtml, false),
@@ -1027,6 +1170,7 @@ export function renderArchivedPlanHtml(preScrubbedArchivedDoc, meta) {
     `<tr><th>Head SHA</th><td><code>${escapeHtml(preScrubbedArchivedDoc.head_sha ?? "none")}</code></td></tr>`,
     `<tr><th>Base Ref</th><td><code>${escapeHtml(preScrubbedArchivedDoc.base_ref ?? "none")}</code></td></tr>`,
     `<tr><th>Base Commit</th><td><code>${escapeHtml(preScrubbedArchivedDoc.base_commit ?? "none")}</code></td></tr>`,
+    `<tr><th>Baseline Mode</th><td><code>${escapeHtml(preScrubbedArchivedDoc.baseline ?? "none (legacy)")}</code></td></tr>`,
     `<tr><th>Proof Commit SHA</th><td><code>${escapeHtml(preScrubbedArchivedDoc.proof_commit_sha ?? "none")}</code></td></tr>`,
     `<tr><th>Risk Acceptance</th><td>${preScrubbedArchivedDoc.risk_acceptance_reason ? escapeHtml(preScrubbedArchivedDoc.risk_acceptance_reason) : '<span class="muted">none</span>'}</td></tr>`,
     `<tr><th>Shipped Tasks (${shipped.length})</th><td>${shipped.length ? shipped.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : '<span class="muted">none</span>'}</td></tr>`,
@@ -1123,6 +1267,7 @@ export function renderShowHtml(preScrubbedModel, meta) {
   const caseCount = preScrubbedModel.summary?.cases ?? cases.length;
   const uncoveredCount = preScrubbedModel.summary?.uncovered_rules ?? uncoveredRules.length;
   const automatedCount = preScrubbedModel.summary?.automated_cases ?? cases.filter((c) => (c.automates?.length ?? 0) > 0).length;
+  const unclassifiedCount = preScrubbedModel.summary?.by_priority?.unclassified ?? cases.filter((c) => c.priority == null).length;
 
   const statusLabel = errorCount > 0 ? "errors" : uncoveredCount > 0 ? "uncovered" : "clean";
   const statusClass = errorCount > 0 ? "badge-p0" : uncoveredCount > 0 ? "badge-p1" : "badge-clean";
@@ -1135,6 +1280,7 @@ export function renderShowHtml(preScrubbedModel, meta) {
     `  <div class="stat"><div class="stat-label">Rules</div><div class="stat-value">${escapeHtml(ruleCount)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Test Cases</div><div class="stat-value">${escapeHtml(caseCount)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Automated Cases</div><div class="stat-value">${escapeHtml(automatedCount)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Unclassified Cases</div><div class="stat-value">${escapeHtml(unclassifiedCount)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Uncovered Rules</div><div class="stat-value">${escapeHtml(uncoveredCount)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Lint Errors</div><div class="stat-value">${escapeHtml(errorCount)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Lint Warnings</div><div class="stat-value">${escapeHtml(warningCount)}</div></div>`,
@@ -1172,15 +1318,17 @@ export function renderShowHtml(preScrubbedModel, meta) {
     ? '<p class="muted">None.</p>'
     : [
       "<table>",
-      "<thead><tr><th>Case</th><th>Feature</th><th>Verifies</th><th>Requires</th><th>Observed Via</th><th>Automates</th></tr></thead>",
+      "<thead><tr><th>Case</th><th>Feature</th><th>Priority</th><th>Verifies</th><th>Requires</th><th>Observed Via</th><th>Automates</th></tr></thead>",
       "<tbody>",
       ...cases.map((c) => {
         const titleLine = c.title ? `<div>${escapeHtml(c.title)}</div>` : "";
         const pathLine = c.path ? `<div class="muted"><code>${escapeHtml(c.path)}</code></div>` : "";
+        const priorityCell = formatCasePriorityBadge(c.priority);
         return [
           "<tr>",
           `  <td><code>${escapeHtml(c.id)}</code>${titleLine}</td>`,
           `  <td><code>${escapeHtml(c.feature)}</code>${pathLine}</td>`,
+          `  <td>${priorityCell}</td>`,
           `  <td>${formatCodeListOrNone(c.verifies)}</td>`,
           `  <td>${formatCodeListOrNone(c.requires)}</td>`,
           `  <td>${formatCodeListOrNone(c.observed_via)}</td>`,
@@ -1247,6 +1395,7 @@ export function renderNextHtml(preScrubbedModel, meta) {
   const latestExecutions = [...(preScrubbedModel.latest_executions ?? [])].sort((a, b) => byCodeUnit(a.run_id, b.run_id));
   const unpublishedBugs = [...(preScrubbedModel.unpublished_bugs ?? [])].sort((a, b) => byCodeUnit(a.id, b.id));
   const unautomatedCases = preScrubbedModel.unautomated_cases ?? 0;
+  const unclassifiedCases = preScrubbedModel.unclassified_cases ?? preScrubbedModel.by_priority?.unclassified ?? 0;
 
   const actionItems = uncoveredRules.length + openAudits.length + openPlans.length + unpublishedBugs.length;
   const statusLabel = actionItems > 0 ? "actionable" : "clear";
@@ -1261,6 +1410,7 @@ export function renderNextHtml(preScrubbedModel, meta) {
     `  <div class="stat"><div class="stat-label">Latest Executions</div><div class="stat-value">${escapeHtml(latestExecutions.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Unpublished Bugs</div><div class="stat-value">${escapeHtml(unpublishedBugs.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Unautomated Cases</div><div class="stat-value">${escapeHtml(unautomatedCases)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Unclassified Cases</div><div class="stat-value">${escapeHtml(unclassifiedCases)}</div></div>`,
     "</section>",
   ].join("\n");
 
@@ -1274,7 +1424,7 @@ export function renderNextHtml(preScrubbedModel, meta) {
     ? '<p class="muted">None.</p>'
     : [
       "<table>",
-      "<thead><tr><th>Task ID</th><th>Status</th><th>Open Risks</th><th>Path</th></tr></thead>",
+      "<thead><tr><th>Task ID</th><th>Status</th><th>Open Risks</th><th>Pending Settlements</th><th>Path</th></tr></thead>",
       "<tbody>",
       ...openAudits.map((a) => {
         const risks = a.open_risks ?? {};
@@ -1284,6 +1434,7 @@ export function renderNextHtml(preScrubbedModel, meta) {
           `  <td><code>${escapeHtml(a.task_id)}</code></td>`,
           `  <td><span class="badge ${auditStatusBadgeClass(a.status)}">${escapeHtml(a.status)}</span></td>`,
           `  <td><code>${escapeHtml(riskSummary)}</code></td>`,
+          `  <td>${escapeHtml(a.pending_settlements ?? 0)}</td>`,
           `  <td>${a.path ? `<code>${escapeHtml(a.path)}</code>` : '<span class="muted">none</span>'}</td>`,
           "</tr>",
         ].join("\n");
