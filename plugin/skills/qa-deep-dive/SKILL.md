@@ -41,16 +41,17 @@ directory (never inside `.qa/` or the repository); quote the path if it may cont
 
 | Command | Purpose |
 |---|---|
-| `audit check <task-id>` | Validate `.qa/audits/<TASK-ID>.md`, returning findings, verified behaviors, impact entries, open risk counts, pending settlements, and settled Rule checks |
+| `audit check <task-id> [--summary]` | Validate `.qa/audits/<TASK-ID>.md`, returning findings, verified behaviors, impact entries, open risk counts, pending settlements, and settled Rule checks (`--summary` omits settled/inactive bodies and input digests and caps recent facts/decisions) |
 | `audit deferred [--feature <slug>]` | List active `[deferred]` `Q-xx` questions across `.qa/audits/` |
 | `audit settle <task-id> --input <file>` | Atomically validate and write `.qa/features/<slug>/rules.md` updates, stamp `[settled:rule_<8>[,rule_<8>...]]` on each settled finding or `V-xx`, and optionally dismiss retired `I-xx` entries via `dismiss_impacts` |
 | `feature write --input <file>` | Atomically validate and write `.qa/features/<slug>/rules.md` updates in Direct Mode |
 | `mint rule [--count <n>]` | Mint unique `rule_<8>` IDs for new Rules |
-| `graph search <query...>` | Search existing `.qa/features/` Rules across domain synonyms |
+| `graph search <query...>` | Search existing `.qa/features/` Rules with one 1–2 keyword synonym per call (AND-matched) |
 | `graph lookup <rule-or-case-id>` | Inspect a `rule_<8>` or `tc_<8>` node and its `depends_on` / Test Case edges |
 | `show <feature>` | Inspect a Feature summary, its Rules, Test Cases, and uncovered Rules |
-| `graph lint` | Run informational graph diagnostics across `.qa/features/` |
-| `impact run --base <ref> [--target <ref>]` | Preview downstream `tc_<8>` blast radius against a base ref (such as `HEAD`) |
+| `graph lint [--full-diagnostics]` | Run informational graph diagnostics across `.qa/features/` |
+| `impact run --base <ref> [--target <ref>] [--proposed <file>]` | Preview downstream `tc_<8>` blast radius against a base ref (such as `HEAD`), optionally overlaying staged Rule edits in memory before writing |
+| `conventions --topic general --topic requirements` | Load scrubbed team `## General` and `## Requirements & Deep Dive` Conventions |
 
 **`ok: false`**: read each entry in `refusals`, explain in plain words what failed and how to proceed
 without citing internal refusal codes, and stop—except when `impact run --base HEAD` reports that
@@ -66,15 +67,14 @@ informational note without failing settlement.
   and optional `#### Elaboration` prose below.
 - Never append trailing `##` non-normative sections (open questions, defects, or test hints) inside
   `.qa/features/<slug>/rules.md`.
-- If `.qa/conventions.md` exists, read `## General` and `## Requirements & Deep Dive` for phrasing
-  guidance that does not contradict these Invariants.
+- Run `conventions --topic general --topic requirements` and apply the returned Conventions (`## General` and `## Requirements & Deep Dive`) for phrasing guidance that does not contradict these Invariants.
 
 ## Audit Mode (`/qa-deep-dive <TASK-ID>`)
 
 Follow [the audit format contract](../references/audit-format.md) when `<TASK-ID>` is given or an
 active `.qa/audits/<TASK-ID>.md` exists:
 
-1. **Inspect audit state and active questions.** Run `audit check <TASK-ID>` and `audit deferred`,
+1. **Inspect audit state and active questions.** Run `audit check <TASK-ID> --summary` (full `audit check <TASK-ID>` remains available when full history or settled/inactive details are needed) and `audit deferred`,
    plus `show <feature>` (or `graph search` + `graph lookup <rule-or-case-id>`) for existing Rules in touched Features.
    - Read `pending_settlements` from `audit check`: every `V-xx [pending-rule]`, `W-xx [resolved:promote-to-rule]`,
      and bare `[resolved]` `C-xx`/`G-xx`/`Q-xx` is a candidate to settle. Include `V-xx [pending-rule]`
@@ -100,18 +100,36 @@ active `.qa/audits/<TASK-ID>.md` exists:
 2. **Draft Rules and confirm breaking changes.**
    - Mint new IDs with `mint rule [--count <n>]` and verify every `depends_on` target with
      `graph lookup <rule-or-case-id>`.
-   - Before retiring or making a breaking edit to an existing Rule, preview affected downstream Test
-     Cases with `impact run --base HEAD` (when `HEAD` already holds a v9+ `.qa/` tree) and obtain
-     explicit engineer confirmation. Settlement never blocks on downstream `tc_<8>` updates.
-3. **Settle atomically.** Write the complete proposed `.qa/features/<slug>/rules.md` file contents
-   (`writes` with `.qa/`-relative paths), `settlements`, optional `dismiss_impacts` (to retire any
-   promoted `I-xx` entries in the same transaction once the engineer confirms), and `decisions`
-   notes to an OS temp JSON file, then run `audit settle <TASK-ID> --input "<file>"`. Each settlement names its target with
+   - Before retiring or making a breaking edit to an existing Rule, stage the proposed `.qa/`-relative
+     `rules.md` `writes` into the OS temp JSON file first, preview affected downstream Test Cases
+     in memory with `impact run --base HEAD --proposed "<file>"` (alongside `graph lookup <rule-id>`
+     for quick neighbor checks) when `HEAD` already holds a v9+ `.qa/` tree, and obtain explicit
+     engineer confirmation. Settlement never blocks on downstream `tc_<8>` updates.
+3. **Settle atomically.** Keep or finalize `settlements`, optional `dismiss_impacts` (array of `I-xx` IDs to retire promoted impacts in the same transaction once the engineer confirms), and optional `decisions` notes in that OS temp JSON file alongside `writes` (each `writes` path is `.qa/`-relative `features/<slug>/rules.md` with no `.qa/` prefix; `audit settle` does not take `deletes`), then run `audit settle <TASK-ID> --input "<file>"`. Each settlement names its target with
    `id` (a `C/G/W/Q-xx` finding or a `V-xx`) and its Rule(s) with `rule_id` or, to settle one finding
-   or behavior into several Rules, a non-empty `rule_ids` list; each entry uses exactly one of each.
+   or behavior into several Rules, a non-empty `rule_ids` list; each entry uses exactly one of each:
+
+   ```json
+   {
+     "writes": [
+       {
+         "path": "features/checkout/rules.md",
+         "content": "# Checkout\n\n### rule_abcd1234 Order total calculation\n\n```yaml\n```\n\nOrders sum item subtotals before tax.\n\n### rule_ef567890 Tax exemption eligibility\n\n```yaml\n```\n\nTax-exempt accounts omit sales tax on checkout.\n"
+       }
+     ],
+     "settlements": [
+       { "id": "G-01", "rule_id": "rule_abcd1234" },
+       { "id": "V-01", "rule_ids": ["rule_abcd1234", "rule_ef567890"] }
+     ],
+     "dismiss_impacts": ["I-01"],
+     "decisions": ["Settled checkout total behavior into rule_abcd1234."]
+   }
+   ```
 4. **Check graph and preview blast radius.** Run `graph lint` informationally and
    `impact run --base HEAD`. If `HEAD` has no v2 `.qa/` tree yet or still holds a pre-v9 `.qa/` layout, note that
-   blast-radius diffing starts after the first v9+ `.qa/` commit instead of failing settlement. Report settled Rules,
+   blast-radius diffing starts after the first v9+ `.qa/` commit instead of failing settlement (and
+   note after a Rule retirement that post-settle `impact run` flags unresolved downstream references
+   until `/qa-design` updates those Test Cases). Report settled Rules,
    remaining open or deferred findings and any `pending_settlements`, informational graph diagnostics, downstream Test Cases to
    update, and suggest `/qa-design` or `/qa-impact`.
 
@@ -119,19 +137,31 @@ active `.qa/audits/<TASK-ID>.md` exists:
 
 Use Direct Mode when no `<TASK-ID>` audit exists and the engineer supplies direct Feature notes:
 
-1. **Mandatory graph pre-check.** Before proposing edits, run `graph search` across domain
-   synonyms, `show <feature>` on the target Feature, `graph lookup <rule-or-case-id>` on its
+1. **Mandatory graph pre-check.** Before proposing edits, run separate 1–2 keyword `graph search` calls per domain
+   synonym (since `graph search` AND-matches all tokens in one query), `show <feature>` on the target Feature, `graph lookup <rule-or-case-id>` on its
    Rule and `depends_on` neighbors, and `audit deferred --feature <slug>`.
 2. **Soft escalation gate.** If the pre-check finds a conflict with an existing Rule, an active
    deferred question, or multiple independent spec, code, or URL sources, pause before writing and
    recommend running `/qa-audit <TASK-ID>` first. Proceed only if the engineer explicitly confirms
    overriding the warning.
 3. **Draft, confirm breaking edits, and write atomically.** Mint new IDs with
-   `mint rule [--count <n>]` and verify `depends_on` targets with `graph lookup <rule-or-case-id>`. Require
-   explicit engineer confirmation before retiring or making a breaking edit to an existing Rule
-   (previewing with `impact run --base HEAD` when `HEAD` has a v9+ `.qa/` tree). Write the proposed
-   `.qa/`-relative `writes` (and optional `deletes`) to an OS temp JSON file and run
-   `feature write --input "<file>"`.
+   `mint rule [--count <n>]` and verify `depends_on` targets with `graph lookup <rule-or-case-id>`. Stage
+   proposed `.qa/`-relative `writes` (`features/<slug>/rules.md`, never prefixed with `.qa/`, plus optional `deletes`) to an OS temp JSON file first; before
+   retiring or making a breaking edit to an existing Rule, preview downstream blast radius in memory with
+   `impact run --base HEAD --proposed "<file>"` (when `HEAD` has a v9+ `.qa/` tree) and require explicit
+   engineer confirmation. Then run `feature write --input "<file>"`:
+
+   ```json
+   {
+     "writes": [
+       {
+         "path": "features/checkout/rules.md",
+         "content": "# Checkout\n\n### rule_abcd1234 Order total calculation\n\n```yaml\n```\n\nOrders sum item subtotals before tax.\n"
+       }
+     ],
+     "deletes": ["features/checkout/retired-scenario.md"]
+   }
+   ```
 4. **Check graph and preview blast radius.** Run `graph lint` informationally and
    `impact run --base HEAD` (noting gracefully if `HEAD` has no v2 or only a pre-v9 `.qa/` tree), then report
    the updated Feature, informational graph diagnostics, downstream Test Cases needing update, and

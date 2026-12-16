@@ -14,6 +14,15 @@ const RESERVED = /^(true|false|null|-?\d+(\.\d+)?)$/;
  */
 export const quote = (s) => `"${s.replace(/[\\"]/g, (c) => `\\${c}`)}"`;
 
+const ANSI_ESCAPE = /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_]/g;
+
+/**
+ * Strip CSI, C1 CSI, OSC, and 2-byte ESC terminal sequences from arbitrary text.
+ * @param {unknown} text
+ * @returns {string}
+ */
+export const stripAnsi = (text) => (text == null ? "" : String(text)).replace(ANSI_ESCAPE, "");
+
 // A string as an unquoted token when it reads back as itself, else double-quoted. An inner colon
 // is legal unquoted (`tracker:DEMO-1`, `script:qa-sync`); `line` confirms each read-back.
 /**

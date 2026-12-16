@@ -537,11 +537,43 @@ _Avoid_: validate, lint
 
 **Audit Report**:
 The persistent task audit document at `.qa/audits/<TASK-ID>.md` (`status: "open" | "clean" | "settled" | "archived"`,
+`code_status`, `source_commits`, `tiers_audited`, `source_statuses`, independent per-source
 `input_digests`, `Implicates:` links) recording contradictions (`C-xx`), gaps (`G-xx`), white-box
 QA risks (`W-xx`), open questions (`Q-xx`), optional `## Verified` behaviors (`V-xx`), optional
 non-blocking `## Impact` entries (`I-xx`), scrubbed `## Observed Facts`, and `## Decisions`,
 managed by `/qa-audit` and consumed by `/qa-deep-dive`, `/qa-plan`, and `/qa-execute`.
 _Avoid_: scan report, judge brief, observation file
+
+**Source repository**:
+A System Under Test (SUT) source code repository declared under `source_repos` in `.qa/project.md`
+(`slug`, optional `same_repo: true` opt-in for monorepos, optional `remote` and `default_branch`)
+and mapped to a machine-local checkout path in git-ignored `.qa/project.local.md` or at runtime
+via `--source <slug>=<path>` (ADR-0085). When `source_repos` is omitted, `.qa/` is never silently
+treated as SUT code (`code_status: "unconfigured"`). Local checkout and worktree paths are scrubbed
+to `<source:<slug>>` in committed records and HTML views.
+_Avoid_: QA repo, automation repo, target origin
+
+**Shift-Left audit**:
+A two-stage task audit workflow enabled by decoupled per-source digests (`tiers_audited` and
+`code_status`): Stage 1 (pre-dev, `/qa-audit --code-less`) audits Tiers 1–2 (`prompt`, `spec`)
+before implementation exists and records `code_status: "pending"`, which blocks Rule settlement and
+`plan close` until Stage 2 (post-dev re-audit) runs Tier 3 Code against resolved SUT checkouts or
+an external PR diff.
+_Avoid_: partial scan, draft audit
+
+**Rule drift**:
+A change to a Feature's committed `.qa/features/<feature>/rules.md` detected offline by comparing
+stored `rules:<feature>` digests (for `features_touched`, `rules_touched`, and 1-hop `depends_on`
+neighbors) against on-disk `rules.md`. Surfaced by `audit digest` and `/qa-next` (`stale_rules`) and
+enforced before `audit settle` so stale audits re-review updated Rules before settling.
+_Avoid_: graph staleness, test staleness
+
+**External PR diff**:
+A remote pull-request patch and optional head SHA supplied via `--input` (`external_diffs`) when no
+local SUT checkout is available. Watermarked offline via rebase-resilient `git patch-id --stable`
+into `code:<slug>:external`, tracked via `source_statuses` (`external_diff`) and `source_commits`,
+and surfaced as `external_diff_unverified_locally` during `/qa-plan` staleness checks.
+_Avoid_: remote checkout, live diff
 
 **Audit Impact**:
 Pre-settlement, non-blocking task-scoped change and regression hypotheses (`## Impact` / `I-xx`)
@@ -606,9 +638,11 @@ into a Feature Rule via `/qa-deep-dive`).
 _Avoid_: proposed rule, static warning, code review comment
 
 **Delta Re-audit**:
-Recomputing rebase-resilient SHA-256 `input_digests` via `qa.mjs audit digest` and reconciling
-only newly modified sources or findings via `qa.mjs audit reconcile`, preserving already settled or
-resolved entries.
+Recomputing rebase-resilient per-source SHA-256 `input_digests` (`prompt`, `tracker`, `spec`,
+`code:<slug>:<scope>` / `code:<slug>:external` via `git patch-id --stable`, `file:<slug>:<path>`,
+and `rules:<feature>`) via `qa.mjs audit digest` and reconciling only newly modified sources or
+findings via `qa.mjs audit reconcile`, preserving already settled or resolved entries (and keeping
+`"settled"` audits settled on clean rebases via `delta_kind: "non_behavioral"`).
 _Avoid_: full rescan, checkpoint walk
 
 **Execution Guard**:
@@ -644,11 +678,12 @@ no Graph Collision and zero open regressions, but lacks a valid Execution Proof)
 _Avoid_: Verdict, Case outcome, Execution result
 
 **Execution Proof**:
-A commit-pinned JSON evidence file (`--proof <file>`) naming a full `commit_sha` plus passing
-`automations` and/or `cases` results, verified fail-closed against a clean non-`.qa/` working tree
-(relative to that target commit and head), unchanged raw case blocks, unchanged transitive
-`depends_on` Rule neighborhoods, zero open audit regressions, and passing sibling cases before
-granting `verified_skip`.
+A commit-pinned JSON evidence file (`--proof <file>`) naming a full `commit_sha` on the
+QA/automation repository (`.qa/` graph and test automation suite, distinct from SUT `source_commits`)
+plus passing `automations` and/or `cases` results, verified fail-closed against a clean non-`.qa/`
+working tree (relative to that target commit and head), unchanged raw case blocks, unchanged
+transitive `depends_on` Rule neighborhoods, zero open audit regressions, and passing sibling cases
+before granting `verified_skip`.
 _Avoid_: Execution record, test report, coverage proof
 
 **Graph Collision**:
@@ -661,10 +696,12 @@ _Avoid_: Conflict, file overlap, merge conflict
 
 **Audit Archive**:
 The immutable directory `.qa/audits/archive/<release-id>/` created atomically when a Release Plan
-closes, holding the materialized `plan.md` (`status: "archived"`) and every shipped task audit
-(`<TASK-ID>.md`, `status: "archived"`). Active task audits stay at `.qa/audits/<TASK-ID>.md` while
-open or rolled over; entries inside an Audit Archive cannot be overwritten or deleted, and a
-reopened task requires a new revision identifier such as `<TASK-ID>-r2`.
+closes, holding the materialized `plan.md` (`status: "archived"`, pinning QA/automation repository
+`head_sha` and `proof_commit_sha`) and every shipped task audit (`<TASK-ID>.md`,
+`status: "archived"`, preserving SUT `source_commits`). Active task audits stay at
+`.qa/audits/<TASK-ID>.md` while open or rolled over; entries inside an Audit Archive cannot be
+overwritten or deleted, and a reopened task requires a new revision identifier such as
+`<TASK-ID>-r2`.
 _Avoid_: archive folder, historical log, closed sprint
 
 ### v2 execution, defects, and sharded tracker
@@ -687,9 +724,13 @@ _Avoid_: case digest, review digest, watermark digest
 
 **Bug**:
 A scrubbed v2 defect draft stored at `.qa/bugs/<bg_8>.md` (`status: "draft" | "published"`,
-`provenance`, `case: string | null`, `features`, `commit_sha`, `tracker_key`), drafted via
-`qa.mjs bug draft` from a failed execution, `/qa-codefix` handoff, or active
-`W-xx [resolved:defect]` audit finding (`## Observed Facts`), and immutable once `status: "published"`.
+`provenance`, `case: string | null`, `features`, `commit_sha`, optional `commit_repo`
+`"source" | "qa"`, optional SUT `source_commits`, `tracker_key`), drafted via `qa.mjs bug draft`
+from a failed execution or `/qa-codefix` handoff (pinning the QA/automation repository `commit_sha`
+with `commit_repo: "qa"`) or from an active `W-xx [resolved:defect]` audit finding
+(`## Observed Facts`, propagating SUT `source_commits` and tagging a single SUT commit as
+`commit_repo: "source"`), with local SUT paths scrubbed to `<source:<slug>>`, and immutable once
+`status: "published"`.
 _Avoid_: ticket, defect report, bug item
 
 ### Identity
@@ -768,13 +809,11 @@ it; what reaches the tracker goes by Publish.
 _Avoid_: publish, push, pull
 
 **Publish**:
-The one write qa-skills makes to a tracker, after the engineer accepts a Card listing every write:
-sending Test Cases with a fresh Review, a Feature's Parked questions, and Bug drafts, to the
-tracker. It also carries out tracker repairs a Merge left pending. It writes only what the
-knowledge layer owns, and sets the tracker's own fields only when it creates a case or a bug. A
-published case that is edited is not published again until it is Reviewed again. Recovering a case
-or a bug it already created writes nothing to the tracker and needs no fresh Review: it only records
-the Tracker key.
+The one write qa-skills makes to a tracker, after explicit per-item confirmation in chat:
+sending Test Cases (`tc_<8>`), unpublished Bug drafts (`.qa/bugs/<bg_8>.md`), and approval-gated
+remote actions (`comment`, opt-in `edit`, `link`, `transition`, and `retire`) bounded by flat
+`.qa/project.md` `tracker:` capability policy (`ADR-0026`, `ADR-0055`, `ADR-0086`) while keeping
+`qa.mjs` strictly offline and leaving published Bug files immutable locally.
 _Avoid_: push, export, sync, upload
 
 **Unlanded case**:
@@ -904,9 +943,10 @@ _Avoid_: verdict, status, pass/fail
 **Execution record**:
 A dated, committed, write-once record of one `/qa-execute` Run's Automation results and Execution
 results (in v2, `.qa/executions/<run-id>.md` written with `absent: true` by `qa.mjs execute ingest`
-and merged into `ProofPayload` JSON by `qa.mjs execute proof`, carrying optional `plan_id` or
-`task_id` provenance), never edited afterwards. Held beside the knowledge, never in it: no Feature
-cites it and no question of whether the knowledge changed ever sees it. It never carries a secret.
+and merged into `ProofPayload` JSON by `qa.mjs execute proof`, pinning the QA/automation
+repository `commit_sha` and carrying optional `plan_id` or `task_id` provenance), never edited
+afterwards. Held beside the knowledge, never in it: no Feature cites it and no question of whether
+the knowledge changed ever sees it. It never carries a secret.
 _Avoid_: report, log, test run
 
 **Task Execution Plan**:

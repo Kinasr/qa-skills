@@ -58,6 +58,12 @@ import { toPosix } from "./schema.mjs";
 /** @type {RegExp} */
 export const FULL_COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;
 
+/**
+ * Maximum character length enforced on `seen` and `actual` by `execute record`.
+ * @type {number}
+ */
+export const EXECUTION_TEXT_MAX = 2000;
+
 /** @type {readonly ExecutionMode[]} */
 export const EXECUTION_MODES = Object.freeze(["auto", "browser", "api"]);
 

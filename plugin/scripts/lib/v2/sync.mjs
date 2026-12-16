@@ -9,6 +9,8 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
+import { scrubText } from "../credentials.mjs";
+import { loadKnownSecrets } from "../header-credential.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { resolveAdapter } from "../stack.mjs";
 import { annotation } from "../sync-code.mjs";
@@ -19,8 +21,10 @@ import {
   readProjectRawText,
   resolveRepoTop,
 } from "./codegen.mjs";
+import { readConventionsTopics } from "./conventions.mjs";
 import { lintModifiedFeatures } from "./feature.mjs";
 import { repositoryOf } from "../git.mjs";
+import { ALPHABET } from "../keys.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
@@ -44,6 +48,8 @@ import {
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { CodeIndex, KeyPatterns } from "../code-index.mjs" */
+/** @import { ConventionsTopic } from "../conventions-parse.mjs" */
+/** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { StackAdapter } from "../stack.mjs" */
 /** @import { SyncCodeAnnotation, SyncCodeContext } from "../sync-code.mjs" */
 /** @import { ProjectStackConfig, ShallowCodeIndex, ShallowResolvedStack } from "./codegen.mjs" */
@@ -86,6 +92,14 @@ export const SYNC_REFUSAL_CODES = Object.freeze([
  */
 
 /**
+ * Secret loading and text scrubbing dependencies for `syncMode`.
+ * @typedef {{
+ *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
+ *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
+ * }} SyncScrubDeps
+ */
+
+/**
  * Injectable dependencies for `syncMode`.
  * @typedef {{
  *   fs: SyncFsDeps,
@@ -93,6 +107,7 @@ export const SYNC_REFUSAL_CODES = Object.freeze([
  *   loadWorkingGraph: typeof loadWorkingGraph,
  *   resolveAdapter: (stack: ProjectStackConfig | null, repo: string) => ShallowResolvedStack,
  *   buildCodeIndex: (repo: string, modulePaths: readonly string[], annotationMap: Record<string, string[]>, adapter: unknown, patterns: KeyPatterns) => ShallowCodeIndex,
+ *   scrub: SyncScrubDeps,
  * }} SyncDeps
  */
 
@@ -104,7 +119,18 @@ export const SYNC_REFUSAL_CODES = Object.freeze([
  *   annotation: SyncCodeAnnotation | null,
  *   matched: Array<{ case_id: string, feature: string, path: string, key: string, file: string, line: number, name: string, class: string }>,
  *   dead_automates: Array<{ case_id: string, feature: string, path: string, key: string }>,
- *   unclaimed_automations: Array<{ key: string, file: string, line: number, name: string, class: string }>,
+ *   unclaimed_automations: Array<{
+ *     key: string,
+ *     file: string,
+ *     line: number,
+ *     name: string,
+ *     class: string,
+ *     suggested_case_id?: string,
+ *     suggested_case_feature?: string,
+ *     suggested_case_path?: string,
+ *     suggested_case_already_automated?: boolean,
+ *     suggested_case_ambiguous?: boolean,
+ *   }>,
  *   duplicate_keys: Array<{ key: string, functions: Array<{ file: string, line: number, name: string, class: string }>, cases: string[] }>,
  *   malformed_keys: Array<{ key: string, file: string, line: number, name: string, class: string }>,
  *   unkeyed_tests: Array<{ file: string, line: number, name: string, class: string }>,
@@ -116,11 +142,12 @@ export const SYNC_REFUSAL_CODES = Object.freeze([
  * Tracker-side `.qa/tracker/<feature>.json` reconciliation summary returned by `sync brief`.
  * @typedef {{
  *   configured: boolean,
- *   sidecars: Array<{ feature: string, path: string, suite_key: string | null, case_count: number, retired_count: number }>,
+ *   sidecars: Array<{ feature: string, path: string, suite_key: string | null, case_count: number, retired_count: number, remote_retired_count: number }>,
  *   deleted_cases: Array<{ case_id: string, feature: string, path: string, tracker_key: string, former_keys: string[], action: "retire_key" }>,
  *   moved_cases: Array<{ case_id: string, from_feature: string, to_feature: string, path: string, tracker_key: string, former_keys: string[], action: "retire_key" }>,
  *   mapped_cases: Array<{ case_id: string, feature: string, tracker_key: string, former_keys: string[], published_digest: string, current_digest: string, digest_changed: boolean }>,
  *   retired_keys: Array<{ feature: string, keys: string[] }>,
+ *   remote_retired_keys: Array<{ feature: string, keys: string[] }>,
  *   proposed_retired_transitions: Array<{ feature: string, path: string, case_id: string, reason: "deleted" | "moved", to_feature?: string, retire_key: string }>,
  * }} SyncTrackerDiff
  */
@@ -138,7 +165,13 @@ export const SYNC_DEFAULT_DEPS = {
   resolveAdapter,
   buildCodeIndex: (repo, modulePaths, annotationMap, adapter, patterns) =>
     buildCodeIndex(repo, modulePaths, annotationMap, /** @type {StackAdapter} */ (adapter), patterns),
+  scrub: {
+    loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
+    scrubText,
+  },
 };
+
+const SYNC_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ (["general", "test-code", "bug-reports"]);
 
 const SYNC_REFUSAL_CODE_SET = new Set(SYNC_REFUSAL_CODES);
 
@@ -314,6 +347,13 @@ function buildCodeSyncSummary(deps, qaRoot, working, projectRawText, featureScop
   /** @type {SyncCodeSummary["duplicate_keys"]} */
   const duplicateKeys = [];
 
+  const leadingCaseIdTitle = new RegExp(`^(tc_[${ALPHABET}]{8})\\s*:`);
+  const allCasesById = new Map(allCases.map((c) => [c.id, c]));
+  /** @type {Array<{ key: string, fn: { file: string, line: number, name: string, class: string }, matchedCase: CaseNode | null }>} */
+  const rawUnclaimed = [];
+  /** @type {Map<string, number>} */
+  const suggestionCounts = new Map();
+
   for (const [key, fns] of [...functionsByKey.entries()].sort(([a], [b]) => byCodeUnit(a, b))) {
     const sortedFns = [...fns].sort((a, b) => byCodeUnit(a.file, b.file) || a.line - b.line);
     if (sortedFns.length > 1) {
@@ -325,9 +365,28 @@ function buildCodeSyncSummary(deps, qaRoot, working, projectRawText, featureScop
     }
     if (!allBoundCaseIdsByKey.has(key)) {
       for (const fn of sortedFns) {
-        unclaimedAutomations.push({ key, ...fn });
+        const titleMatch = fn.name.trim().match(leadingCaseIdTitle);
+        const matchedCase = titleMatch ? (allCasesById.get(titleMatch[1]) ?? null) : null;
+        if (matchedCase) {
+          suggestionCounts.set(matchedCase.id, (suggestionCounts.get(matchedCase.id) ?? 0) + 1);
+        }
+        rawUnclaimed.push({ key, fn, matchedCase });
       }
     }
+  }
+
+  for (const { key, fn, matchedCase } of rawUnclaimed) {
+    unclaimedAutomations.push({
+      key,
+      ...fn,
+      ...(matchedCase && {
+        suggested_case_id: matchedCase.id,
+        suggested_case_feature: matchedCase.feature,
+        suggested_case_path: matchedCase.path,
+        ...(matchedCase.automates.length > 0 && { suggested_case_already_automated: true }),
+        ...((suggestionCounts.get(matchedCase.id) ?? 0) > 1 && { suggested_case_ambiguous: true }),
+      }),
+    });
   }
 
   return {
@@ -364,6 +423,7 @@ function buildTrackerDiff(deps, qaRoot, working, trackerConfigured, featureScope
         moved_cases: [],
         mapped_cases: [],
         retired_keys: [],
+        remote_retired_keys: [],
         proposed_retired_transitions: [],
       },
     };
@@ -386,20 +446,27 @@ function buildTrackerDiff(deps, qaRoot, working, trackerConfigured, featureScope
   const mappedCases = [];
   /** @type {SyncTrackerDiff["retired_keys"]} */
   const retiredKeys = [];
+  /** @type {SyncTrackerDiff["remote_retired_keys"]} */
+  const remoteRetiredKeys = [];
   /** @type {SyncTrackerDiff["proposed_retired_transitions"]} */
   const proposedRetiredTransitions = [];
 
   for (const [feat, { path, doc }] of [...sidecarsRes.sidecars.entries()].sort(([a], [b]) => byCodeUnit(a, b))) {
     const caseEntries = Object.entries(doc.cases).sort(([a], [b]) => byCodeUnit(a, b));
+    const remoteRetiredList = [...(doc.remote_retired_keys ?? [])].sort(byCodeUnit);
     sidecars.push({
       feature: feat,
       path,
       suite_key: doc.suite_key,
       case_count: caseEntries.length,
       retired_count: doc.retired_keys.length,
+      remote_retired_count: remoteRetiredList.length,
     });
     if (doc.retired_keys.length > 0) {
       retiredKeys.push({ feature: feat, keys: [...doc.retired_keys].sort(byCodeUnit) });
+    }
+    if (remoteRetiredList.length > 0) {
+      remoteRetiredKeys.push({ feature: feat, keys: remoteRetiredList });
     }
 
     for (const [caseId, mapping] of caseEntries) {
@@ -465,6 +532,7 @@ function buildTrackerDiff(deps, qaRoot, working, trackerConfigured, featureScope
       moved_cases: movedCases,
       mapped_cases: mappedCases,
       retired_keys: retiredKeys,
+      remote_retired_keys: remoteRetiredKeys,
       proposed_retired_transitions: proposedRetiredTransitions,
     },
   };
@@ -507,6 +575,7 @@ function runBrief(deps, args, ctx) {
   const codeSync = buildCodeSyncSummary(deps, ctx.root, working, projectRawText, feature);
   const trackerDiffRes = buildTrackerDiff(deps, ctx.root, working, trackerConfigured, feature);
   if (!trackerDiffRes.ok) return refuse("brief", trackerDiffRes.refusal);
+  const conventions = readConventionsTopics(deps, ctx.root, SYNC_CONVENTIONS_TOPICS);
 
   return {
     exit: 0,
@@ -518,6 +587,7 @@ function runBrief(deps, args, ctx) {
       tracker_configured: trackerConfigured,
       code_sync: codeSync,
       tracker_diff: trackerDiffRes.trackerDiff,
+      conventions,
     },
   };
 }
@@ -866,8 +936,17 @@ function runApply(deps, ctx) {
       }
     }
 
-    stagedSidecars.set(parsed.doc.feature, parsed.doc);
-    const rendered = renderTrackerSidecar(parsed.doc);
+    const activeTrackerKeys = new Set(Object.values(parsed.doc.cases).map((m) => m.tracker_key));
+    const preservedRemoteRetired = [
+      ...new Set((prevSidecar?.remote_retired_keys ?? []).filter((key) => retiredSet.has(key) && !activeTrackerKeys.has(key))),
+    ].sort(byCodeUnit);
+    /** @type {TrackerSidecarDoc} */
+    const nextDoc = {
+      ...parsed.doc,
+      remote_retired_keys: preservedRemoteRetired,
+    };
+    stagedSidecars.set(nextDoc.feature, nextDoc);
+    const rendered = renderTrackerSidecar(nextDoc);
     if (!rendered.ok) {
       return refuse("apply", {
         ...rendered.refusal,

@@ -5,7 +5,7 @@ quickstart is the short version of this walk. Set up first: a compatible agentic
 (Claude Code, Codex, Antigravity, Cursor, or another MCP/CLI host), **Node >= 22**,
 `playwright-cli` **0.1.22 or newer**, and a repository with at least one commit — see the README's
 prerequisites and the
-[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md). The walk
+[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md). The walk
 supports trackerless, story-only, and test-management workflows; the examples use a synthetic
 library-loans application at `https://staging.example.test`.
 
@@ -84,7 +84,7 @@ before anything opens a login or browser. After editing `.qa/` files, validate t
   configured.
 - **Test management.** Configure your tracker mapping in `.qa/project.md` so `/qa-sync` and
   `/qa-publish` can maintain per-feature `.qa/tracker/<feature>.json` sidecars (`published_digest`).
-  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#trackers)).
+  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#trackers)).
 
 **YAML quoting.** `.qa/` files use a restricted YAML dialect. Use double-quoted strings where
 quoting is needed, as in the Jira pattern above; a single-quoted string inside a nested flow map is
@@ -303,7 +303,7 @@ overrides were active, and replace overridden local origins and hostnames with `
 after stripping URL query parameters. Binary screenshots and traces stay in the OS temp directory,
 and freeform codegen/console output is outside the text-redaction boundary.
 
-The [support document](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md) documents
+The [support document](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md) documents
 the full data-handling statement, storage and lifecycle, and operational limits — including that
 application-data confidentiality is not guaranteed and that non-production targets with test accounts
 are the supported use.

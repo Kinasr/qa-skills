@@ -9,10 +9,12 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { caseSectionRanges } from "../case-sections.mjs";
-import { extractPriorityRubricOverrides, parseConventions } from "../conventions-parse.mjs";
+import { scrubText } from "../credentials.mjs";
+import { loadKnownSecrets } from "../header-credential.mjs";
 import { splitFile } from "../markdown.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
+import { createConventionsScrubber, readConventionsTopics, readPriorityRubric } from "./conventions.mjs";
 import { collectUntouchedFragments, lintModifiedFeatures } from "./feature.mjs";
 import { buildGraph, byCodeUnit, byDiagnostic, inbound, lookup, outbound } from "./graph.mjs";
 import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
@@ -23,7 +25,6 @@ import { canonicalText, normalizeText, parseFile } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
 import {
   CASE_PRIORITY_VALUES,
-  DEFAULT_PRIORITY_RUBRIC,
   LINT_CODES,
   PASSTHROUGH_WRITE_CODES,
   featurePathRefusal,
@@ -34,7 +35,8 @@ import {
 import { checkAutomationKeys, requireWriteSchemaVersion } from "./schema-guard.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
-/** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
+/** @import { ConventionsTopic } from "../conventions-parse.mjs" */
+/** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { CaseNode, Diagnostic, Fragment, RuleNode } from "./parse.mjs" */
 /** @import { IndexDeps, WorkingGraph } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
@@ -79,10 +81,19 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
  */
 
 /**
+ * Secret loading and text scrubbing dependencies for `designMode`.
+ * @typedef {{
+ *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
+ *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
+ * }} DesignScrubDeps
+ */
+
+/**
  * Injectable dependencies for `designMode`.
  * @typedef {{
  *   fs: DesignFsDeps,
  *   loadWorkingGraph: typeof loadWorkingGraph,
+ *   scrub: DesignScrubDeps,
  * }} DesignDeps
  */
 
@@ -129,6 +140,10 @@ export const DESIGN_DEFAULT_DEPS = {
     writeQa: writeQaV2,
   },
   loadWorkingGraph,
+  scrub: {
+    loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
+    scrubText,
+  },
 };
 
 /**
@@ -169,66 +184,6 @@ function featureStatusRefusal(working, feature) {
     };
   }
   return null;
-}
-
-/**
- * Reads selected topic sections from `.qa/conventions.md`, optionally scrubbed of known secrets.
- * @param {{ fs: { exists: (path: string) => boolean, readFile: (path: string, encoding: "utf8") => string } }} deps
- * @param {string} qaRoot
- * @param {readonly ConventionsTopic[]} topics
- * @param {(text: unknown) => string} [scrub]
- * @returns {ConventionsSection[]}
- */
-export function readConventionsTopics(deps, qaRoot, topics, scrub) {
-  const conventionsPath = join(qaRoot, "conventions.md");
-  if (!deps.fs.exists(conventionsPath)) return [];
-  /** @type {string} */
-  let rawText;
-  try {
-    rawText = deps.fs.readFile(conventionsPath, "utf8");
-  } catch {
-    return [];
-  }
-  const parsed = parseConventions(normalizeText(rawText));
-  /** @type {ConventionsSection[]} */
-  const out = [];
-  for (const topic of topics) {
-    const section = parsed.sections[topic];
-    if (section && section.text.trim().length > 0) {
-      const text = scrub ? scrub(section.text) : section.text;
-      out.push({
-        id: section.id,
-        heading: section.heading,
-        line: section.line,
-        text,
-        bytes: scrub ? Buffer.byteLength(text, "utf8") : section.bytes,
-      });
-    }
-  }
-  return out;
-}
-
-/**
- * Resolves the effective priority rubric by merging any team tier overrides under
- * `## Test Design` -> `### Priority` / `### Priority Rubric` in `.qa/conventions.md` over
- * `DEFAULT_PRIORITY_RUBRIC`.
- * @param {{ fs: { exists: (path: string) => boolean, readFile: (path: string, encoding: "utf8") => string } }} deps
- * @param {string} qaRoot
- * @returns {Readonly<Record<CasePriority, string>>}
- */
-function readPriorityRubric(deps, qaRoot) {
-  const conventionsPath = join(qaRoot, "conventions.md");
-  if (!deps.fs.exists(conventionsPath)) return DEFAULT_PRIORITY_RUBRIC;
-  /** @type {string} */
-  let rawText;
-  try {
-    rawText = deps.fs.readFile(conventionsPath, "utf8");
-  } catch {
-    return DEFAULT_PRIORITY_RUBRIC;
-  }
-  const overrides = extractPriorityRubricOverrides(parseConventions(normalizeText(rawText)));
-  if (Object.keys(overrides).length === 0) return DEFAULT_PRIORITY_RUBRIC;
-  return Object.freeze({ ...DEFAULT_PRIORITY_RUBRIC, ...overrides });
 }
 
 /**
@@ -372,8 +327,9 @@ function runBrief(deps, args, ctx) {
   });
 
   const uncoveredRules = rules.filter((r) => !r.covered).map((r) => r.id).sort(byCodeUnit);
-  const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS);
-  const rubric = readPriorityRubric(deps, ctx.root);
+  const { scrubConventions } = createConventionsScrubber(deps, ctx.root);
+  const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS, scrubConventions);
+  const rubric = readPriorityRubric(deps, ctx.root, scrubConventions);
 
   const caseNodes = working.graph.nodes
     .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case" && n.feature === feature)
@@ -801,8 +757,9 @@ function runClassifyBrief(deps, args, ctx) {
     .sort((a, b) => byCodeUnit(a.feature, b.feature) || byCodeUnit(a.id, b.id));
 
   const byPriority = countByPriority(scopedCases);
-  const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS);
-  const rubric = readPriorityRubric(deps, ctx.root);
+  const { scrubConventions } = createConventionsScrubber(deps, ctx.root);
+  const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS, scrubConventions);
+  const rubric = readPriorityRubric(deps, ctx.root, scrubConventions);
 
   if (summaryOnly) {
     /** @type {Map<string, { feature: string, total: number, unclassified: number }>} */

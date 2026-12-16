@@ -2,12 +2,12 @@
 // Pure zero-JS ADR-0032 HTML view renderer for `qa.mjs` (`audit`, `plan`, `show`, `next`).
 // Callers must run `scrubText` on all untrusted strings before passing models/metadata here.
 // Zero I/O, zero credential-loader imports, zero `<script>`, strict CSP.
-import { AUDIT_STATUSES, compareFindingsForDisplay, FINDING_LABELS, FINDING_PRIORITIES, IMPACT_TIERS } from "./audit-schema.mjs";
+import { AUDIT_STATUSES, AUDIT_TIERS, compareFindingsForDisplay, FINDING_LABELS, FINDING_PRIORITIES, IMPACT_TIERS } from "./audit-schema.mjs";
 import { DISPOSITIONS, RISK_TIERS, sortAndCountPlanCases } from "./plan-schema.mjs";
 import { EDGE_ACTION } from "./schema.mjs";
 
 /** @import { CasePriority } from "./schema.mjs" */
-/** @import { AuditStatus, FindingPrefix, FindingPriority, ImpactSummary, ImpactTier, PendingSettlementItem } from "./audit-schema.mjs" */
+/** @import { AuditCodeStatus, AuditStatus, AuditTier, FindingPrefix, FindingPriority, ImpactSummary, ImpactTier, PendingSettlementItem } from "./audit-schema.mjs" */
 /** @import { Disposition, InclusionSource, PlanCounts, RiskTier, BaselineMode } from "./plan-schema.mjs" */
 
 /**
@@ -67,6 +67,10 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   status: AuditStatus,
  *   head_sha: string | null,
  *   ticket_updated_at?: string | null,
+ *   code_status?: AuditCodeStatus | null,
+ *   source_commits?: readonly string[],
+ *   tiers_audited?: readonly AuditTier[],
+ *   source_statuses?: readonly string[],
  *   features_touched: readonly string[],
  *   rules_touched: readonly string[],
  *   code_touched: readonly string[],
@@ -133,7 +137,8 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   file_overlaps?: readonly { path: string, tasks: readonly string[] }[],
  *   unaudited_files?: readonly string[],
  *   unaudited_rules?: readonly { id: string, change_class: string, feature: string, title?: string }[],
- *   task_staleness?: readonly { task_id: string, status: string, drifted_files?: readonly string[] }[],
+ *   task_staleness?: readonly { task_id: string, status: string, drifted_files?: readonly string[], unavailable_repos?: readonly string[], repo_staleness?: readonly { slug: string, status: string, drifted_files?: readonly string[] }[] }[],
+ *   dismissed_impact_cases?: readonly { id: string, feature: string, path: string, trigger_rules: readonly string[], reason: string }[],
  *   warnings?: readonly (string | { code: string, [k: string]: unknown })[],
  * }} PlanViewModel
  */
@@ -240,6 +245,11 @@ import { EDGE_ACTION } from "./schema.mjs";
  * @typedef {{
  *   task_id: string,
  *   status: string,
+ *   tiers_audited?: readonly AuditTier[],
+ *   code_status?: AuditCodeStatus | null,
+ *   source_commits_count?: number,
+ *   stale_rules?: boolean,
+ *   legacy_same_repo_audit?: boolean,
  *   open_risks?: { total?: number, C?: number, G?: number, W?: number, Q?: number },
  *   pending_settlements?: number,
  *   path?: string,
@@ -267,6 +277,10 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   failed?: number,
  *   blocked?: number,
  *   passed?: number,
+ *   incomplete?: number,
+ *   skipped?: number,
+ *   flaky?: number,
+ *   total?: number,
  *   path?: string,
  * }} NextViewExecution
  */
@@ -288,6 +302,9 @@ import { EDGE_ACTION } from "./schema.mjs";
  * @typedef {{
  *   uncovered_rules?: readonly (string | NextViewUncoveredRule)[],
  *   open_audits?: readonly NextViewOpenAudit[],
+ *   pending_code_audits?: readonly NextViewOpenAudit[],
+ *   stale_rule_audits?: readonly NextViewOpenAudit[],
+ *   notices?: readonly string[],
  *   open_plans?: readonly NextViewOpenPlan[],
  *   latest_executions?: readonly NextViewExecution[],
  *   unpublished_bugs?: readonly NextViewBug[],
@@ -667,6 +684,11 @@ export function renderAuditHtml(preScrubbedModel, meta) {
   const rules = sortedStrings(preScrubbedModel.rules_touched);
   const codeTouched = sortedStrings(preScrubbedModel.code_touched);
   const digests = sortedStrings(preScrubbedModel.input_digests);
+  const codeStatus = preScrubbedModel.code_status ?? null;
+  const sourceCommits = sortedStrings(preScrubbedModel.source_commits);
+  const sourceStatuses = sortedStrings(preScrubbedModel.source_statuses);
+  const tierSet = new Set(preScrubbedModel.tiers_audited ?? []);
+  const tiersAudited = AUDIT_TIERS.filter((tier) => tierSet.has(tier));
   const observedFacts = [...(preScrubbedModel.observed_facts ?? [])];
   const decisions = [...(preScrubbedModel.decisions ?? [])];
   const risks = preScrubbedModel.open_risks ?? { total: 0, C: 0, G: 0, W: 0, Q: 0 };
@@ -698,6 +720,8 @@ export function renderAuditHtml(preScrubbedModel, meta) {
     "<table><tbody>",
     `<tr><th>Task ID</th><td><code>${escapeHtml(preScrubbedModel.task_id)}</code></td></tr>`,
     `<tr><th>Audit Status</th><td><code>${escapeHtml(preScrubbedModel.status)}</code></td></tr>`,
+    `<tr><th>Code Status</th><td><code>${escapeHtml(codeStatus ?? "none")}</code></td></tr>`,
+    `<tr><th>Tiers Audited</th><td>${tiersAudited.length > 0 ? tiersAudited.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ") : "<code>none</code>"}</td></tr>`,
     ...(preScrubbedModel.path ? [`<tr><th>Audit Path</th><td><code>${escapeHtml(preScrubbedModel.path)}</code></td></tr>`] : []),
     ...(releaseId ? [`<tr><th>Archive Release</th><td><code>${escapeHtml(releaseId)}</code></td></tr>`] : []),
     `<tr><th>Audit Head SHA</th><td><code>${escapeHtml(preScrubbedModel.head_sha ?? "none")}</code></td></tr>`,
@@ -773,6 +797,10 @@ export function renderAuditHtml(preScrubbedModel, meta) {
   }).join("\n");
 
   const scopeHtml = [
+    "<h3>Source Commits</h3>",
+    renderListOrEmpty(sourceCommits, "None.", { code: true }),
+    "<h3>Source Statuses</h3>",
+    renderListOrEmpty(sourceStatuses, "None.", { code: true }),
     "<h3>Features Touched</h3>",
     renderListOrEmpty(features, "None.", { code: true }),
     "<h3>Rules Touched</h3>",
@@ -1027,11 +1055,34 @@ export function renderPlanHtml(preScrubbedModel, meta) {
 
   const stalenessHtml = staleness.length === 0
     ? '<p class="muted">None.</p>'
-    : `<table><thead><tr><th>Task</th><th>Status</th><th>Drifted Files</th></tr></thead><tbody>\n${staleness.map((s) => `<tr><td><code>${escapeHtml(s.task_id)}</code></td><td><code>${escapeHtml(s.status)}</code></td><td>${sortedStrings(s.drifted_files).length ? sortedStrings(s.drifted_files).map((f) => `<code>${escapeHtml(f)}</code>`).join(", ") : '<span class="muted">none</span>'}</td></tr>`).join("\n")}\n</tbody></table>`;
+    : `<table><thead><tr><th>Task</th><th>Status</th><th>Drifted Files</th><th>Repo Breakdown</th></tr></thead><tbody>\n${staleness.map((s) => {
+      /** @type {string[]} */
+      const breakdownParts = [];
+      const repoList = [...(s.repo_staleness ?? [])].sort((a, b) => byCodeUnit(a.slug, b.slug));
+      for (const rs of repoList) {
+        const rsDrifted = sortedStrings(rs.drifted_files);
+        breakdownParts.push(
+          `<code>${escapeHtml(rs.slug)}</code>: <code>${escapeHtml(rs.status)}</code>${rsDrifted.length ? ` (${rsDrifted.map((f) => `<code>${escapeHtml(f)}</code>`).join(", ")})` : ""}`,
+        );
+      }
+      const unavailable = sortedStrings(s.unavailable_repos);
+      if (unavailable.length > 0) {
+        breakdownParts.push(`unavailable: ${unavailable.map((u) => `<code>${escapeHtml(u)}</code>`).join(", ")}`);
+      }
+      const breakdownCell = breakdownParts.length > 0 ? breakdownParts.join("; ") : '<span class="muted">none</span>';
+      return `<tr><td><code>${escapeHtml(s.task_id)}</code></td><td><code>${escapeHtml(s.status)}</code></td><td>${sortedStrings(s.drifted_files).length ? sortedStrings(s.drifted_files).map((f) => `<code>${escapeHtml(f)}</code>`).join(", ") : '<span class="muted">none</span>'}</td><td>${breakdownCell}</td></tr>`;
+    }).join("\n")}\n</tbody></table>`;
 
   const hintsHtml = testHints.length === 0
     ? '<p class="muted">None.</p>'
     : `<table><thead><tr><th>Task</th><th>Finding</th><th>Finding Priority</th><th>Features</th><th>Hint</th></tr></thead><tbody>\n${testHints.map((h) => `<tr><td><code>${escapeHtml(h.task_id)}</code></td><td><code>${escapeHtml(h.finding_id)}</code></td><td>${formatFindingPriorityBadge(h.finding_priority)}</td><td>${sortedStrings(h.features).map((f) => `<code>${escapeHtml(f)}</code>`).join(", ")}</td><td>${escapeHtml(h.text)}</td></tr>`).join("\n")}\n</tbody></table>`;
+
+  const dismissedImpactCases = [...(preScrubbedModel.dismissed_impact_cases ?? [])].sort((a, b) =>
+    a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+  );
+  const dismissedImpactHtml = dismissedImpactCases.length === 0
+    ? ""
+    : `<table><thead><tr><th>Case</th><th>Feature</th><th>Path</th><th>Trigger Rules</th><th>Reason</th></tr></thead><tbody>\n${dismissedImpactCases.map((d) => `<tr><td><code>${escapeHtml(d.id)}</code></td><td><code>${escapeHtml(d.feature)}</code></td><td><code>${escapeHtml(d.path)}</code></td><td>${sortedStrings(d.trigger_rules).map((r) => `<code>${escapeHtml(r)}</code>`).join(", ")}</td><td>${escapeHtml(d.reason)}</td></tr>`).join("\n")}\n</tbody></table>`;
 
   const auditFindingsHtml = auditFindings.length === 0
     ? ""
@@ -1048,6 +1099,9 @@ export function renderPlanHtml(preScrubbedModel, meta) {
     renderSection(`Manual Required (${manualCases.length})`, renderPlanCasesTable(manualCases), true),
     renderSection(`Automated Conditional (${autoCases.length})`, renderPlanCasesTable(autoCases), true),
     renderSection(`Verified Skip (${skipCases.length})`, renderPlanCasesTable(skipCases), true),
+    ...(dismissedImpactCases.length > 0
+      ? [renderSection(`Dismissed Impact Cases (${dismissedImpactCases.length})`, dismissedImpactHtml, false)]
+      : []),
     renderSection(`Uncovered Affected Rules (${uncoveredRules.length})`, uncoveredHtml, true),
     renderSection(`Unscoped Feature Risks (${unscopedRisks.length})`, unscopedHtml, true),
     renderSection(`File Overlaps (Advisory) (${fileOverlaps.length})`, overlapsHtml, false),
@@ -1378,6 +1432,59 @@ export function renderShowHtml(preScrubbedModel, meta) {
 }
 
 /**
+ * Maps an audit `code_status` value to a CSS badge class.
+ * @param {AuditCodeStatus | null | undefined} codeStatus
+ * @returns {string}
+ */
+function codeStatusBadgeClass(codeStatus) {
+  if (codeStatus === "audited") return "badge-clean";
+  if (codeStatus === "partial" || codeStatus === "pending") return "badge-p1";
+  if (codeStatus === "unconfigured" || codeStatus === "not_applicable") return "badge-p3";
+  return "";
+}
+
+/**
+ * Formats an audit `code_status` badge or muted `none` placeholder.
+ * @param {AuditCodeStatus | null | undefined} codeStatus
+ * @returns {string}
+ */
+function formatCodeStatusBadge(codeStatus) {
+  if (codeStatus === null || codeStatus === undefined) {
+    return '<span class="muted">none</span>';
+  }
+  return `<span class="badge ${codeStatusBadgeClass(codeStatus)}">${escapeHtml(codeStatus)}</span>`;
+}
+
+/**
+ * Formats `tiers_audited` in canonical tier order (`prompt`, `spec`, `code`, `probe`).
+ * @param {readonly string[] | undefined} tiers
+ * @returns {string}
+ */
+function formatTiersAuditedCell(tiers) {
+  const unique = [...new Set(tiers ?? [])];
+  if (unique.length === 0) return '<span class="muted">none</span>';
+  /** @type {ReadonlySet<string>} */
+  const knownSet = new Set(AUDIT_TIERS);
+  const ordered = [
+    ...AUDIT_TIERS.filter((tier) => unique.includes(tier)),
+    ...unique.filter((tier) => !knownSet.has(tier)).sort(byCodeUnit),
+  ];
+  return ordered.map((tier) => `<code>${escapeHtml(tier)}</code>`).join(", ");
+}
+
+/**
+ * Formats a `next summary` notice string for HTML warning output.
+ * @param {string} notice
+ * @returns {string}
+ */
+function formatNextNoticeHtml(notice) {
+  if (notice === "legacy_same_repo_audit_detected") {
+    return `<code>${escapeHtml(notice)}</code> — Legacy single-repo audit metadata detected with no <code>source_repos</code> configured in <code>.qa/project.md</code> (opt in with <code>same_repo: true</code> or configure decoupled <code>source_repos</code>).`;
+  }
+  return `<code>${escapeHtml(notice)}</code>`;
+}
+
+/**
  * Renders a zero-JS, strict-CSP HTML view for `/qa-next` ecosystem status.
  * Callers must pass pre-scrubbed model and metadata strings (`scrubText` before calling).
  * @param {NextViewModel} preScrubbedModel
@@ -1391,13 +1498,22 @@ export function renderNextHtml(preScrubbedModel, meta) {
     return byCodeUnit(idA, idB);
   });
   const openAudits = [...(preScrubbedModel.open_audits ?? [])].sort((a, b) => byCodeUnit(a.task_id, b.task_id));
+  const pendingCodeAudits = [...(preScrubbedModel.pending_code_audits ?? openAudits.filter((a) => a.code_status === "pending"))]
+    .sort((a, b) => byCodeUnit(a.task_id, b.task_id));
+  const staleRuleAudits = [...(preScrubbedModel.stale_rule_audits ?? openAudits.filter((a) => a.stale_rules === true))]
+    .sort((a, b) => byCodeUnit(a.task_id, b.task_id));
+  const rawNotices = [...(preScrubbedModel.notices ?? [])];
+  if (!rawNotices.includes("legacy_same_repo_audit_detected") && openAudits.some((a) => a.legacy_same_repo_audit === true)) {
+    rawNotices.push("legacy_same_repo_audit_detected");
+  }
+  const notices = [...new Set(rawNotices)].sort(byCodeUnit);
   const openPlans = [...(preScrubbedModel.open_plans ?? [])].sort((a, b) => byCodeUnit(a.release_id, b.release_id));
   const latestExecutions = [...(preScrubbedModel.latest_executions ?? [])].sort((a, b) => byCodeUnit(a.run_id, b.run_id));
   const unpublishedBugs = [...(preScrubbedModel.unpublished_bugs ?? [])].sort((a, b) => byCodeUnit(a.id, b.id));
   const unautomatedCases = preScrubbedModel.unautomated_cases ?? 0;
   const unclassifiedCases = preScrubbedModel.unclassified_cases ?? preScrubbedModel.by_priority?.unclassified ?? 0;
 
-  const actionItems = uncoveredRules.length + openAudits.length + openPlans.length + unpublishedBugs.length;
+  const actionItems = uncoveredRules.length + openAudits.length + openPlans.length + unpublishedBugs.length + notices.length;
   const statusLabel = actionItems > 0 ? "actionable" : "clear";
   const statusClass = actionItems > 0 ? "badge-p1" : "badge-clean";
   const banner = renderProvenanceBanner("QA Next Steps", statusLabel, statusClass, { ...meta, archived: false });
@@ -1406,6 +1522,8 @@ export function renderNextHtml(preScrubbedModel, meta) {
     '<section class="summary-grid" aria-label="Next Steps Summary">',
     `  <div class="stat"><div class="stat-label">Uncovered Rules</div><div class="stat-value">${escapeHtml(uncoveredRules.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Open Audits</div><div class="stat-value">${escapeHtml(openAudits.length)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Pending Code Audits</div><div class="stat-value">${escapeHtml(pendingCodeAudits.length)}</div></div>`,
+    `  <div class="stat"><div class="stat-label">Stale Rule Audits</div><div class="stat-value">${escapeHtml(staleRuleAudits.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Open Plans</div><div class="stat-value">${escapeHtml(openPlans.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Latest Executions</div><div class="stat-value">${escapeHtml(latestExecutions.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Unpublished Bugs</div><div class="stat-value">${escapeHtml(unpublishedBugs.length)}</div></div>`,
@@ -1414,25 +1532,80 @@ export function renderNextHtml(preScrubbedModel, meta) {
     "</section>",
   ].join("\n");
 
+  const noticesHtml = notices.length === 0
+    ? ""
+    : [
+      '<div class="warning-box">',
+      "  <div><strong>Notices:</strong></div>",
+      `  <ul>\n${notices.map((n) => `<li>${formatNextNoticeHtml(n)}</li>`).join("\n")}\n  </ul>`,
+      "</div>",
+    ].join("\n");
+
   const uncoveredHtml = uncoveredRules.length === 0
     ? '<p class="muted">None.</p>'
     : `<ul>\n${uncoveredRules.map((r) => (typeof r === "string"
       ? `<li><code>${escapeHtml(r)}</code></li>`
       : `<li><code>${escapeHtml(r.id)}</code>${r.feature ? ` (<code>${escapeHtml(r.feature)}</code>)` : ""}${r.title ? `: ${escapeHtml(r.title)}` : ""}</li>`)).join("\n")}\n</ul>`;
 
+  const pendingCodeHtml = pendingCodeAudits.length === 0
+    ? '<p class="muted">None.</p>'
+    : [
+      "<table>",
+      "<thead><tr><th>Task ID</th><th>Status</th><th>Tiers Audited</th><th>Path</th></tr></thead>",
+      "<tbody>",
+      ...pendingCodeAudits.map((a) => [
+        "<tr>",
+        `  <td><code>${escapeHtml(a.task_id)}</code></td>`,
+        `  <td><span class="badge ${auditStatusBadgeClass(a.status)}">${escapeHtml(a.status)}</span></td>`,
+        `  <td>${formatTiersAuditedCell(a.tiers_audited)}</td>`,
+        `  <td>${a.path ? `<code>${escapeHtml(a.path)}</code>` : '<span class="muted">none</span>'}</td>`,
+        "</tr>",
+      ].join("\n")),
+      "</tbody>",
+      "</table>",
+    ].join("\n");
+
+  const staleRulesHtml = staleRuleAudits.length === 0
+    ? '<p class="muted">None.</p>'
+    : [
+      "<table>",
+      "<thead><tr><th>Task ID</th><th>Status</th><th>Code Status</th><th>Path</th></tr></thead>",
+      "<tbody>",
+      ...staleRuleAudits.map((a) => [
+        "<tr>",
+        `  <td><code>${escapeHtml(a.task_id)}</code></td>`,
+        `  <td><span class="badge ${auditStatusBadgeClass(a.status)}">${escapeHtml(a.status)}</span></td>`,
+        `  <td>${formatCodeStatusBadge(a.code_status)}</td>`,
+        `  <td>${a.path ? `<code>${escapeHtml(a.path)}</code>` : '<span class="muted">none</span>'}</td>`,
+        "</tr>",
+      ].join("\n")),
+      "</tbody>",
+      "</table>",
+    ].join("\n");
+
   const auditsHtml = openAudits.length === 0
     ? '<p class="muted">None.</p>'
     : [
       "<table>",
-      "<thead><tr><th>Task ID</th><th>Status</th><th>Open Risks</th><th>Pending Settlements</th><th>Path</th></tr></thead>",
+      "<thead><tr><th>Task ID</th><th>Status</th><th>Code Status</th><th>Tiers Audited</th><th>Source Commits</th><th>Stale Rules</th><th>Open Risks</th><th>Pending Settlements</th><th>Path</th></tr></thead>",
       "<tbody>",
       ...openAudits.map((a) => {
         const risks = a.open_risks ?? {};
         const riskSummary = `total=${risks.total ?? 0} (C=${risks.C ?? 0}, G=${risks.G ?? 0}, W=${risks.W ?? 0}, Q=${risks.Q ?? 0})`;
+        const taskCell = a.legacy_same_repo_audit
+          ? `<code>${escapeHtml(a.task_id)}</code> <span class="badge badge-p1">legacy-same-repo</span>`
+          : `<code>${escapeHtml(a.task_id)}</code>`;
+        const staleCell = a.stale_rules
+          ? '<span class="badge badge-p0">stale</span>'
+          : '<span class="badge badge-clean">current</span>';
         return [
           "<tr>",
-          `  <td><code>${escapeHtml(a.task_id)}</code></td>`,
+          `  <td>${taskCell}</td>`,
           `  <td><span class="badge ${auditStatusBadgeClass(a.status)}">${escapeHtml(a.status)}</span></td>`,
+          `  <td>${formatCodeStatusBadge(a.code_status)}</td>`,
+          `  <td>${formatTiersAuditedCell(a.tiers_audited)}</td>`,
+          `  <td>${escapeHtml(a.source_commits_count ?? 0)}</td>`,
+          `  <td>${staleCell}</td>`,
           `  <td><code>${escapeHtml(riskSummary)}</code></td>`,
           `  <td>${escapeHtml(a.pending_settlements ?? 0)}</td>`,
           `  <td>${a.path ? `<code>${escapeHtml(a.path)}</code>` : '<span class="muted">none</span>'}</td>`,
@@ -1468,7 +1641,7 @@ export function renderNextHtml(preScrubbedModel, meta) {
       "<thead><tr><th>Run ID</th><th>Target / Mode</th><th>Finished At</th><th>Dirty</th><th>Results</th><th>Path</th></tr></thead>",
       "<tbody>",
       ...latestExecutions.map((e) => {
-        const results = `passed=${e.passed ?? 0}, failed=${e.failed ?? 0}, blocked=${e.blocked ?? 0}`;
+        const results = `passed=${e.passed ?? 0}, failed=${e.failed ?? 0}, blocked=${e.blocked ?? 0}, incomplete=${e.incomplete ?? 0}, skipped=${e.skipped ?? 0}, flaky=${e.flaky ?? 0}, total=${e.total ?? 0}`;
         const dirtyBadge = e.dirty ? '<span class="badge badge-dirty">dirty</span>' : '<span class="badge badge-clean">clean</span>';
         return [
           "<tr>",
@@ -1508,12 +1681,19 @@ export function renderNextHtml(preScrubbedModel, meta) {
   const sections = [
     banner,
     stats,
+    noticesHtml,
     renderSection(`Uncovered Rules (${uncoveredRules.length})`, uncoveredHtml, true),
+    ...(pendingCodeAudits.length > 0
+      ? [renderSection(`Pending Code Audits (Shift-Left) (${pendingCodeAudits.length})`, pendingCodeHtml, true)]
+      : []),
+    ...(staleRuleAudits.length > 0
+      ? [renderSection(`Rule-Drift Audits (${staleRuleAudits.length})`, staleRulesHtml, true)]
+      : []),
     renderSection(`Open Audits (${openAudits.length})`, auditsHtml, true),
     renderSection(`Open Release Plans (${openPlans.length})`, plansHtml, true),
     renderSection(`Latest Executions (${latestExecutions.length})`, executionsHtml, true),
     renderSection(`Unpublished Bug Drafts (${unpublishedBugs.length})`, bugsHtml, true),
-  ].join("\n");
+  ].filter(Boolean).join("\n");
 
   return wrapDocument("QA Next Steps", sections);
 }

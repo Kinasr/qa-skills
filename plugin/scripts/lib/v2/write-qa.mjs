@@ -3,7 +3,7 @@
 // Validates `.qa/`-relative paths (`features/<feature>/{rules,<scenario>}.md`, `project.md`, `project.local.md`, `access.md`,
 // `access.local.md`, `auth.example`, `conventions.md`, `audits/<TASK-ID>.md`, `plans/<release-id>.md`,
 // `audits/archive/<release-id>/plan.md`, `audits/archive/<release-id>/<TASK-ID>.md`,
-// `executions/<run-id>.md`, `bugs/<bg_8>.md`, `tracker/<feature>.json`), enforces
+// `executions/<run-id>.md`, `bugs/<bg_8>.md`, `tracker/<feature>.json`, `tracker/published/<kind>-<id>.json`), enforces
 // archive/execution/published-bug immutability and centralized secret scanning, supports absent-`.qa/` bootstrap when writing `project.md`,
 // checks `schema_version` (`9..10` read window, `10` for priority writes), refuses legacy `features/<feature>.md`, mis-cased `Rules.md` and
 // case-colliding feature folders or files, and commits atomically via `changeset.mjs:writeAll`. Zero dependency
@@ -29,12 +29,20 @@ import { isBugPath } from "./bug-schema.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { isExecutionPath } from "./execution-schema.mjs";
 import { hasCaseInsensitiveMatch } from "./id-rules.mjs";
+import { isImpactVerdictsPath, parseImpactVerdicts, renderImpactVerdicts } from "./impact-verdicts.mjs";
 import { parseFile } from "./parse.mjs";
 import { parsePlan } from "./plan-parse.mjs";
 import { isArchivePath, isArchivedPlanPath, isOpenPlanPath } from "./plan-schema.mjs";
 import { LINT_CODES, featurePathRefusal, inGraph, toPosix } from "./schema.mjs";
 import { byCodeUnit } from "./graph.mjs";
-import { checkAutomationKeys, overlayTargets, parseLocalProject, readProject, requireWriteSchemaVersion } from "./schema-guard.mjs";
+import { checkAutomationKeys, overlaySourceRepos, overlayTargets, parseLocalProject, readProject, requireWriteSchemaVersion, validateAutomationFrontmatter } from "./schema-guard.mjs";
+import {
+  isPublishedLedgerPath,
+  parsePublishedLedger,
+  parseTrackerCapabilities,
+  publishedLedgerPartsFromPath,
+  renderPublishedLedger,
+} from "./tracker-publish-schema.mjs";
 import {
   isTrackerPath,
   parseTrackerSidecar,
@@ -50,7 +58,7 @@ import {
 export { ACCESS_VIA, checkAccessCoherence, scanTextForSecrets, validateAccessDocument };
 
 /**
- * @typedef {"graph" | "active_audit" | "active_plan" | "archived_plan" | "archived_audit" | "project" | "project_local" | "access" | "access_local" | "auth_example" | "conventions" | "execution" | "bug" | "tracker"} QaWriteKind
+ * @typedef {"graph" | "active_audit" | "active_plan" | "archived_plan" | "archived_audit" | "project" | "project_local" | "access" | "access_local" | "auth_example" | "conventions" | "execution" | "bug" | "tracker" | "tracker_published" | "impact_verdicts"} QaWriteKind
  */
 /** @typedef {"graph" | "active_audit" | "active_plan" | "bug"} QaDeleteKind */
 /** @typedef {"archive_exists" | "execution_exists"} QaExistsCode */
@@ -259,6 +267,18 @@ export function writeQaV2({ root, writes, deletes = [] }) {
         const renderedTracker = renderTrackerSidecar(parsedTracker.doc);
         if (renderedTracker.ok) w.content = renderedTracker.text;
       }
+    } else if (w.kind === "tracker_published") {
+      const parsedLedger = parsePublishedLedger(w.content);
+      if (parsedLedger.ok) {
+        const renderedLedger = renderPublishedLedger(parsedLedger.doc);
+        if (renderedLedger.ok) w.content = renderedLedger.text;
+      }
+    } else if (w.kind === "impact_verdicts") {
+      const parsedVerdicts = parseImpactVerdicts(w.content);
+      if (parsedVerdicts.ok) {
+        const renderedVerdicts = renderImpactVerdicts(parsedVerdicts.doc);
+        if (renderedVerdicts.ok) w.content = renderedVerdicts.text;
+      }
     }
   }
 
@@ -381,7 +401,7 @@ function validateWritePath(root, rawPath, seenWrites, seenDeletes, seenArchiveRe
     return {
       refusal: makeRefusal(
         "path_not_allowed",
-        `Path \`${relPath}\` is not allowed; only \`.qa/\`-relative \`project.md\`, \`project.local.md\`, \`access.md\`, \`access.local.md\`, \`auth.example\`, \`conventions.md\`, \`features/\`, \`audits/<TASK-ID>.md\`, \`plans/<release-id>.md\`, \`audits/archive/<release-id>/{plan,<TASK-ID>}.md\`, \`executions/<run-id>.md\`, \`bugs/<bg_8>.md\`, and \`tracker/<feature>.json\` paths are permitted.`,
+        `Path \`${relPath}\` is not allowed; only \`.qa/\`-relative \`project.md\`, \`project.local.md\`, \`access.md\`, \`access.local.md\`, \`auth.example\`, \`conventions.md\`, \`features/\`, \`audits/<TASK-ID>.md\`, \`plans/<release-id>.md\`, \`audits/archive/<release-id>/{plan,<TASK-ID>}.md\`, \`executions/<run-id>.md\`, \`bugs/<bg_8>.md\`, \`tracker/<feature>.json\`, and \`tracker/published/<kind>-<id>.json\` paths are permitted.`,
         { path: relPath },
       ),
     };
@@ -514,6 +534,8 @@ function classifyWritePath(relPath) {
   if (isExecutionPath(relPath)) return "execution";
   if (isBugPath(relPath)) return "bug";
   if (isTrackerPath(relPath)) return "tracker";
+  if (isPublishedLedgerPath(relPath)) return "tracker_published";
+  if (isImpactVerdictsPath(relPath)) return "impact_verdicts";
   return null;
 }
 
@@ -586,6 +608,16 @@ function validateProjectWrite(relPath, content, knownSecrets) {
     const fm = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
     const yamlSecret = scanTextForSecrets(relPath, "", knownSecrets, fm.data);
     if (yamlSecret !== null) return { refusal: yamlSecret };
+    if (fm.data.tracker !== undefined) {
+      const capRes = parseTrackerCapabilities(fm.data.tracker);
+      if (!capRes.ok) {
+        return { refusal: { ...capRes.refusal, path: relPath } };
+      }
+    }
+    const automationRefusal = validateAutomationFrontmatter(fm.data);
+    if (automationRefusal !== null) {
+      return { refusal: { ...automationRefusal, path: relPath } };
+    }
   }
 
   if (read.project.invalidTargets.length > 0) {
@@ -598,12 +630,27 @@ function validateProjectWrite(relPath, content, knownSecrets) {
     };
   }
 
+  if (read.project.invalidSourceRepos.length > 0) {
+    const first = read.project.invalidSourceRepos[0];
+    return {
+      refusal: makeRefusal(
+        first.code,
+        first.reason,
+        {
+          path: relPath,
+          key: first.key,
+          invalid_source_repos: read.project.invalidSourceRepos,
+        },
+      ),
+    };
+  }
+
   return { project: read.project };
 }
 
 /**
- * Validates staged `.qa/project.local.md` content for secrets, allowed keys (`targets` only),
- * valid Target URLs, and shared Target slug membership against `sharedProject`.
+ * Validates staged `.qa/project.local.md` content for secrets, allowed keys (`targets` and/or
+ * `source_repos`), valid Target URLs, and shared Target / source_repos membership against `sharedProject`.
  * @param {string} relPath
  * @param {string} content
  * @param {Project} sharedProject
@@ -627,9 +674,13 @@ function validateProjectLocalWrite(relPath, content, sharedProject, knownSecrets
     if (yamlSecret !== null) return yamlSecret;
   }
 
-  const merged = overlayTargets(sharedProject, parsed.targets);
-  if ("refusal" in merged) {
-    return { ...merged.refusal, path: relPath };
+  const mergedTargets = overlayTargets(sharedProject, parsed.targets);
+  if ("refusal" in mergedTargets) {
+    return { ...mergedTargets.refusal, path: relPath };
+  }
+  const mergedRepos = overlaySourceRepos(mergedTargets.project, parsed.source_repos);
+  if ("refusal" in mergedRepos) {
+    return { ...mergedRepos.refusal, path: relPath };
   }
   return null;
 }
@@ -811,6 +862,47 @@ function validateWriteContent(relPath, content, kind, project, knownSecrets) {
       );
     }
     const rendered = renderTrackerSidecar(parsed.doc);
+    if (!rendered.ok) {
+      return { ...rendered.refusal, path: relPath };
+    }
+    return null;
+  }
+
+  if (kind === "tracker_published") {
+    const textSecret = scanTextForSecrets(relPath, content, knownSecrets);
+    if (textSecret !== null) return textSecret;
+    const parsed = parsePublishedLedger(content);
+    if (!parsed.ok) {
+      return { ...parsed.refusal, path: relPath };
+    }
+    const expected = publishedLedgerPartsFromPath(relPath);
+    if (expected === null || parsed.doc.artifact_kind !== expected.kind || parsed.doc.artifact_id !== expected.id) {
+      return makeRefusal(
+        "tracker_invalid",
+        `Published ledger \`artifact_kind\`/\`artifact_id\` (\`${parsed.doc.artifact_kind}\`/\`${parsed.doc.artifact_id}\`) must match filename \`${relPath}\`.`,
+        {
+          path: relPath,
+          field: parsed.doc.artifact_kind !== expected?.kind ? "artifact_kind" : "artifact_id",
+          expected: expected ? `${expected.kind}-${expected.id}` : relPath,
+          actual: `${parsed.doc.artifact_kind}-${parsed.doc.artifact_id}`,
+        },
+      );
+    }
+    const rendered = renderPublishedLedger(parsed.doc);
+    if (!rendered.ok) {
+      return { ...rendered.refusal, path: relPath };
+    }
+    return null;
+  }
+
+  if (kind === "impact_verdicts") {
+    const textSecret = scanTextForSecrets(relPath, content, knownSecrets);
+    if (textSecret !== null) return textSecret;
+    const parsed = parseImpactVerdicts(content);
+    if (!parsed.ok) {
+      return { ...parsed.refusal, path: relPath };
+    }
+    const rendered = renderImpactVerdicts(parsed.doc);
     if (!rendered.ok) {
       return { ...rendered.refusal, path: relPath };
     }

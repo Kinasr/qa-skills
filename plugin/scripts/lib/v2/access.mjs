@@ -22,9 +22,10 @@ import {
 import { shownKey } from "../credentials.mjs";
 import { isMap } from "../dialect.mjs";
 import { runGit } from "../git.mjs";
-import { repositoryOf } from "../git-tree-raw.mjs";
+import { inspectRepository, repositoryOf, scrubGitStderr } from "../git-tree-raw.mjs";
 import { appendIgnoreLine } from "../gitignore-line.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
+import { resolvesInside } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { resolveRepoQaPrefix } from "./init.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
@@ -99,6 +100,7 @@ export const ACCESS_REFUSAL_CODES = Object.freeze([
  * Git and `.gitignore` dependencies for `accessMode`.
  * @typedef {{
  *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
+ *   inspectRepository?: typeof inspectRepository,
  *   isGitRepoDir: (dir: string) => boolean,
  *   runGit: (dir: string, args: readonly string[]) => { status: number | null, stdout: string, stderr: string },
  *   appendIgnoreLine: (top: string, line: string) => { added: boolean },
@@ -145,6 +147,7 @@ export const ACCESS_DEFAULT_DEPS = {
   },
   git: {
     repositoryOf,
+    inspectRepository,
     isGitRepoDir,
     runGit,
     appendIgnoreLine,
@@ -277,21 +280,66 @@ function resolveTarget(ctx) {
 }
 
 /**
+ * Inspects whether `repoDir` sits inside a git repository while preserving custom `isGitRepoDir`
+ * test stubs and capturing git stderr when available.
+ * @param {AccessDeps} deps
+ * @param {string} repoDir
+ * @returns {{ ok: true } | { ok: false, reason: string | null }}
+ */
+function checkGitRepoDir(deps, repoDir) {
+  if (deps.git.inspectRepository && (deps.git.isGitRepoDir === isGitRepoDir || deps.git.inspectRepository !== inspectRepository)) {
+    if (!deps.fs.exists(repoDir)) return { ok: false, reason: "repository directory does not exist" };
+    const inspected = deps.git.inspectRepository(repoDir);
+    return inspected.ok ? { ok: true } : { ok: false, reason: scrubGitStderr(inspected.reason) };
+  }
+  return deps.git.isGitRepoDir(repoDir) ? { ok: true } : { ok: false, reason: null };
+}
+
+/**
+ * Walks `startDir` and its ancestors for a `.git` file or directory so package-scoped `.qa/`
+ * checkouts detect enclosing linked worktrees or repositories without live `git`.
+ * @param {(path: string) => boolean} existsFn
+ * @param {string} startDir
+ * @returns {boolean}
+ */
+function hasDotGitInAncestors(existsFn, startDir) {
+  let cur = resolve(startDir);
+  while (true) {
+    if (existsFn(join(cur, ".git"))) return true;
+    const parent = dirname(cur);
+    if (parent === cur) return false;
+    cur = parent;
+  }
+}
+
+/**
  * Verifies gitignore standing for existing `.qa/auth`, `.env`, `file:` secrets, and `login_state` files.
  * Keeps `.qa/auth.example` (`auth_example_*`) strictly bound to `sharedNotes` while inspecting
- * `combinedNotes` for `.qa/auth`, `.env`, `file:`, `login_state`, and `auth_keys_missing`.
+ * `combinedNotes` for `.qa/auth`, `.env`, `file:`, `login_state`, `git_standing_unverifiable`,
+ * and `auth_keys_missing`.
  * @param {AccessDeps} deps
  * @param {string} root
  * @param {readonly ValidatedAccessNote[]} sharedNotes
  * @param {readonly ValidatedAccessNote[]} combinedNotes
  * @param {string[]} warnings
- * @returns {AccessRefusal | null}
+ * @returns {{ refusal: AccessRefusal | null, gitError: string | null }}
  */
 function checkSecretFileStanding(deps, root, sharedNotes, combinedNotes, warnings) {
   const repoDir = dirname(resolve(root));
-  const inGit = deps.git.isGitRepoDir(repoDir);
+  const repoCheck = checkGitRepoDir(deps, repoDir);
+  const inGit = repoCheck.ok;
   const sharedAuthKeys = authKeysNeeded(sharedNotes);
   const combinedAuthKeys = authKeysNeeded(combinedNotes);
+  const usesEnv = combinedNotes.some((n) =>
+    ["via", "header_via", "expired_via"].some((f) => typeof n.data[f] === "string" && /^env:[A-Z_][A-Z0-9_]*$/.test(/** @type {string} */ (n.data[f]))),
+  );
+  /** @type {string | null} */
+  let unverifiableGitError = null;
+  /** @type {readonly AuthLocation[]} */
+  let authLocations = [];
+  /** @type {readonly AuthLocation[]} */
+  let existingAuthFiles = [];
+  let hasDotGit = false;
 
   if (inGit) {
     for (const loc of deps.credentials.authFiles(root)) {
@@ -305,13 +353,16 @@ function checkSecretFileStanding(deps, root, sharedNotes, combinedNotes, warning
       const tracked = standing?.code === "credential_auth_tracked";
       if (standing !== null && (exists || tracked)) {
         return {
-          code: "auth_tracked_or_unignored",
-          file: loc.rel,
-          tracked,
-          gitignore_line: `/${loc.rel}`,
-          hint: tracked
-            ? `Git tracks \`${loc.rel}\`; run \`git rm --cached -- ${loc.rel}\` and add \`/${loc.rel}\` to \`.gitignore\`.`
-            : `Git would track \`${loc.rel}\`; add \`/${loc.rel}\` to \`.gitignore\`.`,
+          refusal: {
+            code: "auth_tracked_or_unignored",
+            file: loc.rel,
+            tracked,
+            gitignore_line: `/${loc.rel}`,
+            hint: tracked
+              ? `Git tracks \`${loc.rel}\`; run \`git rm --cached -- ${loc.rel}\` and add \`/${loc.rel}\` to \`.gitignore\`.`
+              : `Git would track \`${loc.rel}\`; add \`/${loc.rel}\` to \`.gitignore\`.`,
+          },
+          gitError: null,
         };
       }
       if (!exists && combinedAuthKeys.length > 0 && loc.checkout === "worktree" && standing !== null) {
@@ -319,17 +370,17 @@ function checkSecretFileStanding(deps, root, sharedNotes, combinedNotes, warning
       }
     }
 
-    const usesEnv = combinedNotes.some((n) =>
-      ["via", "header_via", "expired_via"].some((f) => typeof n.data[f] === "string" && /^env:[A-Z_][A-Z0-9_]*$/.test(/** @type {string} */ (n.data[f]))),
-    );
     if (usesEnv) {
       const envRefusal = deps.credentials.credentialEnvRefusal(root);
       if (envRefusal && STANDING_CODES.has(envRefusal.code)) {
         return {
-          code: "auth_tracked_or_unignored",
-          file: envRefusal.file ?? ".env",
-          gitignore_line: envRefusal.gitignore_line,
-          hint: envRefusal.message,
+          refusal: {
+            code: "auth_tracked_or_unignored",
+            file: envRefusal.file ?? ".env",
+            gitignore_line: envRefusal.gitignore_line,
+            hint: envRefusal.message,
+          },
+          gitError: null,
         };
       }
     }
@@ -362,17 +413,49 @@ function checkSecretFileStanding(deps, root, sharedNotes, combinedNotes, warning
           if (standing !== null) {
             const tracked = standing.code === "credential_auth_tracked";
             return {
-              code: "auth_tracked_or_unignored",
-              file: rel,
-              tracked,
-              gitignore_line: `/${rel}`,
-              hint: tracked
-                ? `Git tracks \`${rel}\`; run \`git rm --cached -- ${rel}\` and add \`/${rel}\` to \`.gitignore\`.`
-                : `Git would track \`${rel}\`; add \`/${rel}\` to \`.gitignore\`.`,
+              refusal: {
+                code: "auth_tracked_or_unignored",
+                file: rel,
+                tracked,
+                gitignore_line: `/${rel}`,
+                hint: tracked
+                  ? `Git tracks \`${rel}\`; run \`git rm --cached -- ${rel}\` and add \`/${rel}\` to \`.gitignore\`.`
+                  : `Git would track \`${rel}\`; add \`/${rel}\` to \`.gitignore\`.`,
+              },
+              gitError: null,
             };
           }
         }
       }
+    }
+  } else {
+    authLocations = deps.credentials.authFiles(root);
+    existingAuthFiles = authLocations.filter((loc) => deps.fs.exists(loc.file));
+    hasDotGit = hasDotGitInAncestors(deps.fs.exists, repoDir);
+    const hasEnvFile = usesEnv && deps.fs.exists(join(repoDir, ".env"));
+    const hasLocalOverlay = deps.fs.exists(join(root, "project.local.md")) || deps.fs.exists(join(root, "access.local.md"));
+    let hasReferencedSecretFile = false;
+    for (const note of combinedNotes) {
+      /** @type {string[]} */
+      const paths = [];
+      if (typeof note.data.via === "string" && note.data.via.startsWith("file:")) {
+        paths.push(note.data.via.slice("file:".length));
+      }
+      if (isMap(note.data.identifiers) && typeof note.data.identifiers.login_state === "string") {
+        paths.push(note.data.identifiers.login_state);
+      }
+      for (const rel of paths) {
+        if (!isRepoRelativePath(rel) || !resolvesInside(repoDir, rel)) continue;
+        if (deps.fs.exists(resolve(repoDir, rel))) {
+          hasReferencedSecretFile = true;
+          break;
+        }
+      }
+      if (hasReferencedSecretFile) break;
+    }
+    if (existingAuthFiles.length > 0 || hasEnvFile || hasReferencedSecretFile || hasLocalOverlay || (combinedAuthKeys.length > 0 && hasDotGit)) {
+      warnings.push("git_standing_unverifiable");
+      unverifiableGitError = repoCheck.reason || null;
     }
   }
 
@@ -397,14 +480,18 @@ function checkSecretFileStanding(deps, root, sharedNotes, combinedNotes, warning
   }
 
   if (combinedAuthKeys.length > 0) {
-    const held = deps.credentials.authKeysHeld(root);
-    const missing = combinedAuthKeys.filter((k) => !held.has(k));
-    if (missing.length > 0) {
-      warnings.push(`auth_keys_missing:${missing.join(",")}`);
+    if (inGit) {
+      const held = deps.credentials.authKeysHeld(root);
+      const missing = combinedAuthKeys.filter((k) => !held.has(k));
+      if (missing.length > 0) {
+        warnings.push(`auth_keys_missing:${missing.join(",")}`);
+      }
+    } else if (existingAuthFiles.length === 0 && !hasDotGit) {
+      warnings.push(`auth_keys_missing:${combinedAuthKeys.join(",")}`);
     }
   }
 
-  return null;
+  return { refusal: null, gitError: unverifiableGitError };
 }
 
 /**
@@ -579,8 +666,8 @@ function runCheck(deps, ctx) {
     warnings.push("no_notes_for_target");
   }
 
-  const standingProblem = checkSecretFileStanding(deps, ctx.root, sharedNotes, combinedNotes, warnings);
-  if (standingProblem !== null) return refuse(standingProblem);
+  const standingCheck = checkSecretFileStanding(deps, ctx.root, sharedNotes, combinedNotes, warnings);
+  if (standingCheck.refusal !== null) return refuse(standingCheck.refusal);
 
   const local = summarizeLocalState(ctx.root, overlay, accessSet);
 
@@ -593,6 +680,7 @@ function runCheck(deps, ctx) {
       target: targetRes.target,
       notes: summaries,
       warnings,
+      ...(standingCheck.gitError && { git_error: standingCheck.gitError }),
       local,
     },
   };

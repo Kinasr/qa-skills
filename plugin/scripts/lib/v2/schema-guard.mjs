@@ -2,7 +2,7 @@
 // The one v2 reader of `.qa/project.md` and the schema check (ADR-0077). v2 keeps v1's `---` front
 // matter, reads only `schema_version`, `automation_key_pattern` and `automation_key_mint`, and
 // ignores every other key. Pure: the caller reads the file.
-import { isMap, parseYaml } from "../dialect.mjs";
+import { LINE_BREAK, isMap, parseYaml } from "../dialect.mjs";
 import { automationKeyPattern, compileKeyPattern } from "../keys.mjs";
 import { MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION } from "./schema.mjs";
 import { diagnostic, normalizeText } from "./parse.mjs";
@@ -23,6 +23,61 @@ export const LAST_V8_RELEASE = "0.16";
  */
 
 /**
+ * Valid `source_repos` slug pattern: lowercase ASCII alphanumeric with hyphens, max 40 chars,
+ * colon-free so `<slug>:<path>` remains unambiguous.
+ * @type {RegExp}
+ */
+export const SOURCE_REPO_SLUG_RE = /^[a-z0-9][a-z0-9-]{0,39}$/;
+
+/**
+ * Reserved slugs excluded from `source_repos` so repo-qualified keys never collide with legacy
+ * digest scopes (`code:repo`, `code:committed`, `code:range:...`, `code:<slug>:external`, etc.).
+ * @type {ReadonlySet<string>}
+ */
+export const RESERVED_SOURCE_REPO_SLUGS = new Set(["qa", "default", "repo", "committed", "range", "external"]);
+
+/**
+ * Refusal codes emitted by `.qa/project.md` `source_repos` schema validation and lazy
+ * `source-repo.mjs` checkout/worktree resolution.
+ * @type {readonly string[]}
+ */
+export const SOURCE_REPO_REFUSAL_CODES = Object.freeze([
+  "source_repo_unavailable",
+  "source_repos_invalid",
+  "source_repo_local_path_forbidden",
+  "source_repo_slug_invalid",
+  "source_repo_slug_duplicate",
+  "source_repo_same_repo_duplicate",
+  "source_repo_remote_invalid",
+  "source_repo_default_branch_invalid",
+]);
+
+/** @type {ReadonlySet<string>} */
+const ALLOWED_SOURCE_REPO_KEYS = new Set(["slug", "same_repo", "remote", "default_branch"]);
+
+/** @type {ReadonlySet<string>} */
+const FORBIDDEN_LOCAL_PATH_KEYS = new Set(["path", "local_path", "root"]);
+
+/**
+ * A declared SUT source repository entry from `.qa/project.md`.
+ * @typedef {{
+ *   slug: string,
+ *   same_repo: boolean,
+ *   remote: string | null,
+ *   default_branch: string | null,
+ * }} SourceRepoDecl
+ */
+
+/**
+ * A validation failure recorded while parsing `.qa/project.md` `source_repos`.
+ * @typedef {{
+ *   key: string,
+ *   code: string,
+ *   reason: string,
+ * }} InvalidSourceRepo
+ */
+
+/**
  * What v2 reads from `project.md`. `automationKey` is `null` when `automation_key_pattern` is set
  * but does not compile; the `automates` check is then skipped.
  * @typedef {{
@@ -30,6 +85,9 @@ export const LAST_V8_RELEASE = "0.16";
  *   automationKey: RegExp | null,
  *   targets: Record<string, string>,
  *   invalidTargets: Array<{ key: string, reason: string }>,
+ *   sourceRepos: SourceRepoDecl[],
+ *   sourceRepoPaths: Record<string, string>,
+ *   invalidSourceRepos: InvalidSourceRepo[],
  *   diagnostics: Diagnostic[],
  * }} Project
  */
@@ -67,7 +125,19 @@ export function readProject(projectText) {
     diagnostics.push(diagnostic("automation_key_pattern_invalid", "project.md", 1));
   }
   const { targets, invalidTargets } = parseTargets(data.targets);
-  return { project: { version: declared, automationKey, targets, invalidTargets, diagnostics } };
+  const { sourceRepos, invalidSourceRepos } = parseSourceRepos(data.source_repos);
+  return {
+    project: {
+      version: declared,
+      automationKey,
+      targets,
+      invalidTargets,
+      sourceRepos,
+      sourceRepoPaths: {},
+      invalidSourceRepos,
+      diagnostics,
+    },
+  };
 }
 
 /**
@@ -109,6 +179,188 @@ export function parseTargets(raw) {
     targets[key] = value;
   }
   return { targets, invalidTargets };
+}
+
+/**
+ * Validates whether `value` is an acceptable shared `source_repos[].remote` identifier:
+ * an HTTPS/HTTP/SSH/git URL without embedded credentials, an SCP-style `git@host:org/repo` ref,
+ * or an `owner/repo` identifier.
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function isValidSourceRepoRemote(value) {
+  if (typeof value !== "string" || value.length === 0 || /[\s\u0000-\u001f\u007f]/.test(value)) {
+    return false;
+  }
+  if (/:\/\/[^\s/:@]+:[^\s/@]+@/.test(value) || /^[^\s/:@]+:[^\s/@]+@/.test(value)) {
+    return false;
+  }
+  if (value.includes("://")) {
+    try {
+      const parsed = new URL(value);
+      return (
+        (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "ssh:" || parsed.protocol === "git:") &&
+        Boolean(parsed.hostname) &&
+        parsed.pathname.length > 1 &&
+        parsed.password === ""
+      );
+    } catch {
+      return false;
+    }
+  }
+  if (/^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+:[^\s]+$/.test(value)) {
+    const colonIdx = value.indexOf(":");
+    const repoPath = value.slice(colonIdx + 1);
+    return repoPath.length > 0 && !repoPath.split("/").some((seg) => seg === "" || seg === "." || seg === "..");
+  }
+  return (
+    /^[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+$/.test(value) &&
+    !value.split("/").some((seg) => seg === "." || seg === "..")
+  );
+}
+
+/**
+ * Validates whether `value` is a safe single-line git branch name for `default_branch`.
+ * @param {unknown} value
+ * @returns {value is string}
+ */
+function isValidBranchName(value) {
+  if (typeof value !== "string" || value.length === 0) return false;
+  if (/[\s\u0000-\u001f\u007f]/.test(value)) return false;
+  if (value.startsWith("-") || value.startsWith("/") || value.endsWith("/") || value.endsWith(".lock")) return false;
+  if (value.includes("..") || value.includes("@{") || /[~^:?*[\\]/.test(value)) return false;
+  return true;
+}
+
+/**
+ * Parses optional `source_repos` block list of flat maps from `.qa/project.md`.
+ * @param {unknown} raw
+ * @returns {{ sourceRepos: SourceRepoDecl[], invalidSourceRepos: InvalidSourceRepo[] }}
+ */
+export function parseSourceRepos(raw) {
+  /** @type {SourceRepoDecl[]} */
+  const sourceRepos = [];
+  /** @type {InvalidSourceRepo[]} */
+  const invalidSourceRepos = [];
+  if (raw === undefined) return { sourceRepos, invalidSourceRepos };
+  if (!Array.isArray(raw)) {
+    invalidSourceRepos.push({
+      key: "source_repos",
+      code: "source_repos_invalid",
+      reason: "`source_repos` must be a YAML block list of source repository maps.",
+    });
+    return { sourceRepos, invalidSourceRepos };
+  }
+
+  /** @type {Set<string>} */
+  const seenSlugs = new Set();
+  let sameRepoSeen = false;
+
+  for (let index = 0; index < raw.length; index++) {
+    const entry = raw[index];
+    if (!isMap(entry)) {
+      invalidSourceRepos.push({
+        key: `source_repos[${index}]`,
+        code: "source_repos_invalid",
+        reason: "Each `source_repos` entry must be a flat YAML map.",
+      });
+      continue;
+    }
+
+    const rawSlug = typeof entry.slug === "string" && entry.slug ? entry.slug : `source_repos[${index}]`;
+    let entryValid = true;
+
+    for (const k of Object.keys(entry)) {
+      if (FORBIDDEN_LOCAL_PATH_KEYS.has(k)) {
+        invalidSourceRepos.push({
+          key: `${rawSlug}.${k}`,
+          code: "source_repo_local_path_forbidden",
+          reason: "Machine-local source paths belong in git-ignored `.qa/project.local.md`, not committed `.qa/project.md`.",
+        });
+        entryValid = false;
+      } else if (!ALLOWED_SOURCE_REPO_KEYS.has(k)) {
+        invalidSourceRepos.push({
+          key: `${rawSlug}.${k}`,
+          code: "source_repos_invalid",
+          reason: `Unknown key \`${k}\` in \`source_repos\` entry; allowed keys are \`slug\`, \`same_repo\`, \`remote\`, \`default_branch\`.`,
+        });
+        entryValid = false;
+      }
+    }
+
+    if (
+      typeof entry.slug !== "string" ||
+      !SOURCE_REPO_SLUG_RE.test(entry.slug) ||
+      RESERVED_SOURCE_REPO_SLUGS.has(entry.slug)
+    ) {
+      invalidSourceRepos.push({
+        key: typeof entry.slug === "string" && entry.slug ? entry.slug : `source_repos[${index}].slug`,
+        code: "source_repo_slug_invalid",
+        reason: "`slug` must match `/^[a-z0-9][a-z0-9-]{0,39}$/` and cannot be a reserved slug (`qa`, `default`, `repo`, `committed`, `range`, `external`).",
+      });
+      entryValid = false;
+    } else if (seenSlugs.has(entry.slug)) {
+      invalidSourceRepos.push({
+        key: entry.slug,
+        code: "source_repo_slug_duplicate",
+        reason: `Duplicate \`source_repos\` slug \`${entry.slug}\`.`,
+      });
+      entryValid = false;
+    } else {
+      seenSlugs.add(entry.slug);
+    }
+
+    if (entry.same_repo !== undefined) {
+      if (typeof entry.same_repo !== "boolean") {
+        invalidSourceRepos.push({
+          key: `${rawSlug}.same_repo`,
+          code: "source_repos_invalid",
+          reason: "`same_repo` must be a boolean (`true` or `false`).",
+        });
+        entryValid = false;
+      } else if (entry.same_repo === true) {
+        if (sameRepoSeen) {
+          invalidSourceRepos.push({
+            key: rawSlug,
+            code: "source_repo_same_repo_duplicate",
+            reason: "At most one `source_repos` entry may set `same_repo: true`.",
+          });
+          entryValid = false;
+        } else {
+          sameRepoSeen = true;
+        }
+      }
+    }
+
+    if (entry.remote !== undefined && !isValidSourceRepoRemote(entry.remote)) {
+      invalidSourceRepos.push({
+        key: `${rawSlug}.remote`,
+        code: "source_repo_remote_invalid",
+        reason: "`remote` must be a non-empty single-line remote URL, SCP ref (`git@host:org/repo`), or `owner/repo` identifier without whitespace or `user:pass@` credentials.",
+      });
+      entryValid = false;
+    }
+
+    if (entry.default_branch !== undefined && !isValidBranchName(entry.default_branch)) {
+      invalidSourceRepos.push({
+        key: `${rawSlug}.default_branch`,
+        code: "source_repo_default_branch_invalid",
+        reason: "`default_branch` must be a non-empty single-line git branch name without whitespace, leading `-`, `..`, or control characters.",
+      });
+      entryValid = false;
+    }
+
+    if (entryValid) {
+      sourceRepos.push({
+        slug: /** @type {string} */ (entry.slug),
+        same_repo: entry.same_repo === true,
+        remote: typeof entry.remote === "string" ? entry.remote : null,
+        default_branch: typeof entry.default_branch === "string" ? entry.default_branch : null,
+      });
+    }
+  }
+
+  return { sourceRepos, invalidSourceRepos };
 }
 
 /**
@@ -191,10 +443,10 @@ function malformed(declared, hint) {
 }
 
 /**
- * Parses `.qa/project.local.md` front matter. Accepts only `targets` (no `schema_version` or
- * other keys); an empty `targets: {}` map is valid.
+ * Parses `.qa/project.local.md` front matter. Accepts only `targets` and/or `source_repos`
+ * (at least one key present; no `schema_version` or other keys). Missing keys default to `{}`.
  * @param {string} text
- * @returns {{ targets: Record<string, unknown> } | { refusal: SchemaRefusal }}
+ * @returns {{ targets: Record<string, unknown>, source_repos: Record<string, unknown> } | { refusal: SchemaRefusal }}
  */
 export function parseLocalProject(text) {
   const lines = normalizeText(text).split("\n");
@@ -219,28 +471,51 @@ export function parseLocalProject(text) {
       },
     };
   }
-  const forbidden = Object.keys(data).filter((k) => k !== "targets");
+  const keys = Object.keys(data);
+  const forbidden = keys.filter((k) => k !== "targets" && k !== "source_repos");
   if (forbidden.length > 0) {
     return {
       refusal: {
         code: "project_local_key_forbidden",
         path: "project.local.md",
         keys: forbidden,
-        hint: `\`.qa/project.local.md\` may declare only \`targets\`; disallowed key(s): ${forbidden.join(", ")}.`,
+        hint: `\`.qa/project.local.md\` may declare only \`targets\` and/or \`source_repos\`; disallowed key(s): ${forbidden.join(", ")}.`,
       },
     };
   }
-  if (!Object.hasOwn(data, "targets") || !isMap(data.targets)) {
+  if (keys.length === 0) {
+    return {
+      refusal: {
+        code: "project_local_invalid",
+        path: "project.local.md",
+        hint: "`.qa/project.local.md` must define `targets` and/or `source_repos`.",
+      },
+    };
+  }
+  if (Object.hasOwn(data, "targets") && !isMap(data.targets)) {
     return {
       refusal: {
         code: "project_local_invalid",
         path: "project.local.md",
         field: "targets",
-        hint: "`.qa/project.local.md` must define `targets` as a map of Target slug to HTTP(S) URL.",
+        hint: "`.qa/project.local.md` `targets` must be a map of Target slug to HTTP(S) URL.",
       },
     };
   }
-  return { targets: data.targets };
+  if (Object.hasOwn(data, "source_repos") && !isMap(data.source_repos)) {
+    return {
+      refusal: {
+        code: "project_local_invalid",
+        path: "project.local.md",
+        field: "source_repos",
+        hint: "`.qa/project.local.md` `source_repos` must be a map of source repo slug to local checkout path.",
+      },
+    };
+  }
+  return {
+    targets: Object.hasOwn(data, "targets") ? /** @type {Record<string, unknown>} */ (data.targets) : {},
+    source_repos: Object.hasOwn(data, "source_repos") ? /** @type {Record<string, unknown>} */ (data.source_repos) : {},
+  };
 }
 
 /**
@@ -297,4 +572,146 @@ export function overlayTargets(sharedProject, localTargets) {
     project: { ...sharedProject, targets },
     sources,
   };
+}
+
+/**
+ * Validates `localSourceRepos` against `sharedProject.sourceRepos` and overlays machine-local
+ * checkout paths onto `sourceRepoPaths`. Refuses unknown slugs (`project_local_source_repo_unknown`),
+ * static overrides for `same_repo: true` slugs (`project_local_source_repo_same_repo_conflict`), and
+ * malformed paths (`project_local_invalid`).
+ * @param {Project} sharedProject
+ * @param {Record<string, unknown>} localSourceRepos
+ * @returns {{ project: Project, sources: Record<string, "shared-same-repo" | "local" | "unmapped"> } | { refusal: SchemaRefusal }}
+ */
+export function overlaySourceRepos(sharedProject, localSourceRepos) {
+  /** @type {Map<string, SourceRepoDecl>} */
+  const declBySlug = new Map();
+  for (const decl of sharedProject.sourceRepos) {
+    declBySlug.set(decl.slug, decl);
+  }
+  const knownSlugs = [...declBySlug.keys()];
+
+  for (const [slug, value] of Object.entries(localSourceRepos)) {
+    const decl = declBySlug.get(slug);
+    if (!decl) {
+      return {
+        refusal: {
+          code: "project_local_source_repo_unknown",
+          path: "project.local.md",
+          source_repo: slug,
+          known_source_repos: knownSlugs,
+          hint: `Local source repo \`${slug}\` in \`.qa/project.local.md\` is not a declared \`source_repos\` slug in \`.qa/project.md\` (${knownSlugs.length ? knownSlugs.join(", ") : "none"}).`,
+        },
+      };
+    }
+    if (decl.same_repo) {
+      return {
+        refusal: {
+          code: "project_local_source_repo_same_repo_conflict",
+          path: "project.local.md",
+          source_repo: slug,
+          hint: `Local path mapping for \`${slug}\` in \`.qa/project.local.md\` conflicts with \`same_repo: true\` in \`.qa/project.md\`; pass \`--source ${slug}=<path>\` at runtime for a worktree instead.`,
+        },
+      };
+    }
+    if (typeof value !== "string" || value.trim() === "" || LINE_BREAK.test(value) || /[\u0000-\u001f\u007f]/.test(value)) {
+      return {
+        refusal: {
+          code: "project_local_invalid",
+          path: "project.local.md",
+          source_repo: slug,
+          hint: `Invalid local path for source repo \`${slug}\` in \`.qa/project.local.md\`: path must be a non-empty single-line string without control characters.`,
+        },
+      };
+    }
+  }
+
+  /** @type {Record<string, string>} */
+  const sourceRepoPaths = {};
+  /** @type {Record<string, "shared-same-repo" | "local" | "unmapped">} */
+  const sources = {};
+  for (const decl of sharedProject.sourceRepos) {
+    if (decl.same_repo) {
+      sources[decl.slug] = "shared-same-repo";
+    } else if (Object.hasOwn(localSourceRepos, decl.slug)) {
+      sourceRepoPaths[decl.slug] = /** @type {string} */ (localSourceRepos[decl.slug]);
+      sources[decl.slug] = "local";
+    } else {
+      sources[decl.slug] = "unmapped";
+    }
+  }
+
+  return {
+    project: { ...sharedProject, sourceRepoPaths },
+    sources,
+  };
+}
+
+/**
+ * @param {unknown} value
+ * @returns {value is Record<string, unknown>}
+ */
+const isPlainMap = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * @param {unknown} value
+ * @returns {boolean}
+ */
+const isNonEmptyText = (value) => typeof value === "string" && value.trim().length > 0;
+
+/**
+ * Validates optional `stack`, `test_runner`, and `annotation_map` frontmatter shapes in
+ * `.qa/project.md` so scalar shorthands or malformed fields fail closed on write (`init apply`
+ * and `writeQaV2`) rather than silently disabling downstream `codegen`, `codefix`, `sync`, and `execute`.
+ * @param {Record<string, unknown>} fmData
+ * @returns {{ code: string, path: string, field: "stack" | "test_runner" | "annotation_map", hint: string } | null}
+ */
+export function validateAutomationFrontmatter(fmData) {
+  if (fmData.stack !== undefined) {
+    const s = fmData.stack;
+    const validStack = isPlainMap(s)
+      && isNonEmptyText(s.language)
+      && isNonEmptyText(s.framework)
+      && (s.root === undefined || isNonEmptyText(s.root));
+    if (!validStack) {
+      return {
+        code: "schema_malformed",
+        path: "project.md",
+        field: "stack",
+        hint: "Invalid `stack` in `project.md`: expected a map with non-empty `language` and `framework` strings (for example `stack: {language: typescript, framework: playwright, root: .}`).",
+      };
+    }
+  }
+  if (fmData.test_runner !== undefined) {
+    const r = fmData.test_runner;
+    const validRunner = isPlainMap(r)
+      && isNonEmptyText(r.tool)
+      && (r.dir === undefined || isNonEmptyText(r.dir))
+      && (r.task === undefined || isNonEmptyText(r.task))
+      && (r.launcher === undefined || (Array.isArray(r.launcher) && r.launcher.length > 0 && r.launcher.every(isNonEmptyText)))
+      && (r.args === undefined || (Array.isArray(r.args) && r.args.every((v) => typeof v === "string")))
+      && (r.target_env === undefined || (Array.isArray(r.target_env) && r.target_env.every(isNonEmptyText)));
+    if (!validRunner) {
+      return {
+        code: "schema_malformed",
+        path: "project.md",
+        field: "test_runner",
+        hint: "Invalid `test_runner` in `project.md`: expected a map with a non-empty `tool` string and array fields (`launcher`, `args`, `target_env`) where declared (for example `test_runner: {tool: playwright, dir: ., target_env: []}`).",
+      };
+    }
+  }
+  if (fmData.annotation_map !== undefined) {
+    const am = fmData.annotation_map;
+    const validAnnotationMap = isPlainMap(am)
+      && Object.values(am).every((v) => Array.isArray(v) && v.every(isNonEmptyText));
+    if (!validAnnotationMap) {
+      return {
+        code: "schema_malformed",
+        path: "project.md",
+        field: "annotation_map",
+        hint: "Invalid `annotation_map` in `project.md`: expected a map whose values are lists of non-empty carrier strings (for example `annotation_map: { automation_key: [tag] }`).",
+      };
+    }
+  }
+  return null;
 }

@@ -6,6 +6,11 @@ import { HARDENED_ID_REGEX, isValidFeatureSlug, isValidHardenedId } from "./id-r
 import { byCodeUnit } from "./graph.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { toPosix } from "./schema.mjs";
+import {
+  RESERVED_SOURCE_REPO_SLUGS,
+  SOURCE_REPO_REFUSAL_CODES,
+  SOURCE_REPO_SLUG_RE,
+} from "./schema-guard.mjs";
 
 /**
  * A refusal produced by audit schema, parsing, or engine checks.
@@ -20,6 +25,9 @@ import { toPosix } from "./schema.mjs";
 /** @typedef {"P0" | "P1" | "P2" | "P3"} FindingPriority */
 /** @typedef {"settled" | "matches"} RuleTokenKind */
 /** @typedef {"direct_change" | "cross_feature_regression" | "sanity_check"} ImpactTier */
+/** @typedef {"audited" | "partial" | "pending" | "unconfigured" | "not_applicable"} AuditCodeStatus */
+/** @typedef {"prompt" | "spec" | "code" | "probe"} AuditTier */
+/** @typedef {"audited" | "external_diff" | "pending" | "empty_diff" | "unavailable"} AuditSourceStatus */
 
 /**
  * Derived `## Impact` counts (`total_active`, per-tier active counts, and `dismissed` tombstones).
@@ -93,14 +101,40 @@ export const ALLOWED_STATUS_TOKENS = Object.freeze({
 /** @type {RegExp} */
 export const IMPLICATES_FEATURE = /^feature:[a-z0-9][a-z0-9-]*$/;
 
+/** @type {readonly AuditCodeStatus[]} */
+export const AUDIT_CODE_STATUSES = Object.freeze(["audited", "partial", "pending", "unconfigured", "not_applicable"]);
+
+/** @type {readonly AuditTier[]} */
+export const AUDIT_TIERS = Object.freeze(["prompt", "spec", "code", "probe"]);
+
+/** @type {readonly AuditSourceStatus[]} */
+export const AUDIT_SOURCE_STATUSES = Object.freeze(["audited", "external_diff", "pending", "empty_diff", "unavailable"]);
+
+/** @type {RegExp} */
+export const SOURCE_REPO_SLUG = SOURCE_REPO_SLUG_RE;
+
+const RESERVED_AUDIT_COMMIT_SLUGS = new Set(
+  [...RESERVED_SOURCE_REPO_SLUGS].filter((slug) => slug !== "default"),
+);
+
+/** @type {RegExp} */
+export const GIT_SHA40 = /^[0-9a-f]{40}$/;
+
 /** @type {readonly string[]} */
 export const REQUIRED_KEYS = Object.freeze(["task_id", "status", "head_sha", "input_digests"]);
 
 /** @type {readonly string[]} */
-export const NULLABLE_SCALAR_KEYS = Object.freeze(["ticket_updated_at"]);
+export const NULLABLE_SCALAR_KEYS = Object.freeze(["ticket_updated_at", "code_status"]);
 
 /** @type {readonly string[]} */
-export const OPTIONAL_LIST_KEYS = Object.freeze(["features_touched", "rules_touched", "code_touched"]);
+export const OPTIONAL_LIST_KEYS = Object.freeze([
+  "features_touched",
+  "rules_touched",
+  "code_touched",
+  "source_commits",
+  "tiers_audited",
+  "source_statuses",
+]);
 
 /** @type {readonly string[]} */
 export const ALL_FRONTMATTER_KEYS = Object.freeze([
@@ -139,6 +173,10 @@ export const AUDIT_REFUSAL_CODES = Object.freeze([
   "snapshot_refused",
   "archive_exists",
   "archive_immutable",
+  "audit_pending_code_cannot_settle",
+  "rules_drift_unreviewed",
+  "ambiguous_repo_path",
+  ...SOURCE_REPO_REFUSAL_CODES,
 ]);
 
 const SETTLED_PREFIX = "settled:";
@@ -269,6 +307,44 @@ export function isValidFindingPriority(value) {
  */
 export function isValidImpactTier(tier) {
   return typeof tier === "string" && /** @type {readonly string[]} */ (IMPACT_TIERS).includes(tier);
+}
+
+/**
+ * Whether `slug` is a valid audit `source_commits` / `source_statuses` / `code_touched` slug:
+ * matches `/^[a-z0-9][a-z0-9-]{0,39}$/` and rejects reserved keywords (`"qa"`, `"repo"`,
+ * `"committed"`, `"range"`, `"external"`), while allowing `"default"` for legacy fallback.
+ * @param {unknown} slug
+ * @returns {slug is string}
+ */
+export function isSourceCommitSlug(slug) {
+  return typeof slug === "string" && SOURCE_REPO_SLUG_RE.test(slug) && !RESERVED_AUDIT_COMMIT_SLUGS.has(slug);
+}
+
+/**
+ * Whether `status` is one of `audited | partial | pending | unconfigured | not_applicable`.
+ * @param {unknown} status
+ * @returns {status is AuditCodeStatus}
+ */
+export function isValidAuditCodeStatus(status) {
+  return typeof status === "string" && /** @type {readonly string[]} */ (AUDIT_CODE_STATUSES).includes(status);
+}
+
+/**
+ * Whether `tier` is one of `prompt | spec | code | probe`.
+ * @param {unknown} tier
+ * @returns {tier is AuditTier}
+ */
+export function isValidAuditTier(tier) {
+  return typeof tier === "string" && /** @type {readonly string[]} */ (AUDIT_TIERS).includes(tier);
+}
+
+/**
+ * Whether `status` is one of `audited | external_diff | pending | empty_diff | unavailable`.
+ * @param {unknown} status
+ * @returns {status is AuditSourceStatus}
+ */
+export function isValidAuditSourceStatus(status) {
+  return typeof status === "string" && /** @type {readonly string[]} */ (AUDIT_SOURCE_STATUSES).includes(status);
 }
 
 /** @type {Readonly<Record<string, number>>} */

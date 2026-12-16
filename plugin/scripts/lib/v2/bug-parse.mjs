@@ -5,19 +5,23 @@
 import { LINE_BREAK, parseYaml } from "../dialect.mjs";
 import { splitFile } from "../markdown.mjs";
 import { quote } from "../render.mjs";
+import { validateAndNormalizeSourceCommits } from "./audit-parse.mjs";
 import { byCodeUnit } from "./graph.mjs";
 import { normalizeText } from "./parse.mjs";
 import {
+  BUG_COMMIT_REPOS,
   BUG_FRONTMATTER_KEYS,
+  BUG_REQUIRED_KEYS,
   BUG_SECTIONS,
   isValidBugCaseId,
+  isValidBugCommitRepo,
   isValidBugFeature,
   isValidBugId,
   isValidBugStatus,
 } from "./bug-schema.mjs";
 
 /**
- * @import { BugDoc, BugRefusal, BugSection, BugStatus } from "./bug-schema.mjs"
+ * @import { BugCommitRepo, BugDoc, BugRefusal, BugSection, BugStatus } from "./bug-schema.mjs"
  */
 
 /**
@@ -29,6 +33,8 @@ import {
  *   case: string | null,
  *   features?: readonly string[],
  *   commit_sha: string | null,
+ *   commit_repo?: BugCommitRepo | null,
+ *   source_commits?: readonly string[],
  *   tracker_key: string | null,
  *   summary: string,
  *   steps_context?: string,
@@ -146,6 +152,18 @@ export function renderBug(doc) {
   }
   const commitSha = doc.commit_sha === null ? null : doc.commit_sha.trim();
 
+  const commitRepo = doc.commit_repo ?? null;
+  if (commitRepo !== null && !isValidBugCommitRepo(commitRepo)) {
+    return fail("bug_invalid_payload", `Bug \`commit_repo\` must be one of ${BUG_COMMIT_REPOS.join(", ")} or \`null\`.`, {
+      field: "commit_repo",
+      value: commitRepo,
+    });
+  }
+
+  const sourceCommitsRes = validateAndNormalizeSourceCommits(doc.source_commits ?? [], undefined, "bug_invalid_payload");
+  if ("refusal" in sourceCommitsRes) return { ok: false, refusal: sourceCommitsRes.refusal };
+  const sourceCommits = sourceCommitsRes.items;
+
   if (doc.tracker_key !== null && !isNonEmptySingleLine(doc.tracker_key)) {
     return fail("bug_invalid_payload", "Bug `tracker_key` must be a non-empty single-line string or `null`.", {
       field: "tracker_key",
@@ -161,6 +179,8 @@ export function renderBug(doc) {
     case: doc.case,
     features,
     commit_sha: commitSha,
+    ...(commitRepo !== null && { commit_repo: commitRepo }),
+    ...(sourceCommits.length > 0 && { source_commits: sourceCommits }),
     tracker_key: trackerKey,
   };
 
@@ -172,6 +192,8 @@ export function renderBug(doc) {
     scalarYamlLine("case", doc.case),
     ...listYamlLines("features", features),
     scalarYamlLine("commit_sha", commitSha),
+    ...(commitRepo !== null ? [scalarYamlLine("commit_repo", commitRepo)] : []),
+    ...(sourceCommits.length > 0 ? listYamlLines("source_commits", sourceCommits) : []),
     scalarYamlLine("tracker_key", trackerKey),
   ];
   const fmYaml = renderAndVerifyYaml(fmLines, expectedFm);
@@ -231,6 +253,8 @@ export function renderBug(doc) {
  *     case: string | null,
  *     features: string[],
  *     commit_sha: string | null,
+ *     commit_repo: BugCommitRepo | null,
+ *     source_commits: string[],
  *     tracker_key: string | null,
  *   },
  * } | { refusal: BugRefusal }}
@@ -246,7 +270,7 @@ function validateFrontmatter(data, keyLines) {
       };
     }
   }
-  for (const key of BUG_FRONTMATTER_KEYS) {
+  for (const key of BUG_REQUIRED_KEYS) {
     if (!Object.hasOwn(data, key)) {
       return {
         refusal: makeRefusal("bug_invalid_payload", `Missing required frontmatter key \`${key}\`.`, {
@@ -307,6 +331,24 @@ function validateFrontmatter(data, keyLines) {
       }),
     };
   }
+  const commitRepo = Object.hasOwn(data, "commit_repo") ? data.commit_repo : null;
+  if (commitRepo !== null && !isValidBugCommitRepo(commitRepo)) {
+    return {
+      refusal: makeRefusal(
+        "bug_invalid_payload",
+        `\`commit_repo\` must be one of ${BUG_COMMIT_REPOS.join(", ")} or \`null\`.`,
+        {
+          field: "commit_repo",
+          value: commitRepo,
+          line: keyLines.commit_repo ?? 2,
+        },
+      ),
+    };
+  }
+  const sourceCommitsRes = Object.hasOwn(data, "source_commits")
+    ? validateAndNormalizeSourceCommits(data.source_commits, keyLines.source_commits, "bug_invalid_payload")
+    : { items: /** @type {string[]} */ ([]) };
+  if ("refusal" in sourceCommitsRes) return sourceCommitsRes;
   if (data.tracker_key !== null && !isNonEmptySingleLine(data.tracker_key)) {
     return {
       refusal: makeRefusal("bug_invalid_payload", "`tracker_key` must be a non-empty single-line string or `null`.", {
@@ -324,6 +366,8 @@ function validateFrontmatter(data, keyLines) {
       case: data.case,
       features: [...data.features],
       commit_sha: data.commit_sha === null ? null : data.commit_sha.trim(),
+      commit_repo: commitRepo,
+      source_commits: sourceCommitsRes.items,
       tracker_key: data.tracker_key === null ? null : data.tracker_key.trim(),
     },
   };

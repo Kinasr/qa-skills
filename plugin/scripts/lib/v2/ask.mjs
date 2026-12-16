@@ -6,7 +6,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isUsageError, usageError } from "./args.mjs";
 import { lookup } from "./graph.mjs";
 import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
-import { lintGraph } from "./graph-lint.mjs";
+import { capDiagnostics, lintGraph, scopeDiagnosticsToFeature } from "./graph-lint.mjs";
 import { search, tokenize } from "./graph-search.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
 
@@ -150,13 +150,8 @@ function runAsk(deps, args, ctx) {
   });
 
   const allDiagnostics = lintGraph(working.graph, working.project);
-  const diagnostics = feature === null
-    ? allDiagnostics
-    : allDiagnostics.filter(
-        (d) =>
-          d.path.startsWith(`features/${feature}/`) ||
-          d.ids.some((id) => lookup(working.graph, id)?.feature === feature),
-      );
+  const scopedDiagnostics = scopeDiagnosticsToFeature(working.graph, allDiagnostics, feature);
+  const { diagnostics, omitted } = capDiagnostics(scopedDiagnostics);
 
   return {
     exit: 0,
@@ -167,6 +162,7 @@ function runAsk(deps, args, ctx) {
       total_matches: totalMatches,
       matches: sliced,
       diagnostics,
+      ...(omitted.length > 0 && { diagnostics_omitted: omitted }),
     },
   };
 }

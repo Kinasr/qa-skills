@@ -14,6 +14,8 @@ import { isMap } from "./dialect.mjs";
 /** @type {string} */
 export const REDACTED = "<redacted>";
 
+export { stripAnsi } from "./render.mjs";
+
 const MIN_SECRET_LENGTH = 8;
 const MIN_SCHEME_SECRET_LENGTH = 4;
 
@@ -390,4 +392,45 @@ export function aliasOrigins(text, aliases = []) {
   const tokens = [...tokenToReplacement.keys()].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
   const pattern = new RegExp(`(?<![A-Za-z0-9._-])(?:${tokens.map(escapeRegex).join("|")})(?![A-Za-z0-9.:_-])`, "g");
   return text.replace(pattern, (match) => tokenToReplacement.get(match) ?? match);
+}
+
+/**
+ * Source path alias entry built from local or runtime source repository checkouts/worktrees.
+ * @typedef {{ slug: string, path: string, realPath?: string }} SourcePathAlias
+ */
+
+/**
+ * Replace local/worktree source repository checkout paths (`path` and optional `realPath`,
+ * normalized across `/` and `\`) with `<source:<slug>>` using longest-first ordering and
+ * path-segment boundary guards.
+ * @param {string} text
+ * @param {readonly SourcePathAlias[]} [aliases]
+ * @returns {string}
+ */
+export function aliasSourcePaths(text, aliases = []) {
+  if (!text || aliases.length === 0) return text;
+  /** @type {Map<string, string>} */
+  const tokenToReplacement = new Map();
+  for (const a of aliases) {
+    if (!a?.slug) continue;
+    const replacement = `<source:${a.slug}>`;
+    for (const raw of [a.path, a.realPath]) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const trimmed = raw.length > 1 && !/^[A-Za-z]:[\\/]?$/.test(raw) ? raw.replace(/[\\/]+$/, "") : raw;
+      if (!trimmed) continue;
+      const posixForm = trimmed.replace(/\\/g, "/");
+      const winForm = trimmed.replace(/\//g, "\\");
+      if (!tokenToReplacement.has(posixForm)) tokenToReplacement.set(posixForm, replacement);
+      if (!tokenToReplacement.has(winForm)) tokenToReplacement.set(winForm, replacement);
+    }
+  }
+  if (tokenToReplacement.size === 0) return text;
+  const tokens = [...tokenToReplacement.keys()].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+  const pattern = new RegExp(`(?<![A-Za-z0-9._-])(?:${tokens.map(escapeRegex).join("|")})(?![A-Za-z0-9._-])`, "g");
+  return text.replace(pattern, (match, offset) => {
+    if (!/^[\\/]/.test(match) && !/^[A-Za-z]:[\\/]/.test(match) && offset > 0 && (text[offset - 1] === "/" || text[offset - 1] === "\\")) {
+      return match;
+    }
+    return tokenToReplacement.get(match) ?? match;
+  });
 }

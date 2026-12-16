@@ -11,10 +11,12 @@ import { resolveCommit, runGit } from "../git.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { usageError } from "./args.mjs";
+import { computeFeatureRuleDigests, isLegacySameRepoAudit, parseDigestEntries } from "./audit-digest.mjs";
 import { parseAudit } from "./audit-parse.mjs";
 import { derivePendingSettlements, isAuditPath } from "./audit-schema.mjs";
 import { parseBug } from "./bug-parse.mjs";
 import { isBugPath } from "./bug-schema.mjs";
+import { createConventionsScrubber, readConventionsTopics } from "./conventions.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { isExecutionPath } from "./execution-schema.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
@@ -28,10 +30,13 @@ import { featureStatusRefusal, safeReaddirEntries } from "./publish.mjs";
 import { makeScrubber, readProvenanceMeta } from "./show.mjs";
 import { renderNextHtml } from "./view-html.mjs";
 
+/** @import { ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { AuditCodeStatus, AuditTier } from "./audit-schema.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 /** @import { CaseNode, RuleNode } from "./parse.mjs" */
+/** @import { Project } from "./schema-guard.mjs" */
 /** @import {
  *   NextViewBug,
  *   NextViewExecution,
@@ -99,6 +104,7 @@ export const NEXT_REFUSAL_CODES = Object.freeze([
  */
 
 const LATEST_EXECUTIONS_LIMIT = 10;
+const NEXT_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ (["general"]);
 
 /** @type {NextDeps} */
 export const NEXT_DEFAULT_DEPS = {
@@ -132,6 +138,31 @@ function refuse(action, refusal) {
 }
 
 /**
+ * Scrubs string fields inside a `NextViewOpenAudit`.
+ * @param {(value: unknown) => string} scrub
+ * @param {NextViewOpenAudit} audit
+ * @returns {NextViewOpenAudit}
+ */
+function scrubOpenAudit(scrub, audit) {
+  return {
+    task_id: scrub(audit.task_id),
+    status: scrub(audit.status),
+    ...(audit.tiers_audited !== undefined && {
+      tiers_audited: audit.tiers_audited.map((tier) => /** @type {AuditTier} */ (scrub(tier))),
+    }),
+    ...(audit.code_status !== undefined && {
+      code_status: audit.code_status === null ? null : /** @type {AuditCodeStatus} */ (scrub(audit.code_status)),
+    }),
+    ...(audit.source_commits_count !== undefined && { source_commits_count: audit.source_commits_count }),
+    ...(audit.stale_rules !== undefined && { stale_rules: audit.stale_rules }),
+    ...(audit.legacy_same_repo_audit !== undefined && { legacy_same_repo_audit: audit.legacy_same_repo_audit }),
+    ...(audit.open_risks !== undefined && { open_risks: { ...audit.open_risks } }),
+    ...(audit.pending_settlements !== undefined && { pending_settlements: audit.pending_settlements }),
+    ...(audit.path !== undefined && { path: scrub(audit.path) }),
+  };
+}
+
+/**
  * Scrubs all string fields inside a `NextViewModel` before passing to `renderNextHtml`.
  * @param {(value: unknown) => string} scrub
  * @param {NextViewModel} model
@@ -149,13 +180,14 @@ function scrubNextModel(scrub, model) {
             ...(r.path !== undefined && { path: scrub(r.path) }),
           },
     ),
-    open_audits: (model.open_audits ?? []).map((a) => ({
-      task_id: scrub(a.task_id),
-      status: scrub(a.status),
-      ...(a.open_risks !== undefined && { open_risks: { ...a.open_risks } }),
-      ...(a.pending_settlements !== undefined && { pending_settlements: a.pending_settlements }),
-      ...(a.path !== undefined && { path: scrub(a.path) }),
-    })),
+    open_audits: (model.open_audits ?? []).map((a) => scrubOpenAudit(scrub, a)),
+    ...(model.pending_code_audits !== undefined && {
+      pending_code_audits: model.pending_code_audits.map((a) => scrubOpenAudit(scrub, a)),
+    }),
+    ...(model.stale_rule_audits !== undefined && {
+      stale_rule_audits: model.stale_rule_audits.map((a) => scrubOpenAudit(scrub, a)),
+    }),
+    ...(model.notices !== undefined && { notices: model.notices.map(scrub) }),
     open_plans: (model.open_plans ?? []).map((p) => ({
       release_id: scrub(p.release_id),
       ...(p.status !== undefined && { status: scrub(p.status) }),
@@ -171,6 +203,10 @@ function scrubNextModel(scrub, model) {
       ...(e.passed !== undefined && { passed: e.passed }),
       ...(e.failed !== undefined && { failed: e.failed }),
       ...(e.blocked !== undefined && { blocked: e.blocked }),
+      ...(e.incomplete !== undefined && { incomplete: e.incomplete }),
+      ...(e.skipped !== undefined && { skipped: e.skipped }),
+      ...(e.flaky !== undefined && { flaky: e.flaky }),
+      ...(e.total !== undefined && { total: e.total }),
       ...(e.path !== undefined && { path: scrub(e.path) }),
     })),
     unpublished_bugs: (model.unpublished_bugs ?? []).map((b) => ({
@@ -202,13 +238,43 @@ function readFileSafe(deps, absPath) {
 }
 
 /**
+ * Checks offline whether any stored `rules:<feature>` digest in `digestMap` disagrees with
+ * the current on-disk `.qa/features/<feature>/rules.md` digest (zero SUT git spawns).
+ * @param {string} qaRoot
+ * @param {ReadonlyMap<string, string>} digestMap
+ * @returns {boolean}
+ */
+function hasStaleRules(qaRoot, digestMap) {
+  /** @type {Array<[string, string]>} */
+  const storedRules = [];
+  for (const [key, storedDigest] of digestMap.entries()) {
+    if (!key.startsWith("rules:")) continue;
+    const feature = key.slice("rules:".length);
+    if (!isValidFeatureSlug(feature)) continue;
+    storedRules.push([feature, storedDigest]);
+  }
+  if (storedRules.length === 0) return false;
+  const current = computeFeatureRuleDigests(
+    qaRoot,
+    null,
+    storedRules.map(([feature]) => feature),
+    [],
+  );
+  for (const [feature, storedDigest] of storedRules) {
+    if (current[`rules:${feature}`] !== storedDigest) return true;
+  }
+  return false;
+}
+
+/**
  * Collects active (non-archived) audits from `.qa/audits/`.
  * @param {NextDeps} deps
  * @param {string} qaRoot
+ * @param {Project} project
  * @param {string | null} featureScope
  * @returns {NextViewOpenAudit[]}
  */
-function collectOpenAudits(deps, qaRoot, featureScope) {
+function collectOpenAudits(deps, qaRoot, project, featureScope) {
   const auditsDir = join(qaRoot, "audits");
   const entries = safeReaddirEntries(deps.fs, auditsDir)
     .filter((e) => e.isFile() && isAuditPath(`audits/${e.name}`))
@@ -222,9 +288,15 @@ function collectOpenAudits(deps, qaRoot, featureScope) {
     const parsed = parseAudit(rawText, { allowArchived: true });
     if (!parsed.ok || parsed.doc.status === "archived") continue;
     if (featureScope !== null && !parsed.doc.features_touched.includes(featureScope)) continue;
+    const digestMap = parseDigestEntries(parsed.doc.input_digests);
     out.push({
       task_id: parsed.doc.task_id,
       status: parsed.doc.status,
+      tiers_audited: [...parsed.doc.tiers_audited],
+      code_status: parsed.doc.code_status,
+      source_commits_count: parsed.doc.source_commits.length,
+      stale_rules: hasStaleRules(qaRoot, digestMap),
+      legacy_same_repo_audit: isLegacySameRepoAudit(project, digestMap, parsed.doc.code_touched),
       open_risks: { ...parsed.doc.open_risks },
       pending_settlements: derivePendingSettlements(parsed.doc.findings, parsed.doc.verified).length,
       path: `audits/${entry.name}`,
@@ -287,16 +359,24 @@ function collectLatestExecutions(deps, qaRoot) {
     let passed = 0;
     let failed = 0;
     let blocked = 0;
+    let incomplete = 0;
+    let skipped = 0;
+    let flaky = 0;
     for (const a of parsed.doc.automations) {
       if (a.status === "passed") passed++;
       else if (a.status === "failed") failed++;
       else if (a.status === "blocked") blocked++;
+      else if (a.status === "skipped") skipped++;
+      else if (a.status === "flaky") flaky++;
     }
     for (const c of parsed.doc.cases) {
       if (c.status === "passed") passed++;
       else if (c.status === "failed") failed++;
       else if (c.status === "blocked") blocked++;
+      else if (c.status === "incomplete") incomplete++;
+      else if (c.status === "skipped") skipped++;
     }
+    const total = parsed.doc.automations.length + parsed.doc.cases.length;
 
     const ts = Date.parse(parsed.doc.finished_at);
     out.push({
@@ -308,6 +388,10 @@ function collectLatestExecutions(deps, qaRoot) {
       passed,
       failed,
       blocked,
+      incomplete,
+      skipped,
+      flaky,
+      total,
       path: `executions/${entry.name}`,
       _ts: Number.isFinite(ts) ? ts : 0,
     });
@@ -413,7 +497,13 @@ function runSummary(deps, args, ctx) {
     });
   }
 
-  const openAudits = collectOpenAudits(deps, ctx.root, feature);
+  const openAudits = collectOpenAudits(deps, ctx.root, working.project, feature);
+  const pendingCodeAudits = openAudits.filter((a) => a.code_status === "pending");
+  const staleRuleAudits = openAudits.filter((a) => a.stale_rules === true);
+  /** @type {string[]} */
+  const notices = openAudits.some((a) => a.legacy_same_repo_audit === true)
+    ? ["legacy_same_repo_audit_detected"]
+    : [];
   const openPlans = collectOpenPlans(deps, ctx.root);
   const latestExecutions = collectLatestExecutions(deps, ctx.root);
   const unpublishedBugs = collectUnpublishedBugs(deps, ctx.root, working.graph, feature);
@@ -439,6 +529,9 @@ function runSummary(deps, args, ctx) {
     const rawModel = {
       uncovered_rules: uncoveredRules,
       open_audits: openAudits,
+      pending_code_audits: pendingCodeAudits,
+      stale_rule_audits: staleRuleAudits,
+      notices,
       open_plans: openPlans,
       latest_executions: latestExecutions,
       unpublished_bugs: unpublishedBugs,
@@ -475,6 +568,9 @@ function runSummary(deps, args, ctx) {
     snapshotPath = snapRes.path;
   }
 
+  const { scrubConventions } = createConventionsScrubber(deps, ctx.root);
+  const conventions = readConventionsTopics(deps, ctx.root, NEXT_CONVENTIONS_TOPICS, scrubConventions);
+
   return {
     exit: 0,
     json: {
@@ -483,12 +579,16 @@ function runSummary(deps, args, ctx) {
       ok: true,
       uncovered_rules: uncoveredRules,
       open_audits: openAudits,
+      pending_code_audits: pendingCodeAudits,
+      stale_rule_audits: staleRuleAudits,
       open_plans: openPlans,
       latest_executions: latestExecutions,
       unpublished_bugs: unpublishedBugs,
       unautomated_cases: unautomatedCases,
       by_priority: byPriority,
       unclassified_cases: unclassifiedCases,
+      notices,
+      conventions,
       snapshot_path: snapshotPath,
     },
   };

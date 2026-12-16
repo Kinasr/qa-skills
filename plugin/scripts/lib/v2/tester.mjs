@@ -16,6 +16,7 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
+import { URL_QUERY_CREDENTIAL } from "../access-validate.mjs";
 import { credentialIn, stripUrlQueries, tokenIn } from "../credentials.mjs";
 import { parseYaml } from "../dialect.mjs";
 import {
@@ -106,8 +107,6 @@ export const TESTER_REFUSAL_CODES = Object.freeze([
 const MAX_REPORT_BYTES = 262144;
 const VALID_REPORT_RESULTS = new Set(["passed", "failed", "blocked"]);
 const REPORT_ALLOWED_LABELS = new Set(["Expected", "Seen", "Why", "Evidence"]);
-const URL_QUERY_CREDENTIAL =
-  /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]*[?#](?:[^\s<>"'`]*&)?(?:token|access_token|id_token|refresh_token|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sid|signature|credential|jwt|private_key|bearer)=[^\s&#<>"'`]/i;
 
 /** @type {TesterDeps} */
 export const TESTER_DEFAULT_DEPS = {

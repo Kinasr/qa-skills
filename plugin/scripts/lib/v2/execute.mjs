@@ -4,7 +4,9 @@
 // `role-resolve.mjs` 3-tier Role resolution, `../execute-state.mjs` per-Access-note locking,
 // leaf `code-index.mjs` + `stack.mjs` + `runners/index.mjs` + `test-runner.mjs` automation
 // execution, scrubbed `W-xx [resolved:test-hint]` brief injection, write-once `.qa/executions/`
-// persistence via `writeQaV2`, and deterministic `proof-merge.mjs` proof export.
+// persistence via `writeQaV2`, and deterministic `proof-merge.mjs` proof export. Per ADR-0085,
+// `ExecutionDoc.commit_sha` and execution proof `commit_sha` pin the QA/automation repository
+// (`repositoryOf(ctx.root)` holding `.qa/` + test automation suite), not SUT source checkouts.
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
@@ -22,15 +24,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { cliLoginUser, isHeaderOnly } from "../access-note.mjs";
+import { cliLoginUser, isHeaderOnly, isNoLogin } from "../access-note.mjs";
 import { readAccessNotes, readAccessSet } from "../access-read.mjs";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
-import { aliasOrigins, scrubText, stripUrlQueries } from "../credentials.mjs";
+import { aliasOrigins, scrubText, stripAnsi, stripUrlQueries } from "../credentials.mjs";
 import { isMap, parseYaml } from "../dialect.mjs";
 import { inFlight, launch, settle } from "../dispatch.mjs";
 import { isExecuteStateError, loadState, newRunState, saveState } from "../execute-state.mjs";
 import { closeBrowserSession, executionDir, loginUrlOf, readGuard, slugOf, withTrimmedSecrets, writeGuard } from "../execution-guard.mjs";
-import { repositoryOf, resolveCommit, runGitBuffer } from "../git.mjs";
+import { inspectRepository, inspectRepoWithFallback, repositoryOf, resolveCommit, runGitBuffer, scrubGitStderr } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { splitFile } from "../markdown.mjs";
 import { resolveRealPath, resolvesInside } from "../paths.mjs";
@@ -44,9 +46,9 @@ import { isUsageError, usageError } from "./args.mjs";
 import { loadActiveAuditDoc } from "./audit.mjs";
 import { parseAudit } from "./audit-parse.mjs";
 import { isAuditPath, isValidTaskId } from "./audit-schema.mjs";
-import { readConventionsTopics } from "./design.mjs";
+import { createConventionsScrubber, readConventionsTopics } from "./conventions.mjs";
 import { parseExecution, renderExecution } from "./execution-parse.mjs";
-import { EXECUTION_MODES, isValidExecutionMode } from "./execution-schema.mjs";
+import { EXECUTION_MODES, EXECUTION_TEXT_MAX, isValidExecutionMode } from "./execution-schema.mjs";
 import { byCodeUnit, collectUpstreamRuleAncestors, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { writeTaskPlanTempFile } from "./html-snapshot.mjs";
@@ -72,6 +74,7 @@ import { validateTesterReportContent } from "./tester.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ParsedAccessNote } from "../access-read.mjs" */
+/** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput, OriginAlias } from "../credentials.mjs" */
 /** @import { ExecuteDispatchState } from "../execute-state.mjs" */
 /** @import { ExecutionGuard } from "../execution-guard.mjs" */
@@ -80,6 +83,7 @@ import { writeQaV2 } from "./write-qa.mjs";
 /** @import { AutomationSelection } from "../test-runner.mjs" */
 /** @import { AuditDoc } from "./audit-parse.mjs" */
 /** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc, ExecutionMode } from "./execution-schema.mjs" */
+/** @import { AutomationResult } from "../test-runner.mjs" */
 /** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
 /** @import { WriteHtmlSnapshotResult } from "./html-snapshot.mjs" */
@@ -166,6 +170,7 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  * Git and subprocess dependencies for `executeMode`.
  * @typedef {{
  *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
+ *   inspectRepository?: typeof inspectRepository,
  *   resolveCommit: (repoDir: string, ref: string) => string | null,
  *   runGitBuffer: (dir: string, args: readonly string[]) => { status: number | null, stdout: Buffer, stderr: Buffer },
  * }} ExecuteGitDeps
@@ -232,6 +237,7 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
 
 /**
  * Persisted `<run-dir>/run.json` run manifest owned by `execute`.
+ * `commit_sha` pins the QA/automation repository HEAD (`.qa/` graph + test automation suite, ADR-0085).
  * @typedef {{
  *   version: 2,
  *   run_id: string,
@@ -252,7 +258,7 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  *   created_at: string,
  *   playwright_cli: string | null,
  *   concurrency_cap: number,
- *   automated: Array<ExecutionAutomationEntry & { case_ids: string[] }>,
+ *   automated: Array<ExecutionAutomationEntry & { case_ids: string[], failure_kind?: "target_unreachable" | "test_failure" }>,
  *   manual_queue: ManualQueueItem[],
  *   follow_ups: string[],
  *   test_hints: PlanTestHint[],
@@ -279,6 +285,7 @@ export const EXECUTE_DEFAULT_DEPS = {
   },
   git: {
     repositoryOf,
+    inspectRepository,
     resolveCommit,
     runGitBuffer,
   },
@@ -295,6 +302,8 @@ export const EXECUTE_DEFAULT_DEPS = {
     scrubText,
   },
 };
+
+const EXECUTE_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ (["general", "test-data"]);
 
 /**
  * Builds an exit-1 JSON refusal for `execute` mode.
@@ -479,15 +488,7 @@ function isNonQaWorkingTreeDirty(deps, repo, commitSha) {
  * @returns {(text: unknown) => string}
  */
 function makeScrubber(deps, root) {
-  /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
-  let bundle = { entries: [], headerNames: [] };
-  try {
-    bundle = deps.scrub.loadKnownSecrets(root);
-  } catch {
-    // Fall back to baseline 7-pattern and auth-header scrubbing when secrets cannot be loaded.
-  }
-  const entries = withTrimmedSecrets(bundle.entries);
-  return (text) => stripUrlQueries(deps.scrub.scrubText(text ?? "", entries, bundle.headerNames));
+  return createConventionsScrubber(deps, root).scrub;
 }
 
 /**
@@ -702,6 +703,135 @@ function collectActiveAuditTestHints(deps, qaRoot) {
     }
   }
   return hints;
+}
+
+/**
+ * Canonicalizes loopback hosts so `localhost`, `127.0.0.1`, and `::1` compare equal.
+ * @param {string} host
+ * @returns {string}
+ */
+function canonicalHost(host) {
+  const bare = host.trim().replace(/^\[|\]$/g, "").toLowerCase();
+  if (bare === "127.0.0.1" || bare === "::1" || bare === "0:0:0:0:0:0:0:1" || bare === "::ffff:127.0.0.1" || bare === "localhost") {
+    return "localhost";
+  }
+  return bare;
+}
+
+/**
+ * @param {URL} url
+ * @returns {string}
+ */
+function effectivePort(url) {
+  if (url.port) return url.port;
+  return url.protocol === "https:" ? "443" : url.protocol === "http:" ? "80" : "";
+}
+
+/**
+ * Extracts canonical `{ host, port }` from a target origin URL, or `null`.
+ * @param {string} origin
+ * @returns {{ host: string, port: string } | null}
+ */
+function parseTargetHostPort(origin) {
+  try {
+    const parsed = new URL(origin);
+    if (!parsed.hostname) return null;
+    return { host: canonicalHost(parsed.hostname), port: effectivePort(parsed) };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Checks whether a single raw diagnostic line represents a target-unreachable network failure
+ * against `targetOrigin` (without misclassifying downstream dependency or filesystem EACCES errors).
+ * @param {string} rawLine
+ * @param {{ host: string, port: string }} target
+ * @returns {boolean}
+ */
+function lineMatchesTargetUnreachable(rawLine, target) {
+  const clean = stripAnsi(rawLine);
+  let sawScopedNetworkToken = false;
+
+  const connectRe = /\bconnect\s+(?:EPERM|EACCES|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH)\s+(\[[0-9a-fA-F:]+\]:\d{1,5}|(?:[0-9a-fA-F]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]{1,4}):\d{1,5}|[^\s,;)"':]+:\d{1,5})\b/gi;
+  for (const m of clean.matchAll(connectRe)) {
+    sawScopedNetworkToken = true;
+    const ep = m[1];
+    const lastColon = ep.lastIndexOf(":");
+    const host = canonicalHost(ep.slice(0, lastColon));
+    const port = ep.slice(lastColon + 1);
+    if (host === target.host && port === target.port) return true;
+  }
+
+  const addrRe = /\bgetaddrinfo\s+(?:ENOTFOUND|EAI_AGAIN)\s+([^\s,;)"']+)/gi;
+  for (const m of clean.matchAll(addrRe)) {
+    sawScopedNetworkToken = true;
+    const rawHost = m[1].replace(/['"`]+$/g, "");
+    if (canonicalHost(rawHost) === target.host) return true;
+  }
+  if (sawScopedNetworkToken) return false;
+
+  const isNetErr = /\bnet::ERR_(?:CONNECTION_REFUSED|NAME_NOT_RESOLVED|ADDRESS_UNREACHABLE|INTERNET_DISCONNECTED|CONNECTION_TIMED_OUT|CONNECTION_RESET)\b/i.test(clean);
+  const isJvmOrGeneric = /\b(?:ECONNREFUSED|ENOTFOUND|EAI_AGAIN|EHOSTUNREACH|ENETUNREACH|ConnectException|UnknownHostException|NoRouteToHostException)\b/i.test(clean);
+  if (!isNetErr && !isJvmOrGeneric) return false;
+
+  let sawEndpoint = false;
+  for (const m of clean.matchAll(/https?:\/\/[^\s<>"'`)]+/gi)) {
+    try {
+      const url = new URL(m[0].replace(/[.,;:!?)]+$/, ""));
+      sawEndpoint = true;
+      if (canonicalHost(url.hostname) === target.host && effectivePort(url) === target.port) return true;
+    } catch {
+      // Ignore malformed URL fragment
+    }
+  }
+  for (const m of clean.matchAll(/(?:^|[\s(@'"=/])(?:\[([0-9a-fA-F:]+)\]|((?:[0-9a-fA-F]{0,4}:){2,7}(?:\d{1,3}(?:\.\d{1,3}){3}|[0-9a-fA-F]{1,4}))|([A-Za-z0-9][A-Za-z0-9.-]*)):(\d{1,5})(?![\w])/g)) {
+    const rawHost = m[1] ?? m[2] ?? m[3] ?? "";
+    const port = m[4];
+    if (canonicalHost(rawHost) === target.host && port === target.port) return true;
+    const isParenOrPathFrame = m[0].startsWith("(") || m[0].startsWith("/");
+    const isSingleLabelFile = /^[A-Za-z0-9_-]+\.(?:kt|java|ts|tsx|js|jsx|mjs|cjs|py|go|rb|cs|scala|groovy)$/i.test(rawHost);
+    const isNonTldCodeExt = /\.(?:kt|java|tsx?|jsx|mjs|cjs|scala|groovy)$/i.test(rawHost);
+    if (isNonTldCodeExt || ((isParenOrPathFrame || isSingleLabelFile) && /\.(?:py|go|rb|cs|js)$/i.test(rawHost))) {
+      continue;
+    }
+    sawEndpoint = true;
+  }
+  if (sawEndpoint) return false;
+
+  return /\b(?:net::ERR_|ConnectException|UnknownHostException|NoRouteToHostException)\b/i.test(clean);
+}
+
+/**
+ * Returns `true` only when every failing attempt / runner failure in raw `parsed` is explained
+ * by `targetOrigin` being unreachable (so mixed failures or downstream errors never hide real bugs).
+ * @param {{ instances: Record<string, Array<{ result: string, reason?: string }>>, reason?: string, diagnostics: string[] }} parsed
+ * @param {AutomationResult} evaluated
+ * @param {string} targetOrigin
+ * @returns {boolean}
+ */
+function isTargetUnreachableOutcome(parsed, evaluated, targetOrigin) {
+  if (evaluated.result !== "failed" && !(evaluated.result === "blocked" && evaluated.reason !== "no-result" && evaluated.reason !== "skipped")) {
+    return false;
+  }
+  const target = parseTargetHostPort(targetOrigin);
+  if (!target || !Array.isArray(parsed.diagnostics) || parsed.diagnostics.length === 0) return false;
+
+  const failingIds = Object.entries(parsed.instances)
+    .filter(([, attempts]) => attempts.some((a) => a.result === "failed"))
+    .map(([id]) => id);
+
+  if (failingIds.length > 0) {
+    const hasPrefixed = failingIds.some((id) => parsed.diagnostics.some((line) => line.startsWith(`${id}: `)));
+    if (hasPrefixed) {
+      return failingIds.every((id) =>
+        parsed.diagnostics.some((line) => line.startsWith(`${id}: `) && lineMatchesTargetUnreachable(line.slice(id.length + 2), target)),
+      );
+    }
+    return failingIds.length === 1 && parsed.diagnostics.some((line) => lineMatchesTargetUnreachable(line, target));
+  }
+
+  return parsed.diagnostics.some((line) => lineMatchesTargetUnreachable(line, target));
 }
 
 /**
@@ -1210,7 +1340,8 @@ function runTaskPlan(deps, [taskId], ctx) {
     featureFilters,
   });
 
-  const scrub = makeScrubber(deps, ctx.root);
+  const { scrub, scrubConventions } = createConventionsScrubber(deps, ctx.root);
+  const conventions = readConventionsTopics(deps, ctx.root, EXECUTE_CONVENTIONS_TOPICS, scrubConventions);
   const scrubbedPlan = scrubSynthesizedTaskPlan(synthesized, scrub);
   const sortedWarnings = sortPlanWarnings([
     ...siblings.warnings.map((w) => ({ ...w, hint: scrub(w.hint) })),
@@ -1269,6 +1400,7 @@ function runTaskPlan(deps, [taskId], ctx) {
       uncovered_impacts: planForRender.uncovered_impacts,
       test_hints: planForRender.test_hints,
       warnings: sortedWarnings,
+      conventions,
     },
   };
 }
@@ -1398,11 +1530,17 @@ async function runPlan(deps, positionals, ctx) {
   const incomplete = checkComplete("target", working);
   if (incomplete) return refuse("plan", incomplete);
 
-  const repo = deps.git.repositoryOf(ctx.root);
+  // Pin `ExecutionDoc.commit_sha` / `ExecuteRunManifest.commit_sha` to the QA/automation repository HEAD (ADR-0085).
+  const inspectedRepo = inspectRepoWithFallback(ctx.root, deps.git.inspectRepository, deps.git.repositoryOf);
+  const repo = inspectedRepo.ok ? inspectedRepo.repo : null;
+  const repoGitError = !inspectedRepo.ok && inspectedRepo.reason ? scrubGitStderr(inspectedRepo.reason) : null;
   if (!repo) {
     return refuse("plan", {
       code: "not_a_git_repo",
-      hint: "Execution planning requires a git repository. Run inside a git checkout.",
+      ...(repoGitError && { git_error: repoGitError }),
+      hint: repoGitError
+        ? `Execution planning requires a git repository (${repoGitError}). Run inside a git checkout.`
+        : "Execution planning requires a git repository. Run inside a git checkout.",
     });
   }
   const headCommit = deps.git.resolveCommit(repo.top, "HEAD");
@@ -1601,6 +1739,7 @@ async function runPlan(deps, positionals, ctx) {
     });
   }
 
+  const conventions = readConventionsTopics(deps, ctx.root, EXECUTE_CONVENTIONS_TOPICS);
   const emptyAccessSet = { shared: null, local: null, notes: [], all: [], refusal: null };
   if (taskId !== undefined && synthesizedTask !== null && rawScheduled.length === 0) {
     const localSummary = summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), emptyAccessSet);
@@ -1627,6 +1766,7 @@ async function runPlan(deps, positionals, ctx) {
         excluded_by_depth: synthesizedTask.excluded_by_depth,
         excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
         task_plan_warnings: taskPlanWarnings,
+        conventions,
         follow_ups: [],
       },
     };
@@ -1666,6 +1806,7 @@ async function runPlan(deps, positionals, ctx) {
         excluded_by_depth: synthesizedTask.excluded_by_depth,
         excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
         task_plan_warnings: taskPlanWarnings,
+        conventions,
         follow_ups: [],
       },
     };
@@ -1831,7 +1972,7 @@ async function runPlan(deps, positionals, ctx) {
   }
 
   // Execute `automated_conditional` cases via leaf `code-index.mjs` + `stack.mjs` + `runners/index.mjs` + `test-runner.mjs`.
-  /** @type {Array<ExecutionAutomationEntry & { case_ids: string[] }>} */
+  /** @type {Array<ExecutionAutomationEntry & { case_ids: string[], failure_kind?: "target_unreachable" | "test_failure" }>} */
   const automatedResults = [];
   /** @type {Set<string>} */
   const failedCaseIds = new Set();
@@ -1931,16 +2072,30 @@ async function runPlan(deps, positionals, ctx) {
         runnerConfig.test_runner.target_env.length === 0,
         knownSecrets,
       );
-      if (evaluated.result === "failed") {
-        for (const cid of caseIds) failedCaseIds.add(cid);
+      const targetUnreachable = isTargetUnreachableOutcome(outcome.parsed, evaluated, target.origin);
+      if (targetUnreachable) {
+        if (!warnings.includes("target_unreachable")) warnings.push("target_unreachable");
+        automatedResults.push({
+          key: autKey,
+          status: "blocked",
+          failure_kind: "target_unreachable",
+          finished_at: deps.now().toISOString(),
+          diagnostics: evaluated.diagnostics,
+          case_ids: caseIds,
+        });
+      } else {
+        if (evaluated.result === "failed") {
+          for (const cid of caseIds) failedCaseIds.add(cid);
+        }
+        automatedResults.push({
+          key: autKey,
+          status: evaluated.result,
+          ...(evaluated.result === "failed" && { failure_kind: "test_failure" }),
+          finished_at: deps.now().toISOString(),
+          diagnostics: evaluated.diagnostics,
+          case_ids: caseIds,
+        });
       }
-      automatedResults.push({
-        key: autKey,
-        status: evaluated.result,
-        finished_at: deps.now().toISOString(),
-        diagnostics: evaluated.diagnostics,
-        case_ids: caseIds,
-      });
     }
   }
 
@@ -2025,7 +2180,9 @@ async function runPlan(deps, positionals, ctx) {
         mode: item.mode,
         role: item.role,
         note_key: item.note_key,
+        resolution: item.kind,
       })),
+      conventions,
       follow_ups: followUps,
     },
   };
@@ -2108,16 +2265,6 @@ function loadRunAndDispatch(deps, rawDir, cwd, action) {
 }
 
 /**
- * Reads `## Test Data & Execution` from `.qa/conventions.md` if present and non-empty.
- * @param {ExecuteDeps} deps
- * @param {string} qaRoot
- * @returns {string}
- */
-function readTestDataConventions(deps, qaRoot) {
-  return readConventionsTopics(deps, qaRoot, ["test-data"])[0]?.text.trim() ?? "";
-}
-
-/**
  * Builds `<run-dir>/brief.md` with scrubbed Case prose, `## White-Box Test Hints`,
  * conventions, and `qa.mjs tester` instructions.
  * @param {{
@@ -2125,15 +2272,16 @@ function readTestDataConventions(deps, qaRoot) {
  *   item: ManualQueueItem,
  *   caseProse: string,
  *   hints: readonly PlanTestHint[],
- *   conventionsText: string,
+ *   conventionsSections: readonly ConventionsSection[],
  *   loginUser?: string | null,
  *   runDir: string,
  *   scrub: (text: unknown) => string,
  * }} input
  * @returns {string}
  */
-function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsText, loginUser = null, runDir, scrub }) {
+function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsSections, loginUser = null, runDir, scrub }) {
   const roleLabel = item.role ?? "-";
+  const cliRoleArg = /\s/.test(roleLabel) ? JSON.stringify(roleLabel) : roleLabel;
   const qaMjsPath = join(import.meta.dirname, "..", "..", "qa.mjs");
   const lines = [
     `# Execution ${item.id} — ${item.case_id}`,
@@ -2147,6 +2295,7 @@ function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsTex
     `origin: ${item.origin}`,
     `mode: ${item.mode}`,
     `role: ${JSON.stringify(roleLabel)}`,
+    `resolution: ${item.kind}`,
     `note_key: ${item.note_key === null ? "null" : item.note_key}`,
     `cap: ${item.cap}`,
     "```",
@@ -2186,8 +2335,11 @@ function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsTex
     }
   }
 
-  if (conventionsText) {
-    lines.push("", "## Test Data & Execution Conventions", "", scrub(conventionsText));
+  if (conventionsSections.length > 0) {
+    lines.push("", "## Team Conventions");
+    for (const section of conventionsSections) {
+      lines.push("", `#${section.heading}`, "", section.text);
+    }
   }
 
   if (typeof loginUser === "string" && loginUser.trim() !== "") {
@@ -2203,8 +2355,8 @@ function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsTex
     "",
     "## Tester CLI",
     "",
-    `- Browser: \`node "${qaMjsPath}" tester do ${item.id} ${roleLabel} <command> [<arg>...] --root "${manifest.root}" --dir "${runDir}"\``,
-    `- HTTP: \`node "${qaMjsPath}" tester request ${item.id} ${roleLabel} <METHOD> <url> --root "${manifest.root}" --dir "${runDir}"\``,
+    `- Browser: \`node "${qaMjsPath}" tester do ${item.id} ${cliRoleArg} <command> [<arg>...] --root "${manifest.root}" --dir "${runDir}"\``,
+    `- HTTP: \`node "${qaMjsPath}" tester request ${item.id} ${cliRoleArg} <METHOD> <url> --root "${manifest.root}" --dir "${runDir}"\``,
     `- Report: \`node "${qaMjsPath}" tester report ${item.id} --root "${manifest.root}" --dir "${runDir}" --input <draft-file>\``,
     "",
     "## Report Grammar",
@@ -2279,6 +2431,13 @@ function runNext(deps, ctx) {
   if (!loaded.ok) return loaded.result;
   const { runDir, manifest, state } = loaded;
 
+  const accessSet = deps.readAccessSet(manifest.root, { checkStanding: false, validate: false });
+  if (accessSet.refusal !== null) return refuse("next", accessSet.refusal);
+  const noLoginNoteKeys = new Set(accessSet.notes.filter((n) => isNoLogin(n)).map((n) => n.key));
+  /** @param {ManualQueueItem} queueItem */
+  const needsNoteLock = (queueItem) =>
+    queueItem.kind !== "unauthenticated" && queueItem.note_key !== null && !noLoginNoteKeys.has(queueItem.note_key);
+
   const byId = new Map(manifest.manual_queue.map((item) => [item.id, item]));
   const room = state.cap - inFlight(state).length;
   const candidate = room > 0
@@ -2286,7 +2445,7 @@ function runNext(deps, ctx) {
         if (u.status !== "queued") return false;
         const item = byId.get(u.id);
         if (!item) return false;
-        return item.note_key === null || !state.locks[item.note_key];
+        return !needsNoteLock(item) || (item.note_key !== null && !state.locks[item.note_key]);
       })
     : undefined;
 
@@ -2305,9 +2464,7 @@ function runNext(deps, ctx) {
   }
 
   const item = /** @type {ManualQueueItem} */ (byId.get(candidate.id));
-  const accessSet = deps.readAccessSet(manifest.root, { checkStanding: false, validate: false });
-  if (accessSet.refusal !== null) return refuse("next", accessSet.refusal);
-  if (item.note_key !== null) {
+  if (needsNoteLock(item) && item.note_key !== null) {
     state.locks[item.note_key] = { mode: "exclusive", holders: [item.id] };
   }
   launch(state, candidate, deps.now().getTime());
@@ -2367,8 +2524,8 @@ function runNext(deps, ctx) {
   const matchingHints = manifest.test_hints.filter(
     (h) => h.features.length === 0 || h.features.some((f) => featureSet.has(f)),
   );
-  const scrub = makeScrubber(deps, manifest.root);
-  const conventionsText = readTestDataConventions(deps, manifest.root);
+  const { scrub, scrubConventions } = createConventionsScrubber(deps, manifest.root);
+  const conventionsSections = readConventionsTopics(deps, manifest.root, EXECUTE_CONVENTIONS_TOPICS, scrubConventions);
   const briefPath = join(runDir, "brief.md");
   deps.fs.writeFile(
     briefPath,
@@ -2377,7 +2534,7 @@ function runNext(deps, ctx) {
       item,
       caseProse,
       hints: matchingHints,
-      conventionsText,
+      conventionsSections,
       loginUser: loginUser ?? null,
       runDir,
       scrub,
@@ -2394,6 +2551,8 @@ function runNext(deps, ctx) {
       execution: {
         id: item.id,
         note_key: item.note_key,
+        role: item.role,
+        resolution: item.kind,
         target: item.target,
         mode: item.mode,
         brief_path: briefPath,
@@ -2549,6 +2708,20 @@ function runRecord(deps, ctx) {
         hint: `Each \`cases[]\` entry must specify \`id: ${item.case_id}\`, valid \`status\`, and optional \`seen\`/\`actual\` strings.`,
       });
     }
+    for (const field of /** @type {const} */ (["seen", "actual"])) {
+      const value = rawCase[field];
+      if (typeof value === "string" && value.length > EXECUTION_TEXT_MAX) {
+        return refuse("record", {
+          code: "execute_invalid_payload",
+          execution_id: executionId,
+          case_id: item.case_id,
+          field,
+          length: value.length,
+          max: EXECUTION_TEXT_MAX,
+          hint: `\`${field}\` exceeds ${EXECUTION_TEXT_MAX} characters (${value.length}); summarize concisely within ${EXECUTION_TEXT_MAX} characters.`,
+        });
+      }
+    }
     recordedCases.push({
       id: rawCase.id,
       status: /** @type {"passed" | "failed" | "blocked" | "incomplete"} */ (rawCase.status),
@@ -2599,6 +2772,7 @@ function runRecord(deps, ctx) {
 
 /**
  * Executes `qa.mjs execute ingest --dir <run-dir>`.
+ * Stamps `ExecutionDoc.commit_sha` from `manifest.commit_sha` (pinning the QA/automation repository HEAD, ADR-0085).
  * @param {ExecuteDeps} deps
  * @param {V2Context} ctx
  * @returns {V2Result}
@@ -2900,6 +3074,7 @@ function defaultWriteTaskPlanOut(deps, outPath, text, platform) {
 
 /**
  * Executes `qa.mjs execute proof --execution <path>... [--out <file>]`.
+ * Resulting proof `commit_sha` reflects the QA/automation repository commit pinned by each `ExecutionDoc` (ADR-0085).
  * @param {ExecuteDeps} deps
  * @param {V2Context} ctx
  * @returns {V2Result}

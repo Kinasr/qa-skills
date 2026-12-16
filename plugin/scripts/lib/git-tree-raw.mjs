@@ -1,11 +1,12 @@
 // @ts-check
 // Raw read-only git tree and history primitives (depending solely on `./git.mjs`, with no
 // dependency on `knowledge-file.mjs` or `qa-index.mjs`). Re-exported by `git-tree.mjs` for v1.
-/** @import { Repository } from "./git.mjs" */
-import { gitReason, repositoryOf, runGitBuffer } from "./git.mjs";
+/** @import { InspectRepositoryResult, Repository } from "./git.mjs" */
+import { gitReason, inspectRepository, inspectRepoWithFallback, repositoryOf, runGitBuffer, scrubGitStderr } from "./git.mjs";
 
 /** @typedef {Repository} Repository */
-export { repositoryOf } from "./git.mjs";
+/** @typedef {InspectRepositoryResult} InspectRepositoryResult */
+export { inspectRepository, inspectRepoWithFallback, repositoryOf, scrubGitStderr } from "./git.mjs";
 
 /**
  * `.qa/`'s files at a commit, by relative path.

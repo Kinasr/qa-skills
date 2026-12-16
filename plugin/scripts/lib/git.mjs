@@ -138,6 +138,57 @@ export function gitReason(result, cmd = "git") {
  * }} DefaultBranchResult
  */
 
+/**
+ * Result of inspecting whether a directory sits inside a git repository.
+ * @typedef {{ ok: true, repo: Repository } | { ok: false, reason: string }} InspectRepositoryResult
+ */
+
+// Inspect `.qa/`'s git repository: returns `{ ok: true, repo }` on success, or `{ ok: false, reason }`
+// preserving git's stderr / error message when unavailable.
+/**
+ * @param {string | undefined} root
+ * @returns {InspectRepositoryResult}
+ */
+export function inspectRepository(root) {
+  if (!root) return { ok: false, reason: "no directory provided" };
+  const r = runGitBuffer(root, ["rev-parse", "--show-toplevel", "--show-prefix"]);
+  if (r.status !== 0 || r.error) {
+    return { ok: false, reason: gitReason(r, "rev-parse") };
+  }
+  const [top, prefix = ""] = r.stdout.toString("utf8").split("\n");
+  return { ok: true, repo: { top, prefix } };
+}
+
+/**
+ * Redacts absolute POSIX and Windows filesystem paths (including quoted or after-colon paths
+ * containing spaces) inside raw git stderr so diagnostics never expose local machine paths.
+ * @param {string} text
+ * @returns {string}
+ */
+export function scrubGitStderr(text) {
+  if (!text) return text;
+  return text
+    .replace(/(['"])(?:[A-Za-z]:[\\/]|\/(?:[^/\r\n]+\/)+)[^'"\r\n]*\1/g, "$1<external-path>$1")
+    .replace(/(:[ \t]+)(?:[A-Za-z]:[\\/]|\/(?:[^/\r\n]+\/)+)[^\r\n]+?(?=(?::[ \t]+[^\r\n]+)?(?:\r?\n|$))/g, "$1<external-path>")
+    .replace(/(?<![A-Za-z0-9_<>.\\:/-])(?:[A-Za-z]:[\\/][^\s'":;,)\]]+(?:[ \t]+[^\s'":;,)\]]*[\\/][^\s'":;,)\]]*)*|\/(?:[^/\s'":;,)\]]+\/)+[^/\s'":;,)\]]+(?:[ \t]+[^\s'":;,)\]]*\/[^\s'":;,)\]]*)*)/g, "<external-path>");
+}
+
+/**
+ * Inspects `dir` via `inspectFn` unless a test overrode `repoOfFn` with a custom stub without
+ * overriding `inspectFn`, in which case `repoOfFn` is called directly.
+ * @param {string} dir
+ * @param {((root: string | undefined) => InspectRepositoryResult) | undefined} inspectFn
+ * @param {(root: string) => Repository | null} repoOfFn
+ * @returns {{ ok: true, repo: Repository } | { ok: false, reason: string | null }}
+ */
+export function inspectRepoWithFallback(dir, inspectFn, repoOfFn) {
+  if (inspectFn && (repoOfFn === repositoryOf || inspectFn !== inspectRepository)) {
+    return inspectFn(dir);
+  }
+  const repo = repoOfFn(dir);
+  return repo ? { ok: true, repo } : { ok: false, reason: null };
+}
+
 // Where `.qa/` sits in its repository: the top level and `.qa/`'s path prefix inside it (`.qa/`,
 // or `""` if it is the top level itself). Null when `root` is not inside a git repository.
 /**
@@ -145,11 +196,8 @@ export function gitReason(result, cmd = "git") {
  * @returns {Repository | null}
  */
 export function repositoryOf(root) {
-  if (!root) return null;
-  const r = runGitBuffer(root, ["rev-parse", "--show-toplevel", "--show-prefix"]);
-  if (r.status !== 0) return null;
-  const [top, prefix = ""] = r.stdout.toString("utf8").split("\n");
-  return { top, prefix };
+  const inspected = inspectRepository(root);
+  return inspected.ok ? inspected.repo : null;
 }
 
 // A pin names a commit by its hex id, full or abbreviated. Branch names and revision expressions

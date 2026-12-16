@@ -9,7 +9,7 @@
 //   - Flaky only when one instance both failed and passed at some point;
 //   - a Blocked attempt with no pass/fail mix makes the result Blocked;
 //   - a runner-level reason (`runner-error`, `no-result`) Blocks the whole Automation.
-import { scrubPageText } from "./credentials.mjs";
+import { scrubPageText, stripAnsi } from "./credentials.mjs";
 import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./runners/descriptors.mjs";
 
 /** @import { KnownSecretInput } from "./credentials.mjs" */
@@ -72,7 +72,8 @@ import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./runners
  * @returns {string}
  */
 function diagnostic(text, knownSecrets = []) {
-  const swept = scrubPageText(text, knownSecrets).split("\n").join(" ");
+  const clean = stripAnsi(text);
+  const swept = scrubPageText(clean, knownSecrets).split("\n").join(" ");
   const safe = swept.replaceAll("\\", "/").replace(/[\r\n]+/g, " ").trim();
   return safe.length > AUTOMATION_DIAGNOSTIC_CAP ? `${safe.slice(0, AUTOMATION_DIAGNOSTIC_CAP - 1).trimEnd()}…` : safe;
 }
@@ -148,7 +149,7 @@ export function automationResult(selection, parsed, selector, ownTarget, knownSe
     result,
     ...(reason && { reason }),
     attempts,
-    diagnostics: details.map((detail) => diagnostic(detail, knownSecrets)).filter(Boolean).slice(0, AUTOMATION_DIAGNOSTICS_MAX),
+    diagnostics: [...new Set(details.map((detail) => diagnostic(detail, knownSecrets)).filter(Boolean))].slice(0, AUTOMATION_DIAGNOSTICS_MAX),
     ...(ownTarget && { target: "own" }),
   };
 }

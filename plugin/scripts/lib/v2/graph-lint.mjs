@@ -4,7 +4,7 @@
 // or a `graph` command; only `impact` refuses on some of its codes (R1). Pure.
 import { byCodeUnit, byDiagnostic, findCycles, inbound, lookup } from "./graph.mjs";
 import { diagnostic } from "./parse.mjs";
-import { P0_INFLATION_MAX_COUNT, P0_INFLATION_MAX_RATIO, P0_INFLATION_MIN_SUITE, featureRulesPath } from "./schema.mjs";
+import { LINT_CODES, P0_INFLATION_MAX_COUNT, P0_INFLATION_MAX_RATIO, P0_INFLATION_MIN_SUITE, featureRulesPath } from "./schema.mjs";
 import { checkAutomationKeys } from "./schema-guard.mjs";
 
 /** @import { Graph } from "./graph.mjs" */
@@ -131,4 +131,112 @@ export function countBySeverity(diagnostics) {
   const counts = { error: 0, warning: 0, info: 0 };
   for (const d of diagnostics) counts[d.severity]++;
   return counts;
+}
+
+/** Aggregate-ID diagnostics whose `d.ids` list is bounded independently of item count. */
+const AGGREGATE_ID_CODES = new Set(["p0_baseline_inflated"]);
+
+/**
+ * Filters `diagnostics` to `feature` (returning a shallow copy unchanged when `feature === null`).
+ * For `project.md`-anchored aggregate diagnostics (`AGGREGATE_ID_CODES`), projects `d.ids` to
+ * nodes belonging to `feature` so cross-feature IDs never leak into a scoped response.
+ * @param {Graph} g
+ * @param {readonly Diagnostic[]} diagnostics
+ * @param {string | null} feature
+ * @returns {Diagnostic[]}
+ */
+export function scopeDiagnosticsToFeature(g, diagnostics, feature) {
+  if (feature === null) return [...diagnostics];
+  const prefix = `features/${feature}/`;
+  /** @type {Diagnostic[]} */
+  const out = [];
+  for (const d of diagnostics) {
+    if (d.path === "project.md" && AGGREGATE_ID_CODES.has(d.code)) {
+      const scopedIds = d.ids.filter((id) => lookup(g, id)?.feature === feature);
+      if (scopedIds.length > 0) out.push({ ...d, ids: scopedIds });
+      continue;
+    }
+    if (d.path.startsWith(prefix) || d.ids.some((id) => lookup(g, id)?.feature === feature)) {
+      out.push(d);
+    }
+  }
+  return out;
+}
+
+/**
+ * Summary of diagnostics omitted or ID-capped for one `warning` or `info` code.
+ * `LINT_CODES` guarantees fixed severity per code.
+ * @typedef {{
+ *   code: string,
+ *   severity: "warning" | "info",
+ *   total: number,
+ *   omitted: number,
+ *   hint: string,
+ *   ids_total?: number,
+ *   ids_omitted?: number,
+ * }} OmittedDiagnosticSummary
+ */
+
+/**
+ * Capped diagnostic list paired with per-code omission summaries.
+ * @typedef {{ diagnostics: Diagnostic[], omitted: OmittedDiagnosticSummary[] }} CappedDiagnostics
+ */
+
+/**
+ * Caps `warning` and `info` diagnostics to at most `perCode` items per diagnostic code while
+ * keeping all `error` diagnostics uncapped. For allowlisted aggregate-ID `warning`/`info` codes
+ * (`AGGREGATE_ID_CODES`), also caps `d.ids` to `maxIds` and records `ids_total`/`ids_omitted`
+ * independently of item counts `total`/`omitted`. Preserves input order for retained items and
+ * reports omitted summaries sorted by `code`. `LINT_CODES` guarantees fixed severity per code.
+ * @param {readonly Diagnostic[]} list
+ * @param {{ perCode?: number, maxIds?: number }} [options]
+ * @returns {CappedDiagnostics}
+ */
+export function capDiagnostics(list, { perCode = 5, maxIds = 5 } = {}) {
+  const itemLimit = Number.isInteger(perCode) && perCode >= 0 ? perCode : 5;
+  const idLimit = Number.isInteger(maxIds) && maxIds >= 0 ? maxIds : 5;
+  /** @type {Diagnostic[]} */
+  const diagnostics = [];
+  /** @type {Map<string, { severity: "warning" | "info", total: number, kept: number, idsTotal: number, idsOmitted: number }>} */
+  const byCode = new Map();
+
+  for (const d of list) {
+    if (d.severity === "error") {
+      diagnostics.push(d);
+      continue;
+    }
+    let state = byCode.get(d.code);
+    if (!state) {
+      state = { severity: d.severity, total: 0, kept: 0, idsTotal: 0, idsOmitted: 0 };
+      byCode.set(d.code, state);
+    }
+    state.total += 1;
+    if (state.kept >= itemLimit) continue;
+    state.kept += 1;
+    if (AGGREGATE_ID_CODES.has(d.code) && d.ids.length > idLimit) {
+      state.idsTotal += d.ids.length;
+      state.idsOmitted += d.ids.length - idLimit;
+      diagnostics.push({ ...d, ids: d.ids.slice(0, idLimit) });
+    } else {
+      diagnostics.push(d);
+    }
+  }
+
+  /** @type {OmittedDiagnosticSummary[]} */
+  const omitted = [];
+  for (const [code, state] of byCode) {
+    const omittedItems = state.total - state.kept;
+    if (omittedItems > 0 || state.idsOmitted > 0) {
+      omitted.push({
+        code,
+        severity: state.severity,
+        total: state.total,
+        omitted: omittedItems,
+        hint: LINT_CODES[code]?.hint ?? "",
+        ...(state.idsOmitted > 0 && { ids_total: state.idsTotal, ids_omitted: state.idsOmitted }),
+      });
+    }
+  }
+  omitted.sort((a, b) => byCodeUnit(a.code, b.code));
+  return { diagnostics, omitted };
 }

@@ -30,7 +30,8 @@ import { isUsageError, usageError } from "./args.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { PASSTHROUGH_WRITE_CODES, toPosix } from "./schema.mjs";
-import { overlayTargets, parseLocalProject, readProject } from "./schema-guard.mjs";
+import { overlaySourceRepos, overlayTargets, parseLocalProject, readProject, validateAutomationFrontmatter } from "./schema-guard.mjs";
+import { parseTrackerCapabilities } from "./tracker-publish-schema.mjs";
 import { scanTextForSecrets, writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ChangesetWrite } from "../changeset.mjs" */
@@ -49,14 +50,24 @@ export const INIT_REFUSAL_CODES = Object.freeze([
   "schema_malformed",
   "schema_newer",
   "init_invalid_payload",
+  "source_repos_invalid",
+  "source_repo_local_path_forbidden",
+  "source_repo_slug_invalid",
+  "source_repo_slug_duplicate",
+  "source_repo_same_repo_duplicate",
+  "source_repo_remote_invalid",
+  "source_repo_default_branch_invalid",
   "project_local_key_forbidden",
   "project_local_target_unknown",
+  "project_local_source_repo_unknown",
+  "project_local_source_repo_same_repo_conflict",
   "project_local_invalid",
   "access_local_invalid",
   "access_local_requires_access_md",
   "local_overlay_tracked",
   "local_overlay_not_ignored",
   "local_overlay_symlink_outside",
+  "tracker_policy_invalid",
   "secret_detected",
   "write_failed",
   "pointer_invalid_payload",
@@ -278,22 +289,47 @@ function readFrontmatterMap(text) {
 
 /**
  * Builds the JSON-serializable `project` summary returned by `init state`.
+ * Exposes declared `source_repos` metadata (`slug`, `same_repo`, `remote`, `default_branch`)
+ * without leaking machine-local checkout paths.
  * @param {Project} project
  * @param {Record<string, unknown>} fmData
  * @returns {Record<string, unknown>}
  */
 function buildProjectSummary(project, fmData) {
+  const automationProblem = validateAutomationFrontmatter(fmData);
+  const diagnostics = automationProblem === null
+    ? project.diagnostics
+    : [
+        ...project.diagnostics,
+        {
+          code: "automation_config_malformed",
+          severity: "warning",
+          path: "project.md",
+          line: 1,
+          ids: [],
+          related: [],
+          field: automationProblem.field,
+          hint: automationProblem.hint,
+        },
+      ];
   return {
     schema_version: project.version,
     targets: project.targets,
     invalid_targets: project.invalidTargets,
+    source_repos: project.sourceRepos.map((decl) => ({
+      slug: decl.slug,
+      same_repo: decl.same_repo,
+      remote: decl.remote,
+      default_branch: decl.default_branch,
+    })),
+    invalid_source_repos: project.invalidSourceRepos,
     ...(fmData.stack !== undefined && { stack: fmData.stack }),
     ...(fmData.test_runner !== undefined && { test_runner: fmData.test_runner }),
     ...(fmData.module_paths !== undefined && { module_paths: fmData.module_paths }),
     ...(fmData.annotation_map !== undefined && { annotation_map: fmData.annotation_map }),
     ...(fmData.automation_key_pattern !== undefined && { automation_key_pattern: fmData.automation_key_pattern }),
     ...(fmData.automation_key_mint !== undefined && { automation_key_mint: fmData.automation_key_mint }),
-    diagnostics: project.diagnostics,
+    diagnostics,
   };
 }
 
@@ -795,11 +831,12 @@ function runApply(deps, ctx) {
 
   if (hasProjectMd) {
     const projectMd = /** @type {string} */ (payload.project_md);
+    const projectFmData = readFrontmatterMap(projectMd);
     const rawProjectSecret = scanTextForSecrets(
       "project.md",
       projectMd,
       knownSecrets,
-      readFrontmatterMap(projectMd),
+      projectFmData,
     );
     if (rawProjectSecret !== null) return refuse(rawProjectSecret);
 
@@ -807,12 +844,32 @@ function runApply(deps, ctx) {
     if ("refusal" in rawRead) {
       return refuse({ ...rawRead.refusal, path: "project.md" });
     }
+    if (projectFmData.tracker !== undefined) {
+      const capRes = parseTrackerCapabilities(projectFmData.tracker);
+      if (!capRes.ok) {
+        return refuse({ ...capRes.refusal, path: "project.md" });
+      }
+    }
+    const automationRefusal = validateAutomationFrontmatter(projectFmData);
+    if (automationRefusal !== null) {
+      return refuse(automationRefusal);
+    }
     if (rawRead.project.invalidTargets.length > 0) {
       return refuse({
         code: "schema_malformed",
         path: "project.md",
         invalid_targets: rawRead.project.invalidTargets,
         hint: `Invalid \`targets\` in \`project.md\`: ${rawRead.project.invalidTargets.map((t) => `${t.key} (${t.reason})`).join("; ")}.`,
+      });
+    }
+    if (rawRead.project.invalidSourceRepos.length > 0) {
+      const first = rawRead.project.invalidSourceRepos[0];
+      return refuse({
+        code: first.code,
+        path: "project.md",
+        key: first.key,
+        invalid_source_repos: rawRead.project.invalidSourceRepos,
+        hint: first.reason,
       });
     }
     sharedProject = rawRead.project;
@@ -861,8 +918,11 @@ function runApply(deps, ctx) {
     );
     if (localFmSecret !== null) return refuse(localFmSecret);
 
-    const merged = overlayTargets(/** @type {Project} */ (sharedProject), parsedLocal.targets);
-    if ("refusal" in merged) return refuse(merged.refusal);
+    const mergedTargets = overlayTargets(/** @type {Project} */ (sharedProject), parsedLocal.targets);
+    if ("refusal" in mergedTargets) return refuse(mergedTargets.refusal);
+
+    const mergedRepos = overlaySourceRepos(mergedTargets.project, parsedLocal.source_repos);
+    if ("refusal" in mergedRepos) return refuse(mergedRepos.refusal);
 
     writes.push({ path: "project.local.md", content: localMd });
   }

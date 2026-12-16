@@ -9,20 +9,19 @@
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
-import { scrubText, stripUrlQueries } from "../credentials.mjs";
+import { scrubText } from "../credentials.mjs";
 import { isMap, parseYaml } from "../dialect.mjs";
 import { checkEdits } from "../edit-guard.mjs";
-import { withTrimmedSecrets } from "../execution-guard.mjs";
-import { repositoryOf } from "../git.mjs";
+import { isTracked, repositoryOf, runGit } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
-import { parseMintRecipe } from "../keys.mjs";
+import { parseMintRecipe, prefixRule, resolveAutomationKeyMode } from "../keys.mjs";
 import { splitFile } from "../markdown.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { defaultRunnerConfig } from "../runners/descriptors.mjs";
 import { addedCredential } from "../secret-scan.mjs";
 import { resolveAdapter, testRunnerMatchesStack } from "../stack.mjs";
 import { isUsageError, usageError } from "./args.mjs";
-import { readConventionsTopics } from "./design.mjs";
+import { createConventionsScrubber, readConventionsTopics } from "./conventions.mjs";
 import { lintModifiedFeatures } from "./feature.mjs";
 import { byCodeUnit, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
@@ -82,8 +81,9 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  *   test_runner: TestRunner | null,
  *   module_paths: string[],
  *   annotation_map: Record<string, string[]>,
+ *   aut_pattern_raw: unknown,
+ *   aut_mint_raw: unknown,
  *   aut_recipe: MintRecipe | null,
- *   aut_recipe_error: string | null,
  *   default_target: string | null,
  *   codegen: {
  *     default_target: string | null,
@@ -160,6 +160,8 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  * @typedef {{
  *   files: number,
  *   functions: CodeIndex["functions"],
+ *   classes?: CodeIndex["classes"],
+ *   headers?: CodeIndex["headers"],
  * }} ShallowCodeIndex
  */
 
@@ -168,6 +170,8 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  * @typedef {{
  *   fs: CodegenFsDeps,
  *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
+ *   isTracked?: (dir: string, path: string) => boolean,
+ *   readTrackedBaseline?: (dir: string, path: string) => string | null,
  *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
  *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
  *   loadWorkingGraph: typeof loadWorkingGraph,
@@ -256,8 +260,9 @@ export function readAutomationProjectConfig(projectRawText) {
     test_runner: null,
     module_paths: [],
     annotation_map: {},
+    aut_pattern_raw: undefined,
+    aut_mint_raw: undefined,
     aut_recipe: null,
-    aut_recipe_error: null,
     default_target: null,
     codegen: {
       default_target: null,
@@ -315,12 +320,15 @@ export function readAutomationProjectConfig(projectRawText) {
     }
   }
 
+  if (d.automation_key_pattern !== undefined) {
+    empty.aut_pattern_raw = d.automation_key_pattern;
+  }
+
   if (d.automation_key_mint !== undefined) {
-    const recipeRes = parseMintRecipe(d.automation_key_mint);
-    if ("recipe" in recipeRes && recipeRes.recipe) {
-      empty.aut_recipe = recipeRes.recipe;
-    } else if ("error" in recipeRes && recipeRes.error) {
-      empty.aut_recipe_error = recipeRes.error;
+    empty.aut_mint_raw = d.automation_key_mint;
+    const parsedMint = parseMintRecipe(d.automation_key_mint);
+    if (parsedMint.recipe) {
+      empty.aut_recipe = parsedMint.recipe;
     }
   }
 
@@ -356,6 +364,203 @@ export function readAutomationProjectConfig(projectRawText) {
   return empty;
 }
 
+const BASELINE_MAX_BUFFER = 32 * 1024 * 1024;
+
+/**
+ * @typedef {|
+ *   { ok: true, tracked: boolean, submodule: boolean, caseConflict: string | null } |
+ *   { ok: false, hint: string }
+ * } ProbeTrackedResult
+ */
+
+/**
+ * Probes git index (`ls-files --stage`) and `HEAD` (`ls-tree` per path segment, non-recursive)
+ * strictly for `relPath` and its ancestor directories—avoiding full-repo enumerations in large
+ * monorepos while catching submodules (`160000`), case variants, deleted files, and git errors.
+ * @param {string} repoTop
+ * @param {string} relPath
+ * @returns {ProbeTrackedResult}
+ */
+function probeTrackedPath(repoTop, relPath) {
+  const segments = relPath.split("/").filter(Boolean);
+  const idx = runGit(repoTop, ["ls-files", "--stage", "-z", "--", relPath, `:(icase)${relPath}`], {
+    maxBuffer: BASELINE_MAX_BUFFER,
+  });
+  if (idx.error || idx.status !== 0 || typeof idx.stdout !== "string") {
+    return { ok: false, hint: "Unable to read git tracked-file index (`git ls-files` failed)." };
+  }
+
+  const lowerRel = relPath.toLowerCase();
+  let inIndex = false;
+  /** @type {string | null} */
+  let caseConflict = null;
+  for (const raw of idx.stdout.split("\0")) {
+    if (!raw) continue;
+    const tab = raw.indexOf("\t");
+    if (tab === -1) continue;
+    const mode = raw.slice(0, tab).split(/\s+/)[0];
+    const posix = toPosix(raw.slice(tab + 1));
+    const lowerPosix = posix.toLowerCase();
+    if (mode === "160000" && lowerPosix === lowerRel) {
+      return { ok: true, tracked: false, submodule: true, caseConflict: null };
+    }
+    if (posix === relPath) {
+      inIndex = true;
+    } else if (lowerPosix === lowerRel && caseConflict === null) {
+      caseConflict = posix;
+    }
+  }
+  for (let i = 1; i < segments.length; i++) {
+    const anc = segments.slice(0, i).join("/");
+    const rev = runGit(repoTop, ["rev-parse", "--verify", "--quiet", `:0:${anc}`]);
+    if (rev.error || (rev.status !== 0 && rev.status !== 1)) {
+      return { ok: false, hint: "Unable to verify git index entry while inspecting tracked files." };
+    }
+    if (rev.status === 0) {
+      const ancIdx = runGit(repoTop, ["ls-files", "--stage", "-z", "--", anc], {
+        maxBuffer: BASELINE_MAX_BUFFER,
+      });
+      if (ancIdx.error || ancIdx.status !== 0 || typeof ancIdx.stdout !== "string") {
+        return { ok: false, hint: "Unable to read git tracked-file index (`git ls-files` failed)." };
+      }
+      for (const raw of ancIdx.stdout.split("\0")) {
+        if (!raw) continue;
+        const tab = raw.indexOf("\t");
+        if (tab === -1) continue;
+        const mode = raw.slice(0, tab).split(/\s+/)[0];
+        if (mode === "160000") {
+          return { ok: true, tracked: false, submodule: true, caseConflict: null };
+        }
+      }
+    }
+  }
+  if (caseConflict !== null && !inIndex) {
+    return { ok: true, tracked: false, submodule: false, caseConflict };
+  }
+
+  const hasHead = runGit(repoTop, ["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+  if (hasHead.error || (hasHead.status !== 0 && hasHead.status !== 1)) {
+    return { ok: false, hint: "Unable to verify git `HEAD` commit while inspecting tracked files." };
+  }
+  let inHead = false;
+  if (hasHead.status === 0) {
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      const treeRef = i === 0 ? "HEAD^{tree}" : `HEAD:${segments.slice(0, i).join("/")}`;
+      const tree = runGit(repoTop, ["ls-tree", "-z", treeRef], { maxBuffer: BASELINE_MAX_BUFFER });
+      if (tree.error || tree.status !== 0 || typeof tree.stdout !== "string") {
+        return { ok: false, hint: "Unable to read git `HEAD` tree (`git ls-tree` failed)." };
+      }
+      /** @type {{ mode: string, name: string } | null} */
+      let exactMatch = null;
+      /** @type {{ mode: string, name: string } | null} */
+      let icaseMatch = null;
+      for (const raw of tree.stdout.split("\0")) {
+        if (!raw) continue;
+        const tab = raw.indexOf("\t");
+        if (tab === -1) continue;
+        const mode = raw.slice(0, tab).split(/\s+/)[0];
+        const name = raw.slice(tab + 1);
+        if (name === seg) {
+          exactMatch = { mode, name };
+          break;
+        }
+        if (icaseMatch === null && name.toLowerCase() === seg.toLowerCase()) {
+          icaseMatch = { mode, name };
+        }
+      }
+      if (!exactMatch) {
+        if (icaseMatch) {
+          if (icaseMatch.mode === "160000") {
+            return { ok: true, tracked: false, submodule: true, caseConflict: null };
+          }
+          if (i === segments.length - 1 || icaseMatch.mode === "040000") {
+            const matchedPath = [...segments.slice(0, i), icaseMatch.name, ...segments.slice(i + 1)].join("/");
+            return { ok: true, tracked: false, submodule: false, caseConflict: matchedPath };
+          }
+        }
+        break;
+      }
+      if (exactMatch.mode === "160000") {
+        return { ok: true, tracked: false, submodule: true, caseConflict: null };
+      }
+      if (i === segments.length - 1) {
+        if (exactMatch.mode !== "040000") inHead = true;
+      } else if (exactMatch.mode !== "040000") {
+        break;
+      }
+    }
+  }
+  return { ok: true, tracked: inIndex || inHead, submodule: false, caseConflict: null };
+}
+
+/**
+ * Normalizes `baseline` line endings to match the edit's target/disk EOL when `initialDisk` exists,
+ * avoiding false `addedLines` diffs in `secret-scan` under `core.autocrlf` / `.gitattributes`.
+ * @param {string | null} baseline
+ * @param {"\r\n" | "\n"} eol
+ * @param {string | null} initialDisk
+ * @returns {string | null}
+ */
+function normalizeBaselineEol(baseline, eol, initialDisk) {
+  if (baseline === null || initialDisk === null) return baseline;
+  return eol === "\r\n"
+    ? baseline.replace(/\r\n/g, "\n").replace(/\n/g, "\r\n")
+    : baseline.replace(/\r\n/g, "\n");
+}
+
+/**
+ * Checks on-disk directory listings so case-insensitive filesystems cannot open a file under a
+ * different case spelling than its stored directory entry.
+ * @param {Pick<CodegenFsDeps, "exists"> & { readdir?: CodegenFsDeps["readdir"] }} fs
+ * @param {string} repoTop
+ * @param {string} relPath
+ * @returns {string | null}
+ */
+function findDiskCaseConflict(fs, repoTop, relPath) {
+  if (typeof fs.readdir !== "function") return null;
+  const segments = relPath.split("/");
+  let curDir = repoTop;
+  /** @type {string[]} */
+  const walked = [];
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!fs.exists(join(curDir, seg))) return null;
+    /** @type {Array<{ name: string }>} */
+    let entries;
+    try {
+      entries = fs.readdir(curDir, { withFileTypes: true });
+    } catch {
+      return null;
+    }
+    if (!entries.some((e) => e.name === seg)) {
+      const alt = entries.find((e) => e.name.toLowerCase() === seg.toLowerCase());
+      if (alt) return [...walked, alt.name, ...segments.slice(i + 1)].join("/");
+    }
+    walked.push(seg);
+    curDir = join(curDir, seg);
+  }
+  return null;
+}
+
+/**
+ * Reads the committed or staged baseline of a git-tracked file (`HEAD:<path>` falling back to
+ * index `:<path>`), or returns `null` when unavailable.
+ * @param {string} repoTop
+ * @param {string} relPath
+ * @returns {string | null}
+ */
+export function readTrackedBaseline(repoTop, relPath) {
+  const inHead = runGit(repoTop, ["cat-file", "-e", `HEAD:${relPath}`]);
+  if (inHead.status === 0) {
+    const res = runGit(repoTop, ["show", `HEAD:${relPath}`], { maxBuffer: BASELINE_MAX_BUFFER });
+    if (res.status === 0) return res.stdout;
+    return null;
+  }
+  const inIndex = runGit(repoTop, ["show", `:${relPath}`], { maxBuffer: BASELINE_MAX_BUFFER });
+  return inIndex.status === 0 ? inIndex.stdout : null;
+}
+
 /**
  * Reads raw `.qa/project.md` text safely.
  * @param {(path: string, encoding: "utf8") => string} readFile
@@ -381,28 +586,19 @@ export function resolveRepoTop(findRepo, qaRoot) {
 }
 
 /**
- * Safely creates a text scrubber backed by `loadKnownSecrets` + `scrubText` + `stripUrlQueries`,
- * and returns the loaded `entries`.
+ * Safely creates text scrubbers backed by `loadKnownSecrets` + `scrubText` + URL query
+ * stripping (`scrub` strips all queries for runtime/committed files; `scrubConventions`
+ * preserves safe documentation queries), and returns the loaded `entries`.
  * @param {{
  *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
  *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
  * }} deps
  * @param {string} qaRoot
- * @returns {{ entries: KnownSecretInput[], scrub: (text: unknown) => string }}
+ * @returns {{ entries: KnownSecretInput[], scrub: (text: unknown) => string, scrubConventions: (text: unknown) => string }}
  */
 export function createScrubber(deps, qaRoot) {
-  /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
-  let bundle = { entries: [], headerNames: [] };
-  try {
-    bundle = deps.loadKnownSecrets(qaRoot);
-  } catch {
-    // Fall back to baseline 7-pattern and auth-header scrubbing when `.qa/auth` is absent.
-  }
-  const entries = withTrimmedSecrets(bundle.entries);
-  return {
-    entries,
-    scrub: (text) => stripUrlQueries(deps.scrubText(text ?? "", entries, bundle.headerNames)),
-  };
+  const { entries, scrub, scrubConventions } = createConventionsScrubber(deps, qaRoot);
+  return { entries, scrub, scrubConventions };
 }
 
 /**
@@ -527,18 +723,66 @@ function countOccurrences(haystack, needle) {
 }
 
 /**
+ * Checks whether caller injected custom git tracking or baseline seams for testing.
+ * @param {{
+ *   isTracked?: (dir: string, path: string) => boolean,
+ *   readTrackedBaseline?: (dir: string, path: string) => string | null,
+ * }} deps
+ * @returns {boolean}
+ */
+function hasCustomGitDeps(deps) {
+  return Boolean(
+    (deps.isTracked && deps.isTracked !== isTracked) ||
+    (deps.readTrackedBaseline && deps.readTrackedBaseline !== readTrackedBaseline),
+  );
+}
+
+/**
  * Resolves `source_edits` entries against the working tree, supporting both full-file and unique
- * minimal-snippet edits (sequentially chained per file, preserving CRLF EOL), and fails closed
- * on missing/ambiguous `before` matches or empty `before` on existing files.
- * @param {{ fs: Pick<CodegenFsDeps, "exists" | "readFile"> }} deps
+ * minimal-snippet edits (sequentially chained per file, preserving CRLF EOL), narrow verified-create
+ * (`before: ""` on an existing untracked file inside a git repository matching disk `after` modulo
+ * LF/CRLF normalization when `allowVerifiedCreate: true`), and fails closed on tracked/non-git
+ * `empty_before` or missing/ambiguous `before` matches while pinning git-tracked files to their
+ * `HEAD`/index baseline for `guardSourceEdits`.
+ * @param {{
+ *   fs: Pick<CodegenFsDeps, "exists" | "readFile"> & { readdir?: CodegenFsDeps["readdir"] },
+ *   repositoryOf?: (dir: string) => { top: string, prefix: string } | null,
+ *   isTracked?: (dir: string, path: string) => boolean,
+ *   readTrackedBaseline?: (dir: string, path: string) => string | null,
+ * }} deps
  * @param {string} repoTop
  * @param {readonly SourceEditEntry[]} edits
- * @returns {{ ok: true, edits: SourceEditEntry[] } | { ok: false, refusal: CodegenRefusal }}
+ * @param {{ allowVerifiedCreate?: boolean, pinTrackedBaseline?: boolean }} [options]
+ * @returns {{ ok: true, edits: SourceEditEntry[], verifiedCreatePaths: string[] } | { ok: false, refusal: CodegenRefusal }}
  */
-export function resolveSourceEdits(deps, repoTop, edits) {
-  if (edits.length === 0) return { ok: true, edits: [] };
+export function resolveSourceEdits(deps, repoTop, edits, options = {}) {
+  if (edits.length === 0) return { ok: true, edits: [], verifiedCreatePaths: [] };
 
-  /** @type {Map<string, { path: string, initialDisk: string | null, current: string | null, eol: "\r\n" | "\n" }>} */
+  const findRepo = deps.repositoryOf ?? repositoryOf;
+  const useCustomGitDeps = hasCustomGitDeps(deps);
+  const checkTracked = deps.isTracked ?? isTracked;
+  const readBaseline = deps.readTrackedBaseline ?? readTrackedBaseline;
+  const allowVerifiedCreate = options.allowVerifiedCreate === true;
+  const pinTrackedBaseline = options.pinTrackedBaseline === true || allowVerifiedCreate;
+  /** @type {boolean | null} */
+  let cachedInGitRepo = null;
+  /** @type {Map<string, ProbeTrackedResult>} */
+  const trackedProbeCache = new Map();
+  const isInGitRepo = () => {
+    if (cachedInGitRepo === null) cachedInGitRepo = findRepo(repoTop) !== null;
+    return cachedInGitRepo;
+  };
+  /** @param {string} path */
+  const probePath = (path) => {
+    let res = trackedProbeCache.get(path);
+    if (!res) {
+      res = probeTrackedPath(repoTop, path);
+      trackedProbeCache.set(path, res);
+    }
+    return res;
+  };
+
+  /** @type {Map<string, { path: string, initialDisk: string | null, current: string | null, eol: "\r\n" | "\n", inGitRepo: boolean, tracked: boolean, headBaseline: string | null, verifiedCreate: boolean, touched: boolean }>} */
   const stateByPath = new Map();
 
   for (const edit of edits) {
@@ -569,11 +813,90 @@ export function resolveSourceEdits(deps, repoTop, edits) {
       };
     }
     if (!state) {
+      if (pinTrackedBaseline) {
+        const diskConflict = findDiskCaseConflict(deps.fs, repoTop, relPath);
+        if (diskConflict !== null) {
+          return {
+            ok: false,
+            refusal: {
+              code: "edit_guard_blocked",
+              path: relPath,
+              reason: "case_conflict",
+              hint: `Source edit path \`${relPath}\` differs only in casing from on-disk path \`${diskConflict}\`.`,
+            },
+          };
+        }
+      }
+      const inGitRepo = pinTrackedBaseline ? isInGitRepo() : false;
+      let tracked = false;
+      if (pinTrackedBaseline && inGitRepo) {
+        if (useCustomGitDeps) {
+          tracked = checkTracked(repoTop, relPath);
+        } else {
+          const probe = probePath(relPath);
+          if (!probe.ok) {
+            return {
+              ok: false,
+              refusal: {
+                code: "edit_guard_blocked",
+                path: relPath,
+                reason: "baseline_unreadable",
+                hint: probe.hint,
+              },
+            };
+          }
+          if (probe.submodule) {
+            return {
+              ok: false,
+              refusal: {
+                code: "edit_guard_blocked",
+                path: relPath,
+                reason: "submodule_unsupported",
+                hint: `Source edit path \`${relPath}\` lies inside a git submodule and cannot be modified or verified safely.`,
+              },
+            };
+          }
+          if (probe.caseConflict !== null) {
+            return {
+              ok: false,
+              refusal: {
+                code: "edit_guard_blocked",
+                path: relPath,
+                reason: "case_conflict",
+                hint: `Source edit path \`${relPath}\` differs only in casing from tracked path \`${probe.caseConflict}\`.`,
+              },
+            };
+          }
+          tracked = probe.tracked;
+        }
+      }
+      const headBaseline = tracked ? readBaseline(repoTop, relPath) : null;
+      if (tracked && headBaseline === null) {
+        return {
+          ok: false,
+          refusal: {
+            code: "edit_guard_blocked",
+            path: relPath,
+            reason: "baseline_unreadable",
+            hint: `Unable to read git baseline for tracked file \`${relPath}\`.`,
+          },
+        };
+      }
       const abs = join(repoTop, ...relPath.split("/"));
       const existed = deps.fs.exists(abs);
       const initialDisk = existed ? deps.fs.readFile(abs, "utf8") : null;
       const eol = initialDisk !== null && initialDisk.includes("\r\n") ? "\r\n" : "\n";
-      state = { path: relPath, initialDisk, current: initialDisk, eol };
+      state = {
+        path: relPath,
+        initialDisk,
+        current: initialDisk,
+        eol,
+        inGitRepo,
+        tracked,
+        headBaseline,
+        verifiedCreate: false,
+        touched: false,
+      };
       stateByPath.set(key, state);
     }
 
@@ -604,6 +927,7 @@ export function resolveSourceEdits(deps, repoTop, edits) {
         }
       }
       state.current = null;
+      state.touched = true;
       continue;
     }
 
@@ -620,17 +944,31 @@ export function resolveSourceEdits(deps, repoTop, edits) {
         };
       }
       state.current = edit.after;
+      state.touched = true;
       continue;
     }
 
+    if (!state.touched && edit.before === "" && allowVerifiedCreate && state.inGitRepo && !state.tracked) {
+      if (edit.after.replace(/\r\n/g, "\n") === state.current.replace(/\r\n/g, "\n")) {
+        state.verifiedCreate = true;
+        state.touched = true;
+        continue;
+      }
+    }
+
     if (edit.before === null || edit.before === "") {
+      const hint = state.tracked
+        ? `Existing tracked file \`${relPath}\` requires non-empty \`before\` (full file content or an exact unique snippet).`
+        : !state.inGitRepo && allowVerifiedCreate && edit.before === ""
+          ? `Existing file \`${relPath}\` outside a git repository requires non-empty \`before\` (full file content or an exact unique snippet).`
+          : `Existing file \`${relPath}\` requires non-empty \`before\` (full file content or an exact unique snippet).`;
       return {
         ok: false,
         refusal: {
           code: "edit_guard_blocked",
           path: relPath,
           reason: "empty_before",
-          hint: `Existing file \`${relPath}\` requires non-empty \`before\` (full file content or an exact unique snippet).`,
+          hint,
         },
       };
     }
@@ -674,12 +1012,28 @@ export function resolveSourceEdits(deps, repoTop, edits) {
 
     const idx = state.current.indexOf(needle);
     state.current = state.current.slice(0, idx) + replacement + state.current.slice(idx + needle.length);
+    state.touched = true;
   }
 
   const merged = [...stateByPath.values()]
-    .map((s) => ({ path: s.path, before: s.initialDisk, after: s.current }))
+    .map((s) => {
+      const baseline = normalizeBaselineEol(s.headBaseline, s.eol, s.initialDisk);
+      return {
+        path: s.path,
+        before: s.current === null
+          ? (baseline ?? s.initialDisk)
+          : s.verifiedCreate
+            ? null
+            : (baseline ?? s.initialDisk),
+        after: s.current,
+      };
+    })
     .sort((a, b) => byCodeUnit(a.path, b.path));
-  return { ok: true, edits: merged };
+  const verifiedCreatePaths = [...stateByPath.values()]
+    .filter((s) => s.verifiedCreate && s.current !== null)
+    .map((s) => s.path)
+    .sort(byCodeUnit);
+  return { ok: true, edits: merged, verifiedCreatePaths };
 }
 
 /**
@@ -997,10 +1351,11 @@ function runBrief(deps, args, ctx) {
 
   const projectRawText = readProjectRawText(deps.fs.readFile, ctx.root);
   const config = readAutomationProjectConfig(projectRawText);
-  if (config.aut_recipe_error !== null) {
+  const keyMode = resolveAutomationKeyMode(config.aut_pattern_raw, config.aut_mint_raw);
+  if (keyMode.error !== null) {
     return refuse("brief", {
       code: "automation_key_invalid",
-      hint: config.aut_recipe_error,
+      hint: keyMode.error,
     });
   }
 
@@ -1069,8 +1424,8 @@ function runBrief(deps, args, ctx) {
     return map.get(caseId)?.rawBlock ?? "";
   };
 
-  const { scrub } = createScrubber(deps, ctx.root);
-  const conventions = readConventionsTopics(deps, ctx.root, CODEGEN_CONVENTIONS_TOPICS, scrub);
+  const { scrubConventions } = createScrubber(deps, ctx.root);
+  const conventions = readConventionsTopics(deps, ctx.root, CODEGEN_CONVENTIONS_TOPICS, scrubConventions);
 
   const cases = scopedCases.map((c) => {
     const verifiesIds = outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit);
@@ -1106,6 +1461,41 @@ function runBrief(deps, args, ctx) {
     };
   });
 
+  /** @type {Record<string, unknown> | undefined} */
+  let recipeBrief;
+  if (keyMode.kind === "recipe" && keyMode.recipe !== null) {
+    /** @type {Map<string, { prefix: string, file: string, class: string | null }>} */
+    const prefixMap = new Map();
+    for (const cls of codeIndex.classes ?? []) {
+      for (const kp of cls.keyPrefixes) {
+        const dedupeKey = `${cls.file}\0${cls.path}\0${kp.key}`;
+        if (!prefixMap.has(dedupeKey)) {
+          prefixMap.set(dedupeKey, { prefix: kp.key, file: cls.file, class: cls.path });
+        }
+      }
+    }
+    for (const hdr of codeIndex.headers ?? []) {
+      for (const kp of hdr.keyPrefixes) {
+        const dedupeKey = `${hdr.file}\0\0${kp.key}`;
+        if (!prefixMap.has(dedupeKey)) {
+          prefixMap.set(dedupeKey, { prefix: kp.key, file: hdr.file, class: null });
+        }
+      }
+    }
+    const existingKeyPrefixes = [...prefixMap.values()].sort((a, b) =>
+      byCodeUnit(a.file, b.file) || byCodeUnit(a.class ?? "", b.class ?? "") || byCodeUnit(a.prefix, b.prefix),
+    );
+    recipeBrief = {
+      prefix_rule: prefixRule(keyMode.recipe),
+      prefix_length: [keyMode.recipe.min, keyMode.recipe.max],
+      separator: keyMode.recipe.separator,
+      length: keyMode.recipe.length,
+      case: keyMode.recipe.upper ? "upper" : "lower",
+      prefix_carriers: config.annotation_map.automation_key_prefix ?? [],
+      existing_key_prefixes: existingKeyPrefixes,
+    };
+  }
+
   return {
     exit: 0,
     json: {
@@ -1118,6 +1508,7 @@ function runBrief(deps, args, ctx) {
       cases,
       conventions,
       existing_keys: [...existingKeySet].sort(byCodeUnit),
+      ...(recipeBrief !== undefined && { automation_key_mint: recipeBrief }),
     },
   };
 }
@@ -1195,19 +1586,24 @@ function runWrite(deps, ctx) {
 
   const projectRawText = readProjectRawText(deps.fs.readFile, ctx.root);
   const config = readAutomationProjectConfig(projectRawText);
-  if (config.aut_recipe_error !== null) {
+  const keyMode = resolveAutomationKeyMode(config.aut_pattern_raw, config.aut_mint_raw);
+  if (keyMode.error !== null) {
     return refuse("write", {
       code: "automation_key_invalid",
-      hint: config.aut_recipe_error,
+      hint: keyMode.error,
     });
   }
 
   const repoTop = resolveRepoTop(deps.repositoryOf, ctx.root);
   const { entries: knownSecrets } = createScrubber(deps, ctx.root);
 
-  const resolvedRes = resolveSourceEdits(deps, repoTop, sourceEdits);
+  const resolvedRes = resolveSourceEdits(deps, repoTop, sourceEdits, {
+    allowVerifiedCreate: true,
+    pinTrackedBaseline: true,
+  });
   if (!resolvedRes.ok) return refuse("write", resolvedRes.refusal);
   const resolvedSourceEdits = resolvedRes.edits;
+  const verifiedCreatePaths = resolvedRes.verifiedCreatePaths;
 
   if (resolvedSourceEdits.length > 0) {
     const stackRes = resolveConfiguredStack(deps, config, repoTop);
@@ -1382,9 +1778,52 @@ function runWrite(deps, ctx) {
     }
   }
 
+  /** @type {Map<string, Set<string>>} */
+  const prevAutomatesByCase = new Map();
+  /** @type {Map<string, string>} */
+  const caseFileById = new Map();
+  for (const n of working.graph.nodes) {
+    if (n.kind === "case") {
+      prevAutomatesByCase.set(n.id, new Set(n.automates));
+      caseFileById.set(n.id, n.path);
+    }
+  }
+  /** @type {Array<{ caseId: string, key: string }>} */
+  const newlyBoundEntries = [];
+  if (featureWrites.length > 0 && boundCases.size > 0) {
+    for (const frag of nextFragments) {
+      for (const node of frag.nodes) {
+        if (node.kind !== "case" || !boundCases.has(node.id)) continue;
+        const prevSet = prevAutomatesByCase.get(node.id) ?? new Set();
+        for (const key of node.automates) {
+          if (!prevSet.has(key)) newlyBoundEntries.push({ caseId: node.id, key });
+        }
+      }
+    }
+  }
+
+  if (newlyBoundEntries.length > 0) {
+    if (resolvedSourceEdits.length === 0) {
+      const stackRes = resolveConfiguredStack(deps, config, repoTop);
+      if (!stackRes.ok) {
+        rollbackSourceEdits(deps, sourceSnapshots);
+        return refuse("write", stackRes.refusal);
+      }
+    }
+    if (config.module_paths.length === 0 || (config.annotation_map.automation_key ?? []).length === 0) {
+      rollbackSourceEdits(deps, sourceSnapshots);
+      const first = newlyBoundEntries[0];
+      return refuse("write", {
+        code: "automation_key_invalid",
+        case_id: first.caseId,
+        key: first.key,
+        hint: `Bound automation key \`${first.key}\` on \`${first.caseId}\` cannot be verified in test code. Ensure \`module_paths\` and \`annotation_map\` are configured and omit any leading \`@\` from \`automates:\` and \`automation_key_pattern\`.`,
+      });
+    }
+  }
+
   if (
-    featureWrites.length > 0 &&
-    boundCases.size > 0 &&
+    (newlyBoundEntries.length > 0 || verifiedCreatePaths.length > 0) &&
     config.stack &&
     config.module_paths.length > 0 &&
     (config.annotation_map.automation_key ?? []).length > 0
@@ -1404,24 +1843,172 @@ function runWrite(deps, ctx) {
           patterns,
         );
         const indexedKeys = new Set(codeIndex.functions.flatMap((fn) => fn.automationKeys.map((k) => k.key)));
-        /** @type {Map<string, Set<string>>} */
-        const prevAutomatesByCase = new Map();
-        for (const n of working.graph.nodes) {
-          if (n.kind === "case") prevAutomatesByCase.set(n.id, new Set(n.automates));
-        }
-        for (const frag of nextFragments) {
-          for (const node of frag.nodes) {
-            if (node.kind !== "case" || !boundCases.has(node.id)) continue;
-            const prevSet = prevAutomatesByCase.get(node.id) ?? new Set();
-            for (const key of node.automates) {
-              if (!prevSet.has(key) && !indexedKeys.has(key)) {
+        const inGitRepo = deps.repositoryOf(repoTop) !== null;
+        const useCustomGitDeps = hasCustomGitDeps(deps);
+        if (verifiedCreatePaths.length > 0) {
+          /** @type {Map<string, Set<string>>} */
+          const postAutomatesByCase = new Map();
+          for (const [caseId, prevSet] of prevAutomatesByCase) {
+            postAutomatesByCase.set(caseId, new Set(prevSet));
+          }
+          for (const frag of nextFragments) {
+            for (const node of frag.nodes) {
+              if (node.kind === "case") postAutomatesByCase.set(node.id, new Set(node.automates));
+            }
+          }
+          const qaRepo = (inGitRepo && !useCustomGitDeps) ? deps.repositoryOf(ctx.root) : null;
+          /** @type {Map<string, Map<string, Set<string>> | null>} */
+          const headCaseAutomatesCache = new Map();
+          /** @param {string} caseId @returns {Map<string, Set<string>> | null} */
+          const readHeadAutomatesForCaseFile = (caseId) => {
+            if (!qaRepo) return null;
+            const caseFile = caseFileById.get(caseId);
+            if (!caseFile) return null;
+            if (headCaseAutomatesCache.has(caseFile)) {
+              return headCaseAutomatesCache.get(caseFile) ?? null;
+            }
+            const rawPrefix = qaRepo.prefix
+              ? toPosix(qaRepo.prefix).replace(/\r$/g, "").replace(/\/+$/, "")
+              : "";
+            const gitRelPath = rawPrefix ? `${rawPrefix}/${caseFile}` : caseFile;
+            const showRes = runGit(qaRepo.top, ["show", `HEAD:${gitRelPath}`]);
+            if (showRes.status !== 0 || typeof showRes.stdout !== "string") {
+              headCaseAutomatesCache.set(caseFile, null);
+              return null;
+            }
+            const parsedHead = parseFile(caseFile, showRes.stdout);
+            /** @type {Map<string, Set<string>>} */
+            const byCase = new Map();
+            for (const node of parsedHead.nodes) {
+              if (node.kind === "case") byCase.set(node.id, new Set(node.automates));
+            }
+            headCaseAutomatesCache.set(caseFile, byCase);
+            return byCase;
+          };
+          for (const caseId of [...prevAutomatesByCase.keys()].sort(byCodeUnit)) {
+            const prevSet = prevAutomatesByCase.get(caseId) ?? new Set();
+            const postSet = postAutomatesByCase.get(caseId) ?? new Set();
+            for (const key of [...prevSet].sort(byCodeUnit)) {
+              if (postSet.has(key) && !indexedKeys.has(key)) {
+                // Allow pre-existing committed `HEAD` `dead_automates` drift on untouched Cases so
+                // unrelated brownfield drift does not deadlock new Step 4 verified-create writes.
+                if (!boundCases.has(caseId) && readHeadAutomatesForCaseFile(caseId)?.get(caseId)?.has(key)) {
+                  continue;
+                }
                 rollbackSourceEdits(deps, sourceSnapshots);
                 return refuse("write", {
-                  code: "automation_key_invalid",
-                  case_id: node.id,
+                  code: "edit_guard_blocked",
+                  reason: "bound_key_missing",
+                  case_id: caseId,
                   key,
-                  hint: `Bound automation key \`${key}\` on \`${node.id}\` was not found in test code under \`module_paths\` / \`annotation_map\`. Ensure \`annotation_map\` is configured and omit any leading \`@\` from \`automates:\` and \`automation_key_pattern\`.`,
+                  hint: `Verified-create source edit leaves bound automation key \`${key}\` on \`${caseId}\` missing from test code under \`module_paths\` / \`annotation_map\`.`,
                 });
+              }
+            }
+          }
+        }
+        /** @type {Map<string, Set<string>>} */
+        const carrierFilesByKey = new Map();
+        for (const fn of codeIndex.functions) {
+          for (const k of fn.automationKeys) {
+            let files = carrierFilesByKey.get(k.key);
+            if (!files) {
+              files = new Set();
+              carrierFilesByKey.set(k.key, files);
+            }
+            files.add(fn.file);
+          }
+        }
+        const resolvedPathSet = new Set(resolvedSourceEdits.map((e) => e.path.toLowerCase()));
+        const checkTracked = deps.isTracked ?? isTracked;
+        const readBaselineFn = deps.readTrackedBaseline ?? readTrackedBaseline;
+        /** @type {Set<string>} */
+        const verifiedCleanCarriers = new Set();
+        if (featureWrites.length > 0 && boundCases.size > 0) {
+          for (const frag of nextFragments) {
+            for (const node of frag.nodes) {
+              if (node.kind !== "case" || !boundCases.has(node.id)) continue;
+              const prevSet = prevAutomatesByCase.get(node.id) ?? new Set();
+              for (const key of node.automates) {
+                if (!prevSet.has(key) && !indexedKeys.has(key)) {
+                  rollbackSourceEdits(deps, sourceSnapshots);
+                  return refuse("write", {
+                    code: "automation_key_invalid",
+                    case_id: node.id,
+                    key,
+                    hint: `Bound automation key \`${key}\` on \`${node.id}\` was not found in test code under \`module_paths\` / \`annotation_map\`. Ensure \`annotation_map\` is configured and omit any leading \`@\` from \`automates:\` and \`automation_key_pattern\`.`,
+                  });
+                }
+                if (!prevSet.has(key) && inGitRepo) {
+                  for (const carrierFile of carrierFilesByKey.get(key) ?? []) {
+                    const lowerCarrier = carrierFile.toLowerCase();
+                    if (resolvedPathSet.has(lowerCarrier) || verifiedCleanCarriers.has(lowerCarrier)) continue;
+                    const probe = useCustomGitDeps
+                      ? /** @type {ProbeTrackedResult} */ ({
+                        ok: true,
+                        tracked: Boolean(checkTracked(repoTop, carrierFile)),
+                        submodule: false,
+                        caseConflict: null,
+                      })
+                      : probeTrackedPath(repoTop, carrierFile);
+                  if (!probe.ok) {
+                    rollbackSourceEdits(deps, sourceSnapshots);
+                    return refuse("write", {
+                      code: "edit_guard_blocked",
+                      path: carrierFile,
+                      reason: "baseline_unreadable",
+                      hint: probe.hint,
+                    });
+                  }
+                  if (probe.submodule) {
+                    rollbackSourceEdits(deps, sourceSnapshots);
+                    return refuse("write", {
+                      code: "edit_guard_blocked",
+                      path: carrierFile,
+                      reason: "submodule_unsupported",
+                      hint: `Carrier file \`${carrierFile}\` lies inside a git submodule and cannot be verified.`,
+                    });
+                  }
+                  if (!probe.tracked) {
+                    rollbackSourceEdits(deps, sourceSnapshots);
+                    return refuse("write", {
+                      code: "edit_guard_blocked",
+                      path: carrierFile,
+                      key,
+                      reason: "unverified_carrier",
+                      hint: `Untracked carrier file \`${carrierFile}\` for newly bound key \`${key}\` must be verified via \`source_edits\` in \`codegen write\`.`,
+                    });
+                  }
+                  const baseline = readBaselineFn(repoTop, carrierFile);
+                  if (baseline === null) {
+                    rollbackSourceEdits(deps, sourceSnapshots);
+                    return refuse("write", {
+                      code: "edit_guard_blocked",
+                      path: carrierFile,
+                      reason: "baseline_unreadable",
+                      hint: `Unable to read git baseline for tracked file \`${carrierFile}\`.`,
+                    });
+                  }
+                  const diskText = deps.fs.readFile(join(repoTop, ...carrierFile.split("/")), "utf8");
+                  const diskEol = diskText.includes("\r\n") ? "\r\n" : "\n";
+                  const normalizedBaseline = normalizeBaselineEol(baseline, diskEol, diskText);
+                  if (normalizedBaseline !== null && normalizeText(diskText) !== normalizeText(normalizedBaseline)) {
+                    const carrierGuard = guardSourceEdits(deps, {
+                      repoTop,
+                      config,
+                      adapter: stackLoaded.adapter,
+                      project: working.project,
+                      edits: [{ path: carrierFile, before: normalizedBaseline, after: diskText }],
+                      knownSecrets,
+                    });
+                    if (carrierGuard !== null) {
+                      rollbackSourceEdits(deps, sourceSnapshots);
+                      return refuse("write", carrierGuard);
+                    }
+                  }
+                    verifiedCleanCarriers.add(lowerCarrier);
+                  }
+                }
               }
             }
           }

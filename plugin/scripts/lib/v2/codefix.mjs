@@ -35,7 +35,7 @@ import {
   rollbackSourceEdits,
   snapshotSourceEdits,
 } from "./codegen.mjs";
-import { readConventionsTopics } from "./design.mjs";
+import { readConventionsTopics } from "./conventions.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { byCodeUnit, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
@@ -450,7 +450,7 @@ function runBrief(deps, ctx) {
   const config = readAutomationProjectConfig(projectRawText);
   const repoTop = resolveRepoTop(deps.repositoryOf, ctx.root);
   const codeIndex = tryBuildCodeIndex(deps, repoTop, config, working.project);
-  const { scrub } = createScrubber(deps, ctx.root);
+  const { scrub, scrubConventions } = createScrubber(deps, ctx.root);
 
   /** @type {CodefixFailingItem[]} */
   const failingItems = filteredItems
@@ -528,7 +528,7 @@ function runBrief(deps, ctx) {
       }];
     });
 
-  const conventions = readConventionsTopics(deps, ctx.root, CODEFIX_CONVENTIONS_TOPICS, scrub);
+  const conventions = readConventionsTopics(deps, ctx.root, CODEFIX_CONVENTIONS_TOPICS, scrubConventions);
 
   return {
     exit: 0,

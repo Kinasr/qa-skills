@@ -342,8 +342,14 @@ export function parseReport(report, selection, cwd, repo) {
               block("runner-error");
               attempts.push({ result: "blocked", reason: "runner-error" });
             }
+            /** @type {Set<string>} */
+            const seenMessages = new Set();
             for (const error of [result.error, ...(result.errors ?? [])]) {
-              if (error?.message) parsed.diagnostics.push(`${id}: ${error.message}`);
+              const msg = error?.message;
+              if (msg && !seenMessages.has(msg)) {
+                seenMessages.add(msg);
+                parsed.diagnostics.push(`${id}: ${msg}`);
+              }
             }
           }
           // An unstarted project of an interrupted run has no results: it never reported an attempt.

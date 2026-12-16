@@ -19,9 +19,9 @@ Split a Feature's `.qa/features/<feature>/<scenario>.md` files across two comple
 
 Size every Test Case in both layers as one manual pass from one starting setup.
 
-## 2. Frozen v2 Case keys (`priority`, `verifies`, `requires`, `observed_via`, `automates`)
+## 2. File Header & Frozen v2 Case keys (`priority`, `verifies`, `requires`, `observed_via`, `automates`)
 
-Every `### tc_<8> <Short Title>` block carries a fenced `yaml` block restricted to these keys:
+Do not add file-level YAML frontmatter to newly created v2 scenario files. Existing or migrated scenario files may carry a legacy header above `# <Scenario Title>` (`type`, `key`, `feature`), which the v2 parser ignores, `design classify-write` preserves automatically, and edits through `design write` should leave intact. Keep all Test Case metadata in the per-case fenced `yaml` blocks—every `### tc_<8> <Short Title>` block carries a fenced `yaml` block restricted to these keys:
 
 - `priority:` (required on newly authored cases; uppercase scalar `P0 | P1 | P2 | P3`): static
   criticality of the Test Case. Never write a list (`[P0]` or `- P0`), lowercase (`p0`), empty

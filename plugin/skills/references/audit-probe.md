@@ -2,7 +2,7 @@
 
 Shared procedure for read-only live application observation (Tier 4) using `qa.mjs probe`. Follow [audit-format.md](audit-format.md) for finding prefixes and the 4-Tier Source Authority Ladder.
 
-Apply the `conventions` (`## General` and `## Audit`) the `/qa-audit` orchestrator passes, or read those sections from `.qa/conventions.md` directly when running standalone. They steer audit workflow, scope focus, finding-priority rubric, and phrasing only and never override Invariants, the 4-Tier Source Authority Ladder, or committed `.qa/features/` Rules.
+Apply the Conventions (`## General` and `## Audit`) the `/qa-audit` orchestrator passes, or run `node <this skill's directory>/../../scripts/qa.mjs conventions --topic general --topic audit` when running standalone. They steer audit workflow, scope focus, finding-priority rubric, and phrasing only and never override Invariants, the 4-Tier Source Authority Ladder, or committed `.qa/features/` Rules.
 
 ## 1. Strictly Read-Only Scope
 
@@ -52,7 +52,7 @@ Every browser command (`probe do`) and HTTP call (`probe request`) increments th
 
 ## 4. Cross-Checking `.qa/` and Formatting `## Observed Facts`
 
-Check whether observed live behavior matches existing Rules via:
+Check whether observed live behavior matches existing Rules via (`graph search` uses exact-token AND matching—every token must appear in the same Rule or Test Case—so run separate 1–2 keyword queries per domain synonym):
 
 ```text
 node <this skill's directory>/../../scripts/qa.mjs graph search <query...>
@@ -68,4 +68,4 @@ Format each observed fact as a concise, chronological single-line statement nami
 ## 5. Verified Behaviors and Priority
 
 - Report a `V-xx` only for live behavior the task's change directly exercises and that matches Tiers 1–3: `[pending-rule]` when no committed Rule covers it, or `[matches:rule_<8>[,rule_<8>...]]` when committed Rule(s) do. Apply the diff-scoped inclusion bar in [audit-format.md](audit-format.md), and never report behavior you did not observe in this probe.
-- Assign each finding a Finding Priority (`P0`–`P3`) using the `## Audit` rubric from the `conventions` when it defines one, otherwise the built-in rubric in [audit-format.md](audit-format.md); omit `priority` on a delta re-audit for findings whose severity has not changed so the stored value stays.
+- Assign each finding a Finding Priority (`P0`–`P3`) using the `## Audit` rubric from the returned Conventions when it defines one, otherwise the built-in rubric in [audit-format.md](audit-format.md); omit `priority` on a delta re-audit for findings whose severity has not changed so the stored value stays.

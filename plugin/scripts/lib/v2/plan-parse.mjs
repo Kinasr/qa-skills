@@ -221,6 +221,62 @@ export function parsePlan(text, options = {}) {
 }
 
 /**
+ * Extracts orthogonal `PlanCounts` (`total`, `by_disposition`, `by_risk_tier`, `by_priority`,
+ * `unautomated_baseline_p0`) from an archived plan's `## Release Summary` section, or returns
+ * `null` gracefully for legacy archived plans that omit those summary lines.
+ * @param {string} body
+ * @returns {PlanCounts | null}
+ */
+export function parseArchivedPlanSummary(body) {
+  if (typeof body !== "string" || body.trim() === "") return null;
+  const normalized = normalizeText(body);
+  const headingMatch = /^## Release Summary[ \t]*$/m.exec(normalized);
+  if (!headingMatch) return null;
+
+  const afterHeading = normalized.slice(headingMatch.index + headingMatch[0].length);
+  const nextSectionMatch = /^## /m.exec(afterHeading);
+  const sectionText = nextSectionMatch ? afterHeading.slice(0, nextSectionMatch.index) : afterHeading;
+
+  const totalMatch = /^- Total Cases:\s*(\d+)\s*$/m.exec(sectionText);
+  const riskMatch = /^- Risk Tiers:\s*high=(\d+),\s*medium=(\d+),\s*baseline=(\d+)\s*$/m.exec(sectionText);
+  const dispMatch =
+    /^- Dispositions:\s*manual_required=(\d+),\s*automated_conditional=(\d+),\s*verified_skip=(\d+)\s*$/m.exec(
+      sectionText,
+    );
+  const prioMatch =
+    /^- Case Priorities:\s*P0=(\d+),\s*P1=(\d+),\s*P2=(\d+),\s*P3=(\d+),\s*unclassified=(\d+)\s*$/m.exec(
+      sectionText,
+    );
+  const unautoMatch = /^- Unautomated Baseline P0:\s*(\d+)\s*$/m.exec(sectionText);
+
+  if (!totalMatch || !riskMatch || !dispMatch || !prioMatch || !unautoMatch) {
+    return null;
+  }
+
+  return {
+    total: Number.parseInt(totalMatch[1], 10),
+    by_disposition: {
+      manual_required: Number.parseInt(dispMatch[1], 10),
+      automated_conditional: Number.parseInt(dispMatch[2], 10),
+      verified_skip: Number.parseInt(dispMatch[3], 10),
+    },
+    by_risk_tier: {
+      high: Number.parseInt(riskMatch[1], 10),
+      medium: Number.parseInt(riskMatch[2], 10),
+      baseline: Number.parseInt(riskMatch[3], 10),
+    },
+    by_priority: {
+      P0: Number.parseInt(prioMatch[1], 10),
+      P1: Number.parseInt(prioMatch[2], 10),
+      P2: Number.parseInt(prioMatch[3], 10),
+      P3: Number.parseInt(prioMatch[4], 10),
+      unclassified: Number.parseInt(prioMatch[5], 10),
+    },
+    unautomated_baseline_p0: Number.parseInt(unautoMatch[1], 10),
+  };
+}
+
+/**
  * Validates and renders an open `.qa/plans/<release-id>.md` manifest into canonical YAML
  * frontmatter and `## Notes`.
  * @param {OpenPlanInput} doc

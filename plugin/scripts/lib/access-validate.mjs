@@ -47,7 +47,7 @@ export const ACCESS_VIA = new RegExp(`^(?:mcp:[a-z0-9_-]+|cli:[a-z0-9_-]+|${NO_L
 
 /** @type {RegExp} */
 export const URL_QUERY_CREDENTIAL =
-  /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]*[?#](?:[^\s<>"'`]*&)?(?:token|access_token|id_token|refresh_token|api_key|apikey|secret|client_secret|password|passwd|auth|authorization|session|session_id|sid|signature|credential|jwt|private_key|bearer)=[^\s&#<>"'`]/i;
+  /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]*[?#](?:[^\s<>"'`]*&)?(?:token|access[-_]?token|id[-_]?token|refresh[-_]?token|api[-_]?key|api[-_]?token|auth[-_]?token|oauth[-_]?token|private[-_]?token|secret|client[-_]?secret|password|passwd|pwd|pass|auth|authorization|session|session[-_]?id|sid|signature|credential|jwt|private[-_]?key|bearer|x-api-key|x-goog-(?:signature|credential)|x-amz-(?:signature|security-token|credential))=[^\s&#<>"'`]/i;
 
 /**
  * @param {string} code

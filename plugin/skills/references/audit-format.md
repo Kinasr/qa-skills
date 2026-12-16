@@ -18,22 +18,34 @@ task_id: "DEMO-101"
 status: "open"
 head_sha: "0123456789abcdef0123456789abcdef01234567"
 ticket_updated_at: "2026-12-01T18:00:00Z"
+code_status: "audited"
 features_touched:
   - "auth"
 rules_touched:
   - "rule_1a2b3c4d"
 code_touched:
-  - "src/auth/login.ts"
+  - "api:src/auth/login.ts"
+source_commits:
+  - "api=0123456789abcdef0123456789abcdef01234567"
+tiers_audited:
+  - "prompt"
+  - "spec"
+  - "code"
+source_statuses:
+  - "api=audited"
 input_digests:
-  - "code:repo=sha256:..."
-  - "file:src/auth/session.ts=sha256:..."
+  - "code:api:repo=sha256:..."
+  - "file:api:src/auth/session.ts=sha256:..."
   - "prompt:user=sha256:..."
+  - "rules:auth=sha256:..."
+  - "spec:docs/auth.md=sha256:..."
   - "tracker:DEMO-101=sha256:..."
 ---
 ```
 
-- **Required keys:** `task_id`, `status` (`"open" | "clean" | "settled"`), `head_sha` (commit SHA or `null`), `input_digests` (`"<kind>:<id>=sha256:<hex>"` entries).
-- **Optional keys:** `ticket_updated_at` (`string | null`), `features_touched`, `rules_touched`, `code_touched`.
+- **Required keys:** `task_id`, `status` (`"open" | "clean" | "settled"`), `head_sha` (40-char commit SHA when a single source commit is active, or `null` when multi-repo or pre-dev), `input_digests` (`"<kind>:<id>=sha256:<hex>"` entries).
+- **Optional nullable scalars:** `ticket_updated_at` (`string | null`), `code_status` (`"audited" | "partial" | "pending" | "unconfigured" | "not_applicable" | null`; omitted when `null`).
+- **Optional list keys:** `features_touched`, `rules_touched`, `code_touched` (`"<slug>:<posix-path>"` entries, scrubbed of local checkout prefixes to `<source:<slug>>`), `source_commits` (`"<slug>=<40-char-sha>"`), `tiers_audited` (`"prompt" | "spec" | "code" | "probe"`), `source_statuses` (`"<slug>=<audited|external_diff|pending|empty_diff|unavailable>"`).
 - `open_risks` is never stored in frontmatter; `qa.mjs` derives open counts directly from `## Findings` headings outside fenced code blocks.
 
 ## 3. Body Sections
@@ -101,7 +113,7 @@ Invalidation: when a later commit breaks a `V-xx`, set it `[invalidated]` and re
 
 Finding Priority is an optional triage tag on `C-xx`/`G-xx`/`W-xx`/`Q-xx` findings (not `V-xx`): `[P0]`–`[P3]` written before the status token, such as `### C-02 (Conflict) [P0] [open] <summary>`. Omit it to leave the finding unprioritized. It only orders triage output (`audit check` `priority_order`, `audit view`, `audit deferred`, and `plan view`); it never changes status, settlement, or `/qa-plan` release gates, and it is distinct from a Test Case's static Test Case Priority.
 
-Assign priority by the team rubric in `.qa/conventions.md` `## Audit` when it defines one; otherwise use this built-in rubric:
+Assign priority by the `## Audit` team rubric in the returned Conventions when one is defined; otherwise use this built-in rubric:
 
 | Finding Priority | Default criteria |
 |---|---|
@@ -152,15 +164,21 @@ Implicates: rule_1a2b3c4d, feature:auth
 ## 7. Lifecycle States and `delta_kind` Transitions
 
 - `audit init <task-id> [--input <file>]`: creates `.qa/audits/<TASK-ID>.md` at `status: "open"`.
-- `audit check <task-id>`: validates frontmatter, findings, verified items, impacts, and `[settled:rule_<8>[,...]]` existence, returning derived `open_risks`, `verified`, `impacts`, `impact_summary`, `pending_settlements`, `priority_order` (finding IDs ordered P0 first), `priority_counts` (`P0`–`P3` and `unprioritized`), and `missing_matched_rules` (`V-xx [matches:...]` Rules that no longer exist, reported without blocking so the `V-xx` can be marked `[invalidated]`).
-- `audit digest <task-id> [--base <ref>] [--head <ref>] [--committed-only] [--input <file>]`: computes rebase-resilient SHA-256 digests (`code:<scope>`, `file:<path>`, `prompt:user`, `tracker:<id>`), excluding `.qa/`.
-- `audit reconcile <task-id> --input <file>`: merges `upsert_findings`, `upsert_verified`, `upsert_impacts`, `dismiss_impacts`, `observed_facts`, `features_touched`, `rules_touched`, `code_touched`, `input_digests`, `decisions`, and `delta_kind`:
+- `audit check <task-id> [--summary]`: validates frontmatter, findings, verified items, impacts, and `[settled:rule_<8>[,...]]` existence, returning derived `open_risks`, `verified`, `impacts`, `impact_summary`, `pending_settlements`, `priority_order` (finding IDs ordered P0 first), `priority_counts` (`P0`–`P3` and `unprioritized`), and `missing_matched_rules` (`V-xx [matches:...]` Rules that no longer exist, reported without blocking so the `V-xx` can be marked `[invalidated]`). When `--summary` is passed, terminal/inactive items (`[settled:...]`, `[resolved:no-rule]`, and `[resolved:defect-fixed]` findings; `[settled:...]`, `[matches:...]`, and `[invalidated]` `V-xx` items; and `[dismissed]` `I-xx` items) return `body: null` while active items keep full bodies, `decisions` is capped to the last 5 with `decisions_total`, `observed_facts` is capped to the last 20 with `observed_facts_total`, and `input_digests` is omitted.
+- `audit digest <task-id> [--source <slug>=<path>...] [--repos <slug>...] [--base <ref-or-slug=ref>...] [--head <ref-or-slug=ref>...] [--committed-only] [--code-less] [--input <file>]`: computes rebase-resilient SHA-256 digests (`prompt:user`, `tracker:<id>`, `spec:<path>`, `rules:<feature>`, `code:<slug>:<scope>`, `code:<slug>:external`, and `file:<slug>:<posix-path>`), excluding `.qa/` when `same_repo: true` or sharing `--git-common-dir` with `.qa/`.
+  - `--source <slug>=<path>` overrides a configured checkout with a local worktree/clone or introduces an ad-hoc runtime source repo; local paths are scrubbed to `<source:<slug>>`.
+  - `--repos <slug>` scopes the digest to specific source repos; qualify `--base <slug>=<ref>` / `--head <slug>=<ref>` when more than one local repo is active.
+  - `--code-less` performs Stage 1 Shift-Left pre-dev digesting over Tier 1–2 inputs (`prompt`, `tracker`/`trackers`, `specs`) and Rules without requiring code checkouts (`code_status` becomes `pending` when `source_repos` are configured, or `not_applicable` when none are configured).
+  - For remote PRs without a local checkout, pass `external_diffs` in the `--input` JSON file (`{ "slug", "diff", "head_sha"?, "base_ref"?, "files"? }`); stream or write large patches directly to the temp `--input` JSON file via shell/host commands rather than pasting multi-MB diffs into LLM context.
+  - When no `source_repos` are configured and neither `--source`, `external_diffs`, nor `--code-less` is given, `code_status` is `"unconfigured"` (`.qa/` is never silently treated as SUT code); prompt `/qa-init` (including `same_repo: true` opt-in for monorepos), `--source`, `external_diffs`, or `--code-less`.
+  - Returns `code_status`, `source_commits`, `source_statuses`, `repo_statuses`, `stale_lenses` (`["spec"]`, `["code"]`, `["spec", "code"]`, or `[]`), `notices`, and `warnings`.
+- `audit reconcile <task-id> --input <file> [--source <slug>=<path>...]`: merges `source_commits`, `source_statuses`, `tiers_audited`, `code_status`, `upsert_findings`, `upsert_verified`, `upsert_impacts`, `dismiss_impacts`, `observed_facts`, `features_touched`, `rules_touched`, `code_touched`, `input_digests`, `decisions`, and `delta_kind`:
   - `open_risks > 0` -> `status: "open"`.
   - `open_risks == 0` when previously `open` or `clean` -> `status: "clean"`.
   - When previously `settled` and `open_risks == 0`:
     - Transitions to `clean` if any settlement is pending (including a new `V-xx [pending-rule]` or `[resolved:promote-to-rule]`), `delta_kind` is `"behavioral"`, or `changed_keys` is non-empty and `delta_kind` is omitted.
     - Stays `settled` only when nothing is pending and either `changed_keys` is empty or `delta_kind` is `"non_behavioral"` (impacts-only `upsert_impacts`/`dismiss_impacts` updates do not downgrade `"settled"`).
-- `audit settle <task-id> --input <file>`: commits `.qa/features/<slug>/rules.md` Rule updates, stamps each settled finding or `V-xx` `[settled:rule_<8>[,...]]`, and optionally dismisses retired `I-xx` entries atomically via `dismiss_impacts` (rejecting `upsert_impacts`). Each `settlements` entry names one target with `id` (or `finding_id`) and one or more Rules with `rule_id` or `rule_ids`, so one finding or behavior can settle into several Rules. It targets `W-xx [resolved:promote-to-rule]`, bare `[resolved]` `C/G/Q-xx`, and `V-xx [pending-rule]`, and refuses `[open]`, `[deferred]`, `[resolved:no-rule]`, `[resolved:defect*]`, `[resolved:test-hint]`, `[matches:...]`, and `[invalidated]` targets. The audit moves to `settled` once nothing is open and nothing is pending (clean audits with zero findings but a pending `V-xx` can settle), otherwise it stays `open` or `clean`. `rules_touched` and `features_touched` pick up every Rule and Feature the settlement added, changed, or removed.
+- `audit settle <task-id> --input <file>`: commits `.qa/features/<slug>/rules.md` Rule updates, stamps each settled finding or `V-xx` `[settled:rule_<8>[,...]]`, and optionally dismisses retired `I-xx` entries atomically via `dismiss_impacts` (rejecting `upsert_impacts`). Refuses to settle while `code_status` is `"pending"` (run post-dev Tier 3 code audit and `audit reconcile` first, or reconcile `"not_applicable"` for non-code work) or when on-disk `.qa/features/<slug>/rules.md` drifted since the stored `rules:<feature>` digest (re-run `audit digest`, re-audit stale lenses, and run `audit reconcile` before retrying settlement). Each `settlements` entry names one target with `id` (or `finding_id`) and one or more Rules with `rule_id` or `rule_ids`, so one finding or behavior can settle into several Rules. It targets `W-xx [resolved:promote-to-rule]`, bare `[resolved]` `C/G/Q-xx`, and `V-xx [pending-rule]`, and refuses `[open]`, `[deferred]`, `[resolved:no-rule]`, `[resolved:defect*]`, `[resolved:test-hint]`, `[matches:...]`, and `[invalidated]` targets. The audit moves to `settled` once nothing is open and nothing is pending (clean audits with zero findings but a pending `V-xx` can settle), otherwise it stays `open` or `clean`. `rules_touched` and `features_touched` pick up every Rule and Feature the settlement added, changed, or removed.
 - `audit deferred [--feature <slug>]`: returns active `[deferred]` `Q-xx` items dynamically from `.qa/audits/*.md` (excluding `archive/`).
 
 ## 8. `audit reconcile` `--input <file>` Payload Shape
@@ -171,11 +189,19 @@ Write JSON to a file in an OS temp or scratch directory (never inside `.qa/` or 
 {
   "head_sha": "<40-char sha or null>",
   "ticket_updated_at": "2026-12-01T18:00:00Z",
+  "code_status": "audited",
+  "source_commits": { "api": "0123456789abcdef0123456789abcdef01234567" },
+  "source_statuses": { "api": "audited" },
+  "tiers_audited": ["prompt", "spec", "code"],
   "delta_kind": "behavioral",
   "features_touched": { "mode": "union", "items": ["auth"] },
   "rules_touched": { "mode": "union", "items": ["rule_1a2b3c4d"] },
-  "code_touched": { "mode": "union", "items": ["src/auth/login.ts"] },
-  "input_digests": { "code:repo": "sha256:..." },
+  "code_touched": { "mode": "union", "items": ["api:src/auth/login.ts"] },
+  "input_digests": {
+    "code:api:repo": "sha256:...",
+    "prompt:user": "sha256:...",
+    "rules:auth": "sha256:..."
+  },
   "upsert_findings": [
     {
       "prefix": "C",
@@ -207,11 +233,11 @@ Write JSON to a file in an OS temp or scratch directory (never inside `.qa/` or 
 }
 ```
 
-- Omit `id` and supply `prefix` to create a finding (then `status` and `summary` are required); pass `id` to update one, where `status`, `summary`, and `priority` are each optional and an omitted field keeps its current value. `upsert_verified` follows the same create/update rule with `status`, `summary`, and `body` only. `upsert_impacts` omits `id` and supplies `tier` + `summary` (plus optional `affects` and `body`) to create, or supplies `id` to update (omitting `affects` preserves existing targets; `affects: []` clears them); `dismiss_impacts` transitions active `I-xx` IDs to `[dismissed]`.
+- `source_commits` merges `<slug> -> <40-char sha>`, `source_statuses` merges `<slug> -> <audited|external_diff|pending|empty_diff|unavailable>`, `tiers_audited` unions into canonical `prompt -> spec -> code -> probe` order, and `code_status` either validates explicitly or derives from `source_statuses`. Omit `id` and supply `prefix` to create a finding (then `status` and `summary` are required); pass `id` to update one, where `status`, `summary`, and `priority` are each optional and an omitted field keeps its current value. `upsert_verified` follows the same create/update rule with `status`, `summary`, and `body` only. `upsert_impacts` omits `id` and supplies `tier` + `summary` (plus optional `affects` and `body`) to create, or supplies `id` to update (omitting `affects` preserves existing targets; `affects: []` clears them); `dismiss_impacts` transitions active `I-xx` IDs to `[dismissed]`.
 - The reconcile result reports `added_verified`, `updated_verified`, `invalidated_verified`, `added_impacts`, `updated_impacts`, `dismissed_impacts`, `impact_summary`, `priority_changes`, and `pending_settlements`; surface `priority_changes` and `pending_settlements` to the engineer.
 
 ## 9. Team Conventions
 
-`audit init` and `audit check` return scrubbed `## General` and `## Audit` sections of `.qa/conventions.md` as `conventions` (`[]` when absent or empty). `/qa-audit` passes them to each dispatched lens subagent; standalone `/qa-audit-spec`, `/qa-audit-code`, and `/qa-probe` read those two sections directly if present.
+`audit init` and `audit check` return scrubbed `## General` and `## Audit` Conventions (empty when absent). `/qa-audit` passes them to each dispatched lens subagent; standalone `/qa-audit-spec`, `/qa-audit-code`, and `/qa-probe` load them by running `node <this skill's directory>/../../scripts/qa.mjs conventions --topic general --topic audit`.
 
 Conventions steer audit workflow, scope focus, priority rubric, and phrasing only. They never override Invariants, the 4-Tier Source Authority Ladder, or committed `.qa/features/` Rules, and never change finding prefixes, status tokens, or CLI-written structure.

@@ -148,6 +148,14 @@ include_features: []
     `verified_skip`) -> `risk_tier` (`high` -> `medium` -> `baseline`) -> static `priority`
     (`P0` -> `P1` -> `P2` -> `P3` -> `null`) -> `min_hop` (ascending, unimpacted last) -> `id`
     (code-unit order).
+  - **Persisted Impact Dismissals (`.qa/impact/verdicts.json`):** Working-tree dismissals persisted
+    via `qa.mjs impact check-annotations --persist` store both `base_digest` and `target_digest` per
+    trigger Rule alongside `case_edges_digest`. During `plan cases` / `plan view`, a dismissal
+    suppresses `impact` closure hits ONLY when the case has no Graph/Behavioral Collision (Rules 1–3),
+    `case_edges_digest` matches the target graph, `base_digest !== target_digest`, and both digests
+    match against `--base <ref>` (or matching same-commit `HEAD`). Collisions, `explicit_include`,
+    `audit_impact`, and `baseline_p0` are never suppressed; non-dual-listed suppressed cases appear in
+    `dismissed_impact_cases` and `dismissed_impact_count`.
   - Repeatable `--risk <high|medium|baseline>`, `--disposition`, and `--feature <slug>` filters run
     first, followed by repeatable static `--priority <P0|P1|P2|P3|unclassified>` (case-insensitive).
     When `--priority` drops unclassified cases without selecting `unclassified`, a scope warning is

@@ -33,15 +33,16 @@ Run every command from the repository root (`--root` defaults to `./.qa`) throug
 plain `node` line—never pipe, heredoc, chain with `&&`/`;`, prefix variables, or use `cd`:
 
 ```text
-node <this skill's directory>/../../scripts/qa.mjs probe <action> ... [--root <qa-dir>]
+node <this skill's directory>/../../scripts/qa.mjs <command> [--root <qa-dir>]
 ```
 
-| Action | Purpose |
+| Command | Purpose |
 |---|---|
-| `open <url> [--role <name>] [--dir <run-dir>]` | Open a read-only browser session pinned to configured targets and allocate a 40-action run dir |
-| `do <command> [<arg>...] --dir <run-dir>` | Run one read-only browser action (`goto`, `snapshot`, `click`, `press`, `console`, etc.) |
-| `request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>` | Run one read-only `GET`, `HEAD`, or `OPTIONS` request |
-| `close --dir <run-dir>` | Close the browser session and remove temporary auth files |
+| `probe open <url> [--role <name>] [--dir <run-dir>]` | Open a read-only browser session pinned to configured targets and allocate a 40-action run dir |
+| `probe do <command> [<arg>...] --dir <run-dir>` | Run one read-only browser action (`goto`, `snapshot`, `click`, `press`, `console`, etc.) |
+| `probe request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>` | Run one read-only `GET`, `HEAD`, or `OPTIONS` request |
+| `probe close --dir <run-dir>` | Close the browser session and remove temporary auth files |
+| `conventions --topic general --topic audit` | Load scrubbed team `## General` and `## Audit` Conventions |
 
 **`ok: false`**: explain each refusal in plain words from its `hint` and facts without citing
 internal refusal codes, close any active session with `probe close --dir <run-dir>`, and stop.
@@ -51,9 +52,9 @@ internal refusal codes, close any active session with `probe close --dir <run-di
 Follow [the audit format contract](../references/audit-format.md) and
 [the live probe procedure](../references/audit-probe.md):
 
-1. Read `.qa/conventions.md` (`## General` and `## Audit`) directly if present, and apply it to audit
+1. Run `conventions --topic general --topic audit`, and apply the returned Conventions (`## General` and `## Audit`) to audit
    workflow, scope focus, finding-priority rubric (`P0`–`P3` criteria in `## Audit`, otherwise the
-   built-in rubric in the audit format contract), and phrasing only. It never overrides Invariants, the 4-Tier Source
+   built-in rubric in the audit format contract), and phrasing only. They never override Invariants, the 4-Tier Source
    Authority Ladder, or committed `.qa/features/` Rules.
 2. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir` and noting the
    reported Target and Access-note provenance (plus any linked-worktree notice that the main checkout

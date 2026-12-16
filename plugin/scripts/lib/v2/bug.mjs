@@ -7,7 +7,7 @@
 // transactional `.qa/bugs/<bg_8>.md` persistence via `writeQaV2`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
-import { aliasOrigins, scrubText, stripUrlQueries } from "../credentials.mjs";
+import { aliasOrigins, aliasSourcePaths, scrubText, stripUrlQueries } from "../credentials.mjs";
 import { withTrimmedSecrets } from "../execution-guard.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { readRunFile } from "../run-dir.mjs";
@@ -25,10 +25,17 @@ import { localOriginAliases } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
 import { PASSTHROUGH_WRITE_CODES } from "./schema.mjs";
+import {
+  localSourcePathAliases,
+  parseSourceOverrides,
+  sameRepoSlug,
+  scrubSourceRepoRefusal,
+} from "./source-repo.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
-/** @import { KnownSecretInput, OriginAlias } from "../credentials.mjs" */
+/** @import { KnownSecretInput, OriginAlias, SourcePathAlias } from "../credentials.mjs" */
 /** @import { AuditDoc, AuditFinding } from "./audit-parse.mjs" */
+/** @import { BugCommitRepo } from "./bug-schema.mjs" */
 /** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc } from "./execution-schema.mjs" */
 /** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
@@ -92,6 +99,8 @@ export const BUG_REFUSAL_CODES = Object.freeze([
  *   caseId: string | null,
  *   features: string[],
  *   commitSha: string | null,
+ *   commitRepo: BugCommitRepo | null,
+ *   sourceCommits: string[],
  *   defaultSummary: string,
  *   defaultSteps: string,
  *   defaultExpected: string,
@@ -176,13 +185,36 @@ function readOptionalStringOption(ctx, name, action) {
 }
 
 /**
- * Safely creates a scrubber backed by `loadKnownSecrets` + `scrubText` + `stripUrlQueries` + `aliasOrigins`.
+ * Reads optional repeatable `--source <slug>=<path>` overrides from `ctx.options`.
+ * @param {V2Context} ctx
+ * @param {string} action
+ * @returns {string[]}
+ */
+function readSourceOverridesOption(ctx, action) {
+  const raw = ctx.options.source;
+  if (raw === undefined) return [];
+  const arr = Array.isArray(raw) ? raw : [raw];
+  /** @type {string[]} */
+  const out = [];
+  for (const item of arr) {
+    if (typeof item !== "string" || item.trim() === "") {
+      throw usageError("`--source` requires `<slug>=<path>` values.", { mode: "bug", action, option: "source" });
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Safely creates a scrubber backed by `loadKnownSecrets` + `scrubText` + `stripUrlQueries` +
+ * `aliasOrigins` + `aliasSourcePaths`.
  * @param {BugDeps} deps
  * @param {string} root
  * @param {readonly OriginAlias[]} [originAliases]
+ * @param {readonly SourcePathAlias[]} [sourcePathAliases]
  * @returns {(text: unknown) => string}
  */
-function makeScrubber(deps, root, originAliases = []) {
+function makeScrubber(deps, root, originAliases = [], sourcePathAliases = []) {
   /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
   let bundle = { entries: [], headerNames: [] };
   try {
@@ -191,7 +223,11 @@ function makeScrubber(deps, root, originAliases = []) {
     // Fall back to baseline 7-pattern and auth-header scrubbing when `.qa/auth` is absent.
   }
   const entries = withTrimmedSecrets(bundle.entries);
-  return (text) => aliasOrigins(stripUrlQueries(deps.scrub.scrubText(text ?? "", entries, bundle.headerNames)), originAliases);
+  return (text) =>
+    aliasSourcePaths(
+      aliasOrigins(stripUrlQueries(deps.scrub.scrubText(text ?? "", entries, bundle.headerNames)), originAliases),
+      sourcePathAliases,
+    );
 }
 
 /**
@@ -351,11 +387,12 @@ function findArchivedAuditPath(deps, qaRoot, taskId) {
  * Resolves `--audit <TASK-ID> --finding <W-xx>` strictly to an active `W-xx [resolved:defect]`.
  * @param {BugDeps} deps
  * @param {string} qaRoot
+ * @param {import("./schema-guard.mjs").Project | null | undefined} project
  * @param {string} taskId
  * @param {string} findingId
  * @returns {{ ok: true, source: BugSourceContext } | { ok: false, refusal: BugModeRefusal }}
  */
-function resolveAuditSource(deps, qaRoot, taskId, findingId) {
+function resolveAuditSource(deps, qaRoot, project, taskId, findingId) {
   if (!isValidTaskId(taskId)) {
     return {
       ok: false,
@@ -494,13 +531,32 @@ function resolveAuditSource(deps, qaRoot, taskId, findingId) {
   const defaultExpected = `System behavior conforms to specification without defect \`${finding.id}\`.`;
   const defaultActual = [finding.summary, ...(finding.body ? ["", finding.body] : [])].join("\n");
 
+  const sourceCommits = [...auditDoc.source_commits];
+  const isLegacySingleRepoAudit =
+    sourceCommits.length === 0 &&
+    auditDoc.code_status === null &&
+    auditDoc.source_statuses.length === 0 &&
+    auditDoc.tiers_audited.length === 0;
+  /** @type {string | null} */
+  let commitSha = null;
+  if (sourceCommits.length === 1) {
+    const eqIdx = sourceCommits[0].indexOf("=");
+    commitSha = eqIdx > 0 ? sourceCommits[0].slice(eqIdx + 1) : null;
+  } else if (isLegacySingleRepoAudit && sameRepoSlug(project) !== null) {
+    commitSha = auditDoc.head_sha;
+  }
+  /** @type {BugCommitRepo | null} */
+  const commitRepo = commitSha ? "source" : null;
+
   return {
     ok: true,
     source: {
       provenance: `audit:${auditDoc.task_id}#${finding.id}`,
       caseId: null,
       features,
-      commitSha: auditDoc.head_sha,
+      commitSha,
+      commitRepo,
+      sourceCommits,
       defaultSummary: finding.summary,
       defaultSteps,
       defaultExpected,
@@ -707,6 +763,8 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
       caseId,
       features,
       commitSha,
+      commitRepo: commitSha ? "qa" : null,
+      sourceCommits: [],
       defaultSummary,
       defaultSteps: stepContextParts.join("\n"),
       defaultExpected: `Case \`${caseId}\` passes without error.`,
@@ -832,6 +890,8 @@ function resolveExecutionSource(deps, ctx, rawExecPath, caseId) {
       caseId,
       features,
       commitSha: execDoc.commit_sha,
+      commitRepo: execDoc.commit_sha ? "qa" : null,
+      sourceCommits: [],
       defaultSummary,
       defaultSteps: stepContextParts.join("\n"),
       defaultExpected: `Case \`${caseId}\` passes without error.`,
@@ -1029,12 +1089,22 @@ function runDraft(deps, ctx) {
     });
   }
 
+  const rawSourceOverrides = readSourceOverridesOption(ctx, "draft");
+  const parsedSourceOverrides = parseSourceOverrides(rawSourceOverrides, ctx.project, ctx.cwd);
+  if (!parsedSourceOverrides.ok) {
+    const scrubbedRefusal = scrubSourceRepoRefusal(
+      parsedSourceOverrides.refusal,
+      localSourcePathAliases(ctx.project, [], ctx.cwd, ctx.root),
+    );
+    return refuse("draft", { ...scrubbedRefusal, code: "bug_invalid_payload" });
+  }
+
   const overridesRes = readTextOverrides(ctx);
   if (!overridesRes.ok) return refuse("draft", overridesRes.refusal);
   const overrides = overridesRes.overrides;
 
   const sourceRes = hasAuditOrFinding
-    ? resolveAuditSource(deps, ctx.root, /** @type {string} */ (auditOpt), /** @type {string} */ (findingOpt))
+    ? resolveAuditSource(deps, ctx.root, ctx.project, /** @type {string} */ (auditOpt), /** @type {string} */ (findingOpt))
     : runOpt !== undefined
       ? resolveRunSource(deps, ctx, runOpt, /** @type {string} */ (caseOpt))
       : resolveExecutionSource(deps, ctx, /** @type {string} */ (executionOpt), /** @type {string} */ (caseOpt));
@@ -1054,7 +1124,8 @@ function runDraft(deps, ctx) {
   }
 
   const originAliases = src.localOriginAliases ?? localOriginAliases(ctx.sharedProject ?? ctx.project, ctx.project);
-  const scrub = makeScrubber(deps, ctx.root, originAliases);
+  const sourcePathAliases = localSourcePathAliases(ctx.project, rawSourceOverrides, ctx.cwd, ctx.root);
+  const scrub = makeScrubber(deps, ctx.root, originAliases, sourcePathAliases);
   const cleanSection = (/** @type {string} */ text) => sanitizeMarkdownSectionText(scrub(text));
 
   const summary = cleanSection(overrides.summary ?? src.defaultSummary);
@@ -1086,6 +1157,8 @@ function runDraft(deps, ctx) {
     case: src.caseId,
     features: src.features,
     commit_sha: src.commitSha,
+    commit_repo: src.commitRepo,
+    source_commits: src.sourceCommits,
     tracker_key: null,
     summary,
     steps_context: stepsContext,
@@ -1191,13 +1264,14 @@ export function bugMode(deps = BUG_DEFAULT_DEPS) {
     actions: {
       draft: {
         usage:
-          "bug draft [--run <dir> | --execution <path>] --case <tc_8> [--summary <text> --steps <text> --expected <text> --actual <text> | --input <file>] | bug draft --audit <TASK-ID> --finding <W-xx> [--summary <text> --steps <text> --expected <text> --actual <text> | --input <file>]",
+          "bug draft [--run <dir> | --execution <path>] --case <tc_8> [--source <slug>=<path>...] [--summary <text> --steps <text> --expected <text> --actual <text> | --input <file>] | bug draft --audit <TASK-ID> --finding <W-xx> [--source <slug>=<path>...] [--summary <text> --steps <text> --expected <text> --actual <text> | --input <file>]",
         options: {
           run: "value",
           execution: "value",
           case: "value",
           audit: "value",
           finding: "value",
+          source: "values",
           summary: "value",
           steps: "value",
           expected: "value",

@@ -6,6 +6,7 @@ import { byCodeUnit } from "./graph.mjs";
 import { isValidHardenedId } from "./id-rules.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { CASE_PRIORITY_VALUES, toPosix } from "./schema.mjs";
+import { SOURCE_REPO_REFUSAL_CODES } from "./schema-guard.mjs";
 
 /** @import { CasePriority, ImpactAction } from "./schema.mjs" */
 
@@ -112,6 +113,8 @@ import { CASE_PRIORITY_VALUES, toPosix } from "./schema.mjs";
 
 /**
  * Archived `.qa/audits/archive/<release-id>/plan.md` release snapshot record.
+ * `head_sha` and `proof_commit_sha` pin the QA/automation repository (`qaRepo`), whereas
+ * archived `<release-id>/<TASK-ID>.md` `source_commits` pin SUT source repository(ies).
  * @typedef {{
  *   release_id: string,
  *   status: "archived",
@@ -147,7 +150,7 @@ import { CASE_PRIORITY_VALUES, toPosix } from "./schema.mjs";
  */
 
 /**
- * Validated `--proof <file>` payload pinned to a commit SHA.
+ * Validated `--proof <file>` payload pinned to a QA/automation repository commit SHA.
  * @typedef {{
  *   commit_sha: string,
  *   automations: AutomationProofEntry[],
@@ -265,6 +268,7 @@ export const PLAN_REFUSAL_CODES = Object.freeze([
   "shipped_task_has_open_risks",
   "shipped_task_has_unfixed_defect",
   "shipped_task_has_pending_promotion",
+  "shipped_task_code_audit_pending",
   "accept_risk_reason_required",
   "archive_exists",
   "archive_immutable",
@@ -275,6 +279,7 @@ export const PLAN_REFUSAL_CODES = Object.freeze([
   "proof_invalid",
   "proof_not_pinned",
   "snapshot_refused",
+  "impact_verdicts_invalid",
   "qa_missing",
   "schema_v1_unsupported",
   "schema_upgrade_required",
@@ -290,6 +295,7 @@ export const PLAN_REFUSAL_CODES = Object.freeze([
   "path_not_allowed",
   "duplicate_path",
   "write_failed",
+  ...SOURCE_REPO_REFUSAL_CODES,
 ]);
 
 const FULL_COMMIT_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i;

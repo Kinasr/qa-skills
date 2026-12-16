@@ -7,7 +7,6 @@
 //       only when Case prose has no match (`role_ambiguous` on multi-match)
 //   (3) `--default-role <name>`, `--unauthenticated`, or a single role-less default note
 //       (`role_required` if none).
-// Pure: no I/O.
 
 /**
  * Minimal Access note shape consumed by `resolveCaseRole`.
@@ -99,7 +98,49 @@ const URL_HOST_ONLY = /^url:https?:\/\/[^/?#]+$/;
 const CASE_HEADING_PREFIX = /^###\s+tc_[^\s]+\s*/;
 const AS_ACTOR_LEAD = /(?:^|[\r\n]|(?:\*\*|\d+\.|[-*])\s+|[.!?]\s+)\s*As\s+([^,\r\n]{1,80}),/g;
 const UNAUTHENTICATED_ACTOR = /^(?:an?\s+)?unauthenticated\s+(?:user|visitor)$/i;
+const UNAUTHENTICATED_NOTE_TOKEN = /^(?:unauthenticated(?:\s+(?:user|visitor))?|anonymous(?:\s+(?:user|visitor))?|anon|guest|visitor|public)$/i;
 const LEADING_ARTICLE = /^(?:a|an|the)\s+/i;
+const NO_LOGIN_VIA = "none";
+
+/**
+ * Finds a matching `via: none` Access note for signed-out execution without inventing a login
+ * when multiple unrelated `via: none` notes coexist on the target origin.
+ * @param {readonly AccessNoteLike[]} targetNotes
+ * @param {string | undefined} [actorHint]
+ * @returns {AccessNoteLike | null}
+ */
+function findUnauthenticatedNote(targetNotes, actorHint) {
+  const noLoginNotes = targetNotes.filter((n) => n?.via === NO_LOGIN_VIA);
+  if (noLoginNotes.length === 0) return null;
+
+  /** @param {AccessNoteLike} note */
+  const noteRoleNorm = (note) => (typeof note.role === "string" ? note.role.trim().replace(/[_-]+/g, " ") : "");
+  /** @param {AccessNoteLike} note */
+  const noteKeyNorm = (note) => note.key.replace(/^acc[_-]?/i, "").replace(/[_-]+/g, " ").trim();
+
+  const aliasMatches = noLoginNotes.filter((note) => {
+    const roleNorm = noteRoleNorm(note);
+    return (roleNorm !== "" && UNAUTHENTICATED_NOTE_TOKEN.test(roleNorm))
+      || UNAUTHENTICATED_NOTE_TOKEN.test(noteKeyNorm(note));
+  });
+
+  if (aliasMatches.length === 1) return aliasMatches[0];
+  if (aliasMatches.length > 1) {
+    const hint = actorHint?.trim().toLowerCase();
+    if (hint) {
+      const exact = aliasMatches.filter((n) => {
+        const r = noteRoleNorm(n).toLowerCase();
+        const k = noteKeyNorm(n).toLowerCase();
+        return r === hint || k === hint || r.includes(hint) || k.includes(hint);
+      });
+      if (exact.length === 1) return exact[0];
+    }
+    return null;
+  }
+
+  const roleLess = noLoginNotes.filter((note) => noteRoleNorm(note) === "");
+  return roleLess.length === 1 ? roleLess[0] : null;
+}
 
 /**
  * Normalizes a target URL or origin string to its `protocol//host[:port]` origin, or `null`.
@@ -297,17 +338,20 @@ function lookupRoleCandidate(candidate, roleNotes, lowerMap) {
  * @param {string} prose
  * @param {Map<string, AccessNoteLike>} roleNotes
  * @param {Map<string, string[]>} lowerMap
- * @returns {{ roles: string[], unauthenticated: boolean }}
+ * @returns {{ roles: string[], unauthenticated: boolean, unauthenticatedHint?: string }}
  */
 function matchActorLeads(prose, roleNotes, lowerMap) {
   /** @type {Set<string>} */
   const roles = new Set();
   let unauthenticated = false;
+  /** @type {string | undefined} */
+  let unauthenticatedHint;
   for (const match of prose.matchAll(AS_ACTOR_LEAD)) {
     const rawActor = match[1].replace(/\s+/g, " ").trim();
     if (!rawActor) continue;
     if (UNAUTHENTICATED_ACTOR.test(rawActor)) {
       unauthenticated = true;
+      unauthenticatedHint ??= rawActor.split(/\s+/).pop();
       continue;
     }
     let matched = lookupRoleCandidate(rawActor, roleNotes, lowerMap);
@@ -316,7 +360,7 @@ function matchActorLeads(prose, roleNotes, lowerMap) {
     }
     for (const r of matched) roles.add(r);
   }
-  return { roles: [...roles], unauthenticated };
+  return { roles: [...roles], unauthenticated, ...(unauthenticatedHint && { unauthenticatedHint }) };
 }
 
 /**
@@ -400,12 +444,13 @@ export function resolveCaseRole(input) {
   if (prose) {
     const leads = matchActorLeads(prose, roleNotes, lowerMap);
     if (leads.unauthenticated && leads.roles.length === 0) {
+      const unauthNote = findUnauthenticatedNote(targetNotes, leads.unauthenticatedHint);
       return {
         ok: true,
         resolution: {
           kind: "unauthenticated",
-          role: null,
-          note: null,
+          role: typeof unauthNote?.role === "string" && unauthNote.role.trim() ? unauthNote.role.trim() : null,
+          note: unauthNote,
           tier: "case_unauthenticated",
         },
       };
@@ -540,12 +585,13 @@ export function resolveCaseRole(input) {
   }
 
   if (input.unauthenticated === true) {
+    const unauthNote = findUnauthenticatedNote(targetNotes);
     return {
       ok: true,
       resolution: {
         kind: "unauthenticated",
-        role: null,
-        note: null,
+        role: typeof unauthNote?.role === "string" && unauthNote.role.trim() ? unauthNote.role.trim() : null,
+        note: unauthNote,
         tier: "flag_unauthenticated",
       },
     };

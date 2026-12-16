@@ -10,11 +10,15 @@ import { normalizeText } from "./parse.mjs";
 import { toPosix } from "./schema.mjs";
 import {
   ALL_FRONTMATTER_KEYS,
+  AUDIT_CODE_STATUSES,
   AUDIT_SECTIONS,
+  AUDIT_SOURCE_STATUSES,
+  AUDIT_TIERS,
   FINDING_ID,
   FINDING_LABELS,
   FINDING_PREFIXES,
   FINDING_PRIORITIES,
+  GIT_SHA40,
   IMPACT_ID,
   NULLABLE_SCALAR_KEYS,
   OPTIONAL_LIST_KEYS,
@@ -23,19 +27,23 @@ import {
   compareFindingsForDisk,
   formatRuleToken,
   isFindingPrefix,
+  isValidAuditCodeStatus,
+  isValidAuditSourceStatus,
   isValidAuditStatus,
+  isValidAuditTier,
   isValidFindingPriority,
   isValidFindingToken,
   isValidImpactTarget,
   isValidImpactTier,
   isValidImplicateTarget,
+  isSourceCommitSlug,
   isValidTaskId,
   isValidVerifiedToken,
   matchedRuleIds,
   settledRuleIds,
 } from "./audit-schema.mjs";
 
-/** @import { AuditRefusal, AuditSection, AuditStatus, FindingPrefix, FindingPriority, ImpactSummary, ImpactTier } from "./audit-schema.mjs" */
+/** @import { AuditCodeStatus, AuditRefusal, AuditSection, AuditStatus, AuditTier, FindingPrefix, FindingPriority, ImpactSummary, ImpactTier } from "./audit-schema.mjs" */
 
 /**
  * Derived open risk counts (total and per finding prefix).
@@ -139,9 +147,13 @@ import {
  *   status: AuditStatus,
  *   head_sha: string | null,
  *   ticket_updated_at: string | null,
+ *   code_status: AuditCodeStatus | null,
  *   features_touched: string[],
  *   rules_touched: string[],
  *   code_touched: string[],
+ *   source_commits: string[],
+ *   tiers_audited: AuditTier[],
+ *   source_statuses: string[],
  *   input_digests: string[],
  *   verified: AuditVerifiedItem[],
  *   findings: AuditFinding[],
@@ -160,9 +172,13 @@ import {
  *   status: AuditStatus,
  *   head_sha: string | null,
  *   ticket_updated_at?: string | null,
+ *   code_status?: AuditCodeStatus | null,
  *   features_touched?: readonly string[],
  *   rules_touched?: readonly string[],
  *   code_touched?: readonly string[],
+ *   source_commits?: readonly string[],
+ *   tiers_audited?: readonly AuditTier[],
+ *   source_statuses?: readonly string[],
  *   input_digests: readonly string[],
  *   verified?: readonly AuditVerifiedItemInput[],
  *   findings?: readonly AuditFindingInput[],
@@ -193,6 +209,7 @@ const VERIFIED_LABEL = "Verified";
 const IMPACT_LABEL = "Impact";
 const IMPLICATES_LINE = /^Implicates:(.*)$/;
 const AFFECTS_LINE = /^Affects:(.*)$/;
+const OMIT_WHEN_EMPTY_FRONTMATTER_KEYS = new Set(["code_status", "source_commits", "tiers_audited", "source_statuses"]);
 
 /**
  * Derives `open_risks` counts (`total` and per prefix) mechanically from findings.
@@ -322,12 +339,51 @@ export function scrubAuditDoc(doc, scrub) {
 }
 
 /**
- * Normalizes a `code_touched` path to POSIX slashes and strips repeated leading `./` prefixes.
  * @param {string} rawPath
  * @returns {string}
  */
-export function normalizeTouchedCodePath(rawPath) {
+function normalizeBareCodePath(rawPath) {
   return toPosix(rawPath).replace(/^(?:\.\/)+/, "");
+}
+
+/**
+ * Normalizes a `code_touched` path to POSIX slashes and strips repeated leading `./` prefixes,
+ * preserving valid `<slug>:` repo prefixes when present.
+ * @overload
+ * @param {string} rawPath
+ * @returns {string}
+ */
+/**
+ * @overload
+ * @param {string} rawPath
+ * @param {ReadonlySet<string> | readonly string[]} [knownSlugs]
+ * @returns {string}
+ */
+/**
+ * @param {string} rawPath
+ * @param {ReadonlySet<string> | readonly string[]} [knownSlugs]
+ * @returns {string}
+ */
+export function normalizeTouchedCodePath(rawPath, knownSlugs) {
+  // Array.prototype.map passes `(item, index, array)` so ignore non-collection arguments at runtime.
+  const hasKnownSlugs = Array.isArray(knownSlugs) ||
+    (typeof knownSlugs === "object" && knownSlugs !== null && "has" in knownSlugs && typeof knownSlugs.has === "function");
+  const colonIdx = rawPath.indexOf(":");
+  if (colonIdx > 0) {
+    const slug = rawPath.slice(0, colonIdx);
+    const rest = rawPath.slice(colonIdx + 1);
+    const isUrl = rest.startsWith("//");
+    const isWindowsDrive = /^[a-zA-Z]$/.test(slug) && /^[\\/]/.test(rest);
+    const slugKnown = !hasKnownSlugs || (
+      Array.isArray(knownSlugs)
+        ? knownSlugs.includes(slug)
+        : /** @type {ReadonlySet<string>} */ (knownSlugs).has(slug)
+    );
+    if (isSourceCommitSlug(slug) && slugKnown && !isUrl && !isWindowsDrive && rest.length > 0) {
+      return `${slug}:${normalizeBareCodePath(rest)}`;
+    }
+  }
+  return normalizeBareCodePath(rawPath);
 }
 
 /**
@@ -458,7 +514,22 @@ export function renderAudit(doc) {
  * @param {Record<string, unknown>} data
  * @param {Record<string, number>} keyLines
  * @param {{ allowArchived?: boolean }} [options]
- * @returns {{ frontmatter: { task_id: string, status: AuditStatus, head_sha: string | null, ticket_updated_at: string | null, features_touched: string[], rules_touched: string[], code_touched: string[], input_digests: string[] } } | { refusal: AuditRefusal }}
+ * @returns {{
+ *   frontmatter: {
+ *     task_id: string,
+ *     status: AuditStatus,
+ *     head_sha: string | null,
+ *     ticket_updated_at: string | null,
+ *     code_status: AuditCodeStatus | null,
+ *     features_touched: string[],
+ *     rules_touched: string[],
+ *     code_touched: string[],
+ *     source_commits: string[],
+ *     tiers_audited: AuditTier[],
+ *     source_statuses: string[],
+ *     input_digests: string[],
+ *   }
+ * } | { refusal: AuditRefusal }}
  */
 function validateFrontmatter(data, keyLines, options = { allowArchived: false }) {
   for (const key of Object.keys(data)) {
@@ -528,6 +599,21 @@ function validateFrontmatter(data, keyLines, options = { allowArchived: false })
     };
   }
 
+  const codeStatus = Object.hasOwn(data, "code_status") ? data.code_status : null;
+  if (codeStatus !== null && !isValidAuditCodeStatus(codeStatus)) {
+    return {
+      refusal: makeRefusal(
+        "audit_invalid_frontmatter",
+        `\`code_status\` must be one of ${AUDIT_CODE_STATUSES.join(", ")} or \`null\`.`,
+        {
+          field: "code_status",
+          value: codeStatus,
+          line: keyLines.code_status ?? 2,
+        },
+      ),
+    };
+  }
+
   const inputDigests = validateStringList(data.input_digests, "input_digests", keyLines.input_digests);
   if ("refusal" in inputDigests) return inputDigests;
 
@@ -546,15 +632,34 @@ function validateFrontmatter(data, keyLines, options = { allowArchived: false })
     : { items: [] };
   if ("refusal" in codeTouched) return codeTouched;
 
+  const sourceCommits = Object.hasOwn(data, "source_commits")
+    ? validateAndNormalizeSourceCommits(data.source_commits, keyLines.source_commits)
+    : { items: [] };
+  if ("refusal" in sourceCommits) return sourceCommits;
+
+  const tiersAudited = Object.hasOwn(data, "tiers_audited")
+    ? validateAndNormalizeTiersAudited(data.tiers_audited, keyLines.tiers_audited)
+    : { items: /** @type {AuditTier[]} */ ([]) };
+  if ("refusal" in tiersAudited) return tiersAudited;
+
+  const sourceStatuses = Object.hasOwn(data, "source_statuses")
+    ? validateAndNormalizeSourceStatuses(data.source_statuses, keyLines.source_statuses)
+    : { items: [] };
+  if ("refusal" in sourceStatuses) return sourceStatuses;
+
   return {
     frontmatter: {
       task_id: taskId,
       status,
       head_sha: headSha,
       ticket_updated_at: ticketUpdatedAt,
+      code_status: codeStatus,
       features_touched: featuresTouched.items,
       rules_touched: rulesTouched.items,
       code_touched: codeTouched.items,
+      source_commits: sourceCommits.items,
+      tiers_audited: tiersAudited.items,
+      source_statuses: sourceStatuses.items,
       input_digests: inputDigests.items,
     },
   };
@@ -576,6 +681,150 @@ function validateStringList(value, field, line) {
     };
   }
   return { items: [...value] };
+}
+
+/**
+ * Parses and validates `<slug>=<value>` list entries with unique slugs, returning `byCodeUnit`-sorted canonical strings.
+ * @param {unknown} value
+ * @param {string} field
+ * @param {number | undefined} line
+ * @param {(rhs: string) => string | null} normalizeRhs
+ * @param {string} rhsHint
+ * @param {string} [refusalCode]
+ * @returns {{ items: string[] } | { refusal: AuditRefusal }}
+ */
+function validateKeyedRepoEntries(value, field, line, normalizeRhs, rhsHint, refusalCode = "audit_invalid_frontmatter") {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string" && item.length > 0)) {
+    return {
+      refusal: makeRefusal(refusalCode, `\`${field}\` must be a list of \`<slug>=${rhsHint}\` strings.`, {
+        field,
+        ...(line !== undefined && { line }),
+      }),
+    };
+  }
+  /** @type {Set<string>} */
+  const seenSlugs = new Set();
+  /** @type {string[]} */
+  const items = [];
+  for (const raw of value) {
+    const eqIdx = raw.indexOf("=");
+    if (eqIdx <= 0) {
+      return {
+        refusal: makeRefusal(refusalCode, `Invalid entry \`${raw}\` in \`${field}\`: expected \`<slug>=${rhsHint}\`.`, {
+          field,
+          value: raw,
+          ...(line !== undefined && { line }),
+        }),
+      };
+    }
+    const slug = raw.slice(0, eqIdx);
+    const rhsRaw = raw.slice(eqIdx + 1);
+    if (!isSourceCommitSlug(slug)) {
+      return {
+        refusal: makeRefusal(refusalCode, `Invalid source repo slug \`${slug}\` in \`${field}\`.`, {
+          field,
+          slug,
+          ...(line !== undefined && { line }),
+        }),
+      };
+    }
+    const rhs = normalizeRhs(rhsRaw);
+    if (rhs === null) {
+      return {
+        refusal: makeRefusal(refusalCode, `Invalid value \`${rhsRaw}\` for slug \`${slug}\` in \`${field}\` (expected ${rhsHint}).`, {
+          field,
+          slug,
+          value: rhsRaw,
+          ...(line !== undefined && { line }),
+        }),
+      };
+    }
+    if (seenSlugs.has(slug)) {
+      return {
+        refusal: makeRefusal(refusalCode, `Duplicate slug \`${slug}\` in \`${field}\`.`, {
+          field,
+          slug,
+          ...(line !== undefined && { line }),
+        }),
+      };
+    }
+    seenSlugs.add(slug);
+    items.push(`${slug}=${rhs}`);
+  }
+  items.sort(byCodeUnit);
+  return { items };
+}
+
+/**
+ * Validates and normalizes `<slug>=<40-hex-sha>` `source_commits` entries, rejecting invalid or
+ * duplicate slugs, lowercasing SHAs, and sorting canonically with `byCodeUnit`.
+ * @param {unknown} value
+ * @param {number | undefined} [line]
+ * @param {string} [refusalCode]
+ * @returns {{ items: string[] } | { refusal: AuditRefusal }}
+ */
+export function validateAndNormalizeSourceCommits(value, line, refusalCode = "audit_invalid_frontmatter") {
+  return validateKeyedRepoEntries(
+    value,
+    "source_commits",
+    line,
+    (rhs) => {
+      const lower = rhs.toLowerCase();
+      return GIT_SHA40.test(lower) ? lower : null;
+    },
+    "<40-hex-sha>",
+    refusalCode,
+  );
+}
+
+/**
+ * @param {unknown} value
+ * @param {number | undefined} line
+ * @returns {{ items: string[] } | { refusal: AuditRefusal }}
+ */
+function validateAndNormalizeSourceStatuses(value, line) {
+  return validateKeyedRepoEntries(
+    value,
+    "source_statuses",
+    line,
+    (rhs) => (isValidAuditSourceStatus(rhs) ? rhs : null),
+    AUDIT_SOURCE_STATUSES.join(" | "),
+  );
+}
+
+/**
+ * @param {unknown} value
+ * @param {number | undefined} line
+ * @returns {{ items: AuditTier[] } | { refusal: AuditRefusal }}
+ */
+function validateAndNormalizeTiersAudited(value, line) {
+  if (!Array.isArray(value)) {
+    return {
+      refusal: makeRefusal("audit_invalid_frontmatter", "`tiers_audited` must be a list of audit tier names.", {
+        field: "tiers_audited",
+        ...(line !== undefined && { line }),
+      }),
+    };
+  }
+  /** @type {Set<AuditTier>} */
+  const seen = new Set();
+  for (const item of value) {
+    if (!isValidAuditTier(item)) {
+      return {
+        refusal: makeRefusal(
+          "audit_invalid_frontmatter",
+          `Invalid tier \`${String(item)}\` in \`tiers_audited\` (expected one of ${AUDIT_TIERS.join(", ")}).`,
+          {
+            field: "tiers_audited",
+            value: item,
+            ...(line !== undefined && { line }),
+          },
+        ),
+      };
+    }
+    seen.add(item);
+  }
+  return { items: AUDIT_TIERS.filter((tier) => seen.has(tier)) };
 }
 
 /**
@@ -1164,35 +1413,67 @@ function renderFrontmatter(doc) {
   if (ticketUpdatedAt !== null && (typeof ticketUpdatedAt !== "string" || ticketUpdatedAt.length === 0)) {
     return { refusal: makeRefusal("audit_invalid_frontmatter", "`ticket_updated_at` must be a non-empty string or `null`.", { field: "ticket_updated_at" }) };
   }
+  const codeStatus = doc.code_status ?? null;
+  if (codeStatus !== null && !isValidAuditCodeStatus(codeStatus)) {
+    return {
+      refusal: makeRefusal(
+        "audit_invalid_frontmatter",
+        `\`code_status\` must be one of ${AUDIT_CODE_STATUSES.join(", ")} or \`null\`.`,
+        { field: "code_status", value: codeStatus },
+      ),
+    };
+  }
 
-  /** @type {Record<string, string | null | string[]>} */
-  const expected = {
+  /** @type {Record<string, string | null>} */
+  const scalarValues = {
     task_id: doc.task_id,
     status: doc.status,
     head_sha: doc.head_sha,
     ticket_updated_at: ticketUpdatedAt,
+    code_status: codeStatus,
+  };
+
+  /** @type {Record<string, string[]>} */
+  const listValues = {
     features_touched: [],
     rules_touched: [],
     code_touched: [],
+    source_commits: [],
+    tiers_audited: [],
+    source_statuses: [],
     input_digests: [],
   };
 
-  for (const key of OPTIONAL_LIST_KEYS) {
-    const raw = doc[/** @type {"features_touched" | "rules_touched" | "code_touched"} */ (key)] ?? [];
-    if (!Array.isArray(raw) || !raw.every((item) => typeof item === "string" && item.length > 0)) {
-      return { refusal: makeRefusal("audit_invalid_frontmatter", `\`${key}\` must be an array of non-empty strings.`, { field: key }) };
-    }
-    expected[key] = [...raw];
+  for (const key of /** @type {const} */ (["features_touched", "rules_touched", "code_touched"])) {
+    const res = validateStringList(doc[key] ?? [], key, undefined);
+    if ("refusal" in res) return res;
+    listValues[key] = res.items;
   }
-  if (!Array.isArray(doc.input_digests) || !doc.input_digests.every((item) => typeof item === "string" && item.length > 0)) {
-    return { refusal: makeRefusal("audit_invalid_frontmatter", "`input_digests` must be an array of non-empty strings.", { field: "input_digests" }) };
-  }
-  expected.input_digests = [...doc.input_digests];
 
+  const sourceCommitsRes = validateAndNormalizeSourceCommits(doc.source_commits ?? [], undefined);
+  if ("refusal" in sourceCommitsRes) return sourceCommitsRes;
+  listValues.source_commits = sourceCommitsRes.items;
+
+  const tiersAuditedRes = validateAndNormalizeTiersAudited(doc.tiers_audited ?? [], undefined);
+  if ("refusal" in tiersAuditedRes) return tiersAuditedRes;
+  listValues.tiers_audited = tiersAuditedRes.items;
+
+  const sourceStatusesRes = validateAndNormalizeSourceStatuses(doc.source_statuses ?? [], undefined);
+  if ("refusal" in sourceStatusesRes) return sourceStatusesRes;
+  listValues.source_statuses = sourceStatusesRes.items;
+
+  const inputDigestsRes = validateStringList(doc.input_digests, "input_digests", undefined);
+  if ("refusal" in inputDigestsRes) return inputDigestsRes;
+  listValues.input_digests = inputDigestsRes.items;
+
+  /** @type {Record<string, string | null | string[]>} */
+  const expected = {};
   /** @type {string[]} */
   const yamlLines = [];
   for (const key of [...REQUIRED_KEYS.slice(0, 3), ...NULLABLE_SCALAR_KEYS]) {
-    const val = /** @type {string | null} */ (expected[key]);
+    const val = scalarValues[key];
+    if (val === null && OMIT_WHEN_EMPTY_FRONTMATTER_KEYS.has(key)) continue;
+    expected[key] = val;
     if (val === null) {
       yamlLines.push(`${key}: null`);
     } else {
@@ -1203,7 +1484,9 @@ function renderFrontmatter(doc) {
     }
   }
   for (const key of [...OPTIONAL_LIST_KEYS, "input_digests"]) {
-    const list = /** @type {string[]} */ (expected[key]);
+    const list = listValues[key];
+    if (list.length === 0 && OMIT_WHEN_EMPTY_FRONTMATTER_KEYS.has(key)) continue;
+    expected[key] = list;
     if (list.length === 0) {
       yamlLines.push(`${key}: []`);
       continue;

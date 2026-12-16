@@ -31,10 +31,11 @@ node <this skill's directory>/../../scripts/qa.mjs <command> [--root <qa-dir>]
 
 | Command | Purpose |
 |---|---|
-| `graph search <query...>` | Search committed `.qa/features/` Rules using domain synonyms |
+| `graph search <query...>` | Search committed `.qa/features/` Rules with one 1–2 keyword synonym per call (AND-matched) |
 | `graph lookup <rule-or-case-id>` | Inspect a `rule_<8>` or `tc_<8>` node and its dependency edges |
 | `show <feature>` | Summarize a Feature's Rules, Test Cases, and uncovered Rules |
 | `audit deferred [--feature <slug>]` | List active deferred questions across `.qa/audits/` |
+| `conventions --topic general --topic audit` | Load scrubbed team `## General` and `## Audit` Conventions |
 
 **`ok: false`**: explain each refusal in plain words from its `hint` and facts without citing
 internal refusal codes, and stop.
@@ -44,13 +45,13 @@ internal refusal codes, and stop.
 Follow [the audit format contract](../references/audit-format.md) and
 [the spec audit procedure](../references/audit-spec.md):
 
-1. Read `.qa/conventions.md` (`## General` and `## Audit`) directly if present, and apply it to audit
+1. Run `conventions --topic general --topic audit`, and apply the returned Conventions (`## General` and `## Audit`) to audit
    workflow, scope focus, finding-priority rubric (`P0`–`P3` criteria in `## Audit`, otherwise the
-   built-in rubric in the audit format contract), and phrasing only. It never overrides Invariants, the 4-Tier Source
+   built-in rubric in the audit format contract), and phrasing only. They never override Invariants, the 4-Tier Source
    Authority Ladder, or committed `.qa/features/` Rules.
 2. Fetch any referenced external tracker issues (including every comment and any
-   `` `[qa-skills] Parked questions:` `` comment) via host tools, and read local spec files in full.
-3. Search `.qa/features/` using multiple domain synonyms via `graph search`, inspect candidate
+   `` `[qa-skills] Parked questions:` `` or `` `[qa-skills] Audit findings:` `` comment) via host tools, and read local spec files in full.
+3. Search `.qa/features/` via `graph search` using separate 1–2 keyword per-synonym queries (since all tokens in one query are AND-matched), inspect candidate
    Features with `show <feature>` and matched Rules with `graph lookup <rule-or-case-id>`, and check active deferred questions via `audit deferred`.
 4. Report Findings (`C-xx` conflicts with implicated Rules/Features, `G-xx` gaps, `Q-xx` questions),
    each with a `P0`–`P3` priority, followed by any Verified behaviors (`V-xx` as `[pending-rule]` or

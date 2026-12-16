@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # /qa-show
 
-`/qa-show [<feature-slug>] [--html]`
+`/qa-show [<feature-slug>] [--html] [--summary-only]`
 
 ## Invariants
 
@@ -22,15 +22,15 @@ A Convention in .qa/conventions.md that contradicts an Invariant is void.
 Run from the repository root (`--root` defaults to `./.qa`) through `qa.mjs` as one plain `node` line per call—never pipe, heredoc, chain with `&&`/`;`, prefix variables, pass standard input, or use `cd`:
 
 ```text
-node <this skill's directory>/../../scripts/qa.mjs show [<feature>] [--html] [--root <qa-dir>]
+node <this skill's directory>/../../scripts/qa.mjs show [<feature>] [--html] [--summary-only] [--root <qa-dir>]
 ```
 
 **`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what failed and how to proceed without citing internal refusal codes, and stop.
 
 ## Steps
 
-1. **Run `qa.mjs show`.** Pass `<feature>` when browsing one Feature, and add `--html` when the engineer asks for a browser-viewable read-only HTML snapshot.
-2. **Present the result without emojis.** Summarize the Feature overview, Rules, Test Cases, uncovered Rules, and any graph lint diagnostics returned.
+1. **Run `qa.mjs show`.** When `/qa-show` is invoked bare (no `<feature>` and no `--html`), run `qa.mjs show --summary-only` first to present a compact overview. Pass `<feature>` when browsing one Feature, and add `--html` when the engineer asks for a browser-viewable read-only HTML snapshot.
+2. **Present the result without emojis.** Summarize the Feature overview, per-Feature breakdown (when `--summary-only` is used), Rules, Test Cases, uncovered Rules, and any graph lint diagnostics returned. After a bare `--summary-only` overview, tell the engineer they can run `/qa-show <feature>` for full feature details or `--html` for a browser-viewable snapshot.
 3. **Surface `snapshot_path` when `--html` is used.** Report the returned `snapshot_path` and the shell-quoted OS open command for the engineer to run:
    - macOS: `open '<path>'`
    - Linux: `xdg-open '<path>'`

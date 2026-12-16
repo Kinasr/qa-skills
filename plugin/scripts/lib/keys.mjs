@@ -216,6 +216,56 @@ export function isRetiredKey(key, trackerPattern) {
 export const KEY_OVERLAP_WITNESSES = [MINTED.tc, MINTED.ts, MINTED.su, MINTED.bg].map((m) => m.prefix).flatMap((prefix) =>
   ["00000000", "0000000a", "zzzzzzzz", "01234567", "7k3qx9ab"].map((suffix) => prefix + suffix));
 
+/**
+ * Resolved Automation-key minting/matching mode derived from `.qa/project.md`.
+ * Precedence is always `automation_key_pattern` > `automation_key_mint` > framework default (`aut_`).
+ * @typedef {|
+ *   { kind: "pattern", raw: unknown, pattern: RegExp | null, recipe: null, error: string | null } |
+ *   { kind: "recipe", raw: undefined, pattern: RegExp | null, recipe: MintRecipe | null, error: string | null } |
+ *   { kind: "default", raw: undefined, pattern: RegExp, recipe: null, error: null }
+ * } AutomationKeyMode
+ */
+
+/**
+ * Single precedence predicate resolving how `.qa/project.md` configures Automation keys:
+ * `automation_key_pattern` (external/custom pattern) > `automation_key_mint` (recipe) > `MINTED.aut`.
+ * @param {unknown} source
+ * @param {unknown} [mint]
+ * @returns {AutomationKeyMode}
+ */
+export function resolveAutomationKeyMode(source, mint) {
+  if (source !== undefined) {
+    const pattern = compileKeyPattern(source);
+    return {
+      kind: "pattern",
+      raw: source,
+      pattern,
+      recipe: null,
+      error: pattern ? null : "Configured `automation_key_pattern` in `.qa/project.md` failed to compile.",
+    };
+  }
+  if (mint !== undefined) {
+    const parsed = parseMintRecipe(mint);
+    if ("recipe" in parsed && parsed.recipe) {
+      return {
+        kind: "recipe",
+        raw: undefined,
+        pattern: recipePattern(parsed.recipe),
+        recipe: parsed.recipe,
+        error: null,
+      };
+    }
+    return {
+      kind: "recipe",
+      raw: undefined,
+      pattern: null,
+      recipe: null,
+      error: parsed.error ?? "`automation_key_mint` is invalid.",
+    };
+  }
+  return { kind: "default", raw: undefined, pattern: PATTERN.aut, recipe: null, error: null };
+}
+
 // The Automation-key test: `project.md`'s `automation_key_pattern` when it is set and compiles
 // (a project whose own tool mints its keys, such as `LOAN-6QST`), else the shape its
 // `automation_key_mint` recipe implies when that is well formed, else the framework's `aut_`.
@@ -225,9 +275,7 @@ export const KEY_OVERLAP_WITNESSES = [MINTED.tc, MINTED.ts, MINTED.su, MINTED.bg
  * @returns {RegExp}
  */
 export function automationKeyPattern(source, mint) {
-  if (source !== undefined) return compileKeyPattern(source) || PATTERN.aut;
-  const { recipe } = mint === undefined ? {} : parseMintRecipe(mint);
-  return recipe ? recipePattern(recipe) : PATTERN.aut;
+  return resolveAutomationKeyMode(source, mint).pattern ?? PATTERN.aut;
 }
 
 // Compiles `tracker.key_pattern` whole-string anchored, or returns null if it does not compile.

@@ -12,7 +12,7 @@
 - 🧪 **Design, plan, and run.** Generate Test Cases, detect cross-task collisions and release risk, run manual/automated suites, and verify execution proofs.
 - 🐞 **Close the loop.** Compute deterministic cross-feature impact, draft evidence-gated bugs, repair test code, and sync tracker sidecars.
 
-**Identical hookless execution across hosts.** Works across Claude Code, Codex, Antigravity, Cursor, and other MCP/CLI hosts with no host-version gating. The [support matrix](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md)
+**Identical hookless execution across hosts.** Works across Claude Code, Codex, Antigravity, Cursor, and other MCP/CLI hosts with no host-version gating. The [support matrix](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md)
 says what is tested, what the CLI does with your data and what a Run keeps.
 
 ## 🔄 How it works
@@ -37,7 +37,7 @@ flowchart LR
 
 - **An agentic coding host** (Claude Code, Codex, Antigravity, Cursor, or another MCP/CLI host).
   `/qa-execute` executes the same hookless CLI flow (`plugin/scripts/qa.mjs`) on every host with no
-  host-version gating or acknowledgement flags ([details](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#hosts)).
+  host-version gating or acknowledgement flags ([details](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#hosts)).
 - **Node 22 or newer**, Git, and a repository with at least one commit.
 - **`playwright-cli` 0.1.22 or newer.** Playwright Test in your project does not replace it.
 
@@ -51,7 +51,7 @@ flowchart LR
 > [!WARNING]
 > Executions create and change real application data, and you clean up what they leave behind.
 > Anything the app shows (page text, screenshots, browser artifacts) can carry credentials, so
-> confidentiality is not guaranteed. Read [data handling](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#data-handling)
+> confidentiality is not guaranteed. Read [data handling](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#data-handling)
 > before you point it at an application.
 
 ### Install
@@ -152,7 +152,7 @@ Run directories in the OS temp directory hold pinned case text, briefs, reports 
 artifacts. Ordinary artifacts survive ingest; ingest removes temporary auth, while your saved login
 files stay yours to renew or delete.
 
-The [storage and lifecycle table](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#storage-and-lifecycle)
+The [storage and lifecycle table](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#storage-and-lifecycle)
 covers retention, retry and reset deletion, crash leftovers, model costs, concurrency and incomplete Runs.
 
 </details>
@@ -175,10 +175,10 @@ covers retention, retry and reset deletion, crash leftovers, model costs, concur
   suite is configured for CI on Linux and Windows.
 - Knowledge, design and running cases through the Tester work on any test stack. Binding,
   running bound Automations, generating and repairing test code need a supported stack: Kotlin with JUnit 5, or
-  TypeScript/JavaScript with Playwright Test ([stack coverage](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#test-stacks)).
+  TypeScript/JavaScript with Playwright Test ([stack coverage](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#test-stacks)).
 
 Exact configurations, stack coverage and the full data-handling rules are in the
-[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.17.0/docs/support.md#data-handling).
+[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#data-handling).
 
 </details>
 

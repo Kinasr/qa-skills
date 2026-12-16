@@ -46,9 +46,9 @@ directory (never inside `.qa/` or the repository); quote the path if it may cont
 | `update <release-id> [--add-task <id>]... [--remove-task <id>]... [--base <ref>] [--clear-base] [--baseline <all|automated|impacted|none>] [--include-case <tc_8>]... [--remove-case <tc_8>]... [--include-feature <slug>]... [--remove-feature <slug>]... [--input <file>]` | Update tasks, base ref, baseline mode, explicit inclusions, or notes on an open plan |
 | `list [--archived]` | List open release plans, or closed releases with `--archived` |
 | `cancel <release-id>` | Remove an open release plan manifest while leaving active audits intact |
-| `cases <release-id> [--base <ref>] [--proof <file>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>]... [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>]... [--summary-only]` | Compute live release cases (contract v2) by risk tier, static priority, disposition, collisions, test hints, and scope warnings |
-| `close <release-id> [--rollover <task-id>]... [--base <ref>] [--proof <file>] [--accept-risk <reason>]` | Validate close gates and atomically archive the materialized plan and shipped audits |
-| `view <release-id> [--base <ref>] [--proof <file>]` | Write a read-only HTML view under the OS temp directory (omit `--base` and `--proof` for archived releases), adding an open audit findings and pending settlements table when any exist |
+| `cases <release-id> [--base <ref>] [--source <slug>=<path>]... [--source-base <slug>=<ref>]... [--proof <file>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>]... [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>]... [--summary-only]` | Compute live release cases (contract v2) by risk tier, static priority, disposition, collisions, test hints, multi-repo staleness, and scope warnings |
+| `close <release-id> [--rollover <task-id>]... [--base <ref>] [--source <slug>=<path>]... [--source-base <slug>=<ref>]... [--proof <file>] [--accept-risk <reason>]` | Validate close gates and atomically archive the materialized plan and shipped audits |
+| `view <release-id> [--base <ref>] [--source <slug>=<path>]... [--source-base <slug>=<ref>]... [--proof <file>]` | Write a read-only HTML view under the OS temp directory (omit `--base`, `--source`, `--source-base`, and `--proof` for archived releases), adding an open audit findings and pending settlements table when any exist |
 
 **`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what
 failed and how to proceed without citing internal refusal codes, and stop.
@@ -65,50 +65,70 @@ failed and how to proceed without citing internal refusal codes, and stop.
    active files directly in `.qa/audits/` (excluding `.qa/audits/archive/`). Flag any task ID that
    lacks an active audit file—or any task already archived under an earlier release, which requires
    a reopened revision suffix via `/qa-audit`—before running `plan create` or `plan update`.
-3. **Create or update the open manifest.** Confirm the release ID, optional base git ref, baseline
-   mode (`--baseline all | automated | impacted | none`; new plans default to `all`, while updating
-   a legacy open plan without `--baseline` persists `none` to preserve its scope), optional
+3. **Create or update the open manifest.** Confirm the release ID, optional `.qa/` base git ref
+   (`--base <ref>`, scoped strictly to `.qa/features/` Rule diffs in the `.qa/` repository),
+   baseline mode (`--baseline all | automated | impacted | none`; new plans default to `all`, while
+   updating a legacy open plan without `--baseline` persists `none` to preserve its scope), optional
    explicit case or feature inclusions, and any single-line release notes (written to an OS temp or
    scratch JSON file and passed with `--input <file>`). Run `plan create` or `plan update`, and
    report the active baseline mode and any concurrent-plan overlap notices returned.
 4. **Fetch the summary first, then targeted slices or HTML view.** Run
-   `plan cases <release-id> --summary-only` (with `--base <ref>` or `--proof <file>` when supplied)
-   before requesting case rows so large releases do not overflow chat context. Report the contract v2
-   summary counts (total, active `baseline` mode, by risk tier — `high`, `medium`, `baseline` — by
-   disposition — `manual_required`, `automated_conditional`, `verified_skip` — and by static Test
-   Case priority — `P0`–`P3` and `unclassified` — plus any `unautomated_baseline_p0` gap count),
-   proof pinning status and rejection reasons, uncovered affected Rules, unscoped feature risks,
-   advisory file overlaps, unaudited files or Rules, task staleness, white-box test hints (each
-   carrying its `finding_priority`, `P0`–`P3` or `null`), and any
-   plain-language warnings (such as unautomated baseline `P0` cases skipped under `automated` mode,
-   unclassified Test Cases left unassessed under an active baseline, `P0` baseline inflation above
-   suite thresholds, open audit regressions escalating cases to manual review along with the
-   escalating task ID, unmodeled or uncovered audit impact pointers noted without blocking close,
-   legacy open plans defaulting omitted `baseline` to `none`, or static
-   `--priority` filtering excluding unclassified cases). Then fetch targeted slices using repeatable
-   `--risk`, `--disposition`, static `--priority` (`P0`–`P3` or `unclassified`), or `--feature`
-   filters (inspecting `inclusion_sources` to see whether a row came from `impact`,
-   `audit_impact`, `explicit_include`, or `baseline_p0`), or invoke `plan view <release-id>` when the engineer wants
-   the full read-only HTML page.
+   `plan cases <release-id> --summary-only` (passing `--base <ref>` for `.qa/features/` graph diffs,
+   repeatable `--source <slug>=<path>` for runtime SUT checkout or worktree overrides, repeatable
+   `--source-base <slug>=<ref>` for unaudited SUT source-code checks, or `--proof <file>` pinned to
+   the QA/automation repository commit when supplied) before requesting case rows so large releases
+   do not overflow chat context. Report the contract v2 summary counts (total, active `baseline`
+   mode, by risk tier — `high`, `medium`, `baseline` — by disposition — `manual_required`,
+   `automated_conditional`, `verified_skip` — and by static Test Case priority — `P0`–`P3` and
+   `unclassified` — plus any `unautomated_baseline_p0` gap count), QA-repo proof pinning status and
+   rejection reasons, uncovered affected Rules, unscoped feature risks, advisory file overlaps,
+   unaudited source files or Rules, per-task staleness across SUT repositories (flagging stale SUT
+   commits, pending pre-dev code audits waiting on post-dev Tier 3 verification, unconfigured source
+   repositories, unavailable local checkouts that need mapping in `.qa/project.local.md` or
+   `--source`, and external PR diffs that cannot be verified for drift locally without a checkout),
+   white-box test hints (each carrying its `finding_priority`, `P0`–`P3` or `null`), and any
+   plain-language warnings (such as decoupled source repositories left unchecked without
+   `--source-base`, unautomated baseline `P0` cases skipped under `automated` mode, unclassified
+   Test Cases left unassessed under an active baseline, `P0` baseline inflation above suite
+   thresholds, open audit regressions escalating cases to manual review along with the escalating
+   task ID, unmodeled or uncovered audit impact pointers noted without blocking close, legacy open
+   plans defaulting omitted `baseline` to `none`, or static `--priority` filtering excluding
+   unclassified cases). Then fetch targeted slices using repeatable `--risk`, `--disposition`,
+   static `--priority` (`P0`–`P3` or `unclassified`), or `--feature` filters (inspecting
+   `inclusion_sources` to see whether a row came from `impact`, `audit_impact`, `explicit_include`,
+   or `baseline_p0`), or invoke `plan view <release-id>` when the engineer wants the full read-only
+   HTML page.
    - Keep the two priorities apart when reporting: **Test Case Priority** (`P0`–`P3` on a Test Case)
      drives case selection and `--priority` filtering, while **Finding Priority** (`P0`–`P3` on an
      audit finding or white-box test hint) only orders triage. Finding Priority never changes a
      case's disposition, risk tier, or any close gate.
+   - Freshly dismissed impact candidates saved by `/qa-impact` (`--persist`) drop out of the manual
+     execution queue whenever their Rule base/target digests and Case edge digests remain valid and no
+     collision or explicit/`P0` baseline inclusion applies, and are summarized separately via
+     `dismissed_impact_count` / `dismissed_impact_cases` (while stale dismissals or missing base comparisons warn and keep those Cases in scope).
    - Direct the engineer to `/qa-deep-dive <TASK-ID>` when unscoped features or pending settlements
      (`V-xx [pending-rule]`, `W-xx [resolved:promote-to-rule]`, or bare `[resolved]` findings)
-     need a Rule, `/qa-audit <TASK-ID>` when open findings, unfixed defects, or
-     stale code changes need verification, and `/qa-execute` when planned release cases are ready to
-     run.
+     need a Rule, `/qa-audit <TASK-ID>` when open findings, unfixed defects, pending pre-dev code
+     audits, or stale code changes need verification, and `/qa-execute` when planned release cases
+     are ready to run.
 5. **Confirm close parameters and archive atomically.** Before running `plan close`, explicitly
    confirm with the engineer:
    - which tasks ship in this release versus which move to `--rollover <task-id>`,
-   - whether `--base <ref>` and commit-pinned `--proof <file>` should gate the close, and
+   - whether `--base <ref>` (`.qa/` Rule diffs), `--source <slug>=<path>` / `--source-base <slug>=<ref>`
+     (SUT source checks), and QA-repo commit-pinned `--proof <file>` should gate the close, and
    - any `--accept-risk "<reason>"` rationale if shipped tasks carry open risks, unfixed defects,
-     or pending settlements.
-   Close refuses a shipped task with any pending settlement, even when its audit is `clean` with zero
-   findings. Name every pending item the refusal lists and offer these paths, each a decision for
-   the engineer: settle it with `/qa-deep-dive <TASK-ID>`, mark a finding `[resolved:no-rule]` or a
-   `V-xx` `[invalidated]` through `/qa-audit <TASK-ID>`, roll the task over, or accept the risk.
-   Detach any shipped task still listed in another open plan (via `plan update` or `plan cancel`),
-   then run `plan close` to archive the materialized release bundle and shipped audits under
-   `.qa/audits/archive/<release-id>/`. Report the archived paths and any close warnings.
+     pending code audits, or pending settlements.
+   Close refuses a shipped task with a pending pre-dev Shift-Left code audit (cannot ship until
+   Tier 3 code inspection is audited and reconciled, rolled over with `--rollover`, or explicitly
+   risk-accepted) and refuses any shipped task with a pending settlement, even when its audit is
+   `clean` with zero findings. Name every blocking or pending item the refusal lists and offer
+   these paths, each a decision for the engineer: run post-dev `/qa-audit <TASK-ID>` for a pending
+   code audit (or reconcile non-code work), settle a pending Rule with `/qa-deep-dive <TASK-ID>`,
+   mark a finding `[resolved:no-rule]` or a `V-xx` `[invalidated]` through `/qa-audit <TASK-ID>`,
+   roll the task over, or accept the risk. Detach any shipped task still listed in another open plan
+   (via `plan update` or `plan cancel`), then run `plan close` to archive the materialized release
+   bundle and shipped audits under `.qa/audits/archive/<release-id>/` (where archived `plan.md`
+   records the QA/automation repository commit and proof commit, while each archived task audit
+   retains its SUT `source_commits`). Report the archived paths and any close warnings (including
+   warnings when Tier 3 code auditing was skipped or partial for unconfigured or unavailable source
+   repositories, or when `.qa/` or decoupled source base diffs were unchecked).

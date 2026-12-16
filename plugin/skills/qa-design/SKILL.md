@@ -27,7 +27,7 @@ A Convention in .qa/conventions.md that contradicts an Invariant is void.
   confirmation in chat before minting `tc_<8>` IDs, spawning `qa-filler` subagents, or applying
   re-classification batches (including explicit confirmation before overwriting any
   already-classified Test Case).
-- **Inputs are `.qa/` Rules and `.qa/conventions.md` only.** Never invent behavioral claims or
+- **Inputs are `.qa/` Rules and the returned Conventions (`## General` and `## Test Design`) only.** Never invent behavioral claims or
   resolve Rule ambiguities yourself; flag missing, conflicting, or Convention-implied behaviors as
   proposed Rules for `/qa-deep-dive`.
 - **Subagents are read-only; the orchestrator writes.** `qa-filler` returns drafted Markdown blocks
@@ -60,19 +60,19 @@ failed and how to proceed without citing internal refusal codes, and stop.
 ## Test Case Format
 
 - Each scenario file lives at `.qa/features/<feature>/<scenario>.md` (kebab-case `<scenario>` slug); `rules.md` in any casing is reserved for Feature Rules and is never a scenario filename.
-- Each Test Case block starts with `### tc_<8> <Short Title>`, followed immediately by a fenced
-  `yaml` block using frozen v2 keys:
+- Do not add file-level YAML frontmatter to new v2 scenario files. Migrated scenario files may already carry an optional top-of-file header above `# <Scenario Title>` (such as `type`, `key`, and `feature`); the v2 parser ignores file-level frontmatter, `design classify-write` preserves it automatically when patching priorities in place, and full-file updates through `design write` should keep any existing header untouched.
+- Each Test Case block starts with `### tc_<8> <Short Title>`, and all per-Test-Case metadata MUST live in the fenced `yaml` block immediately under that heading (never in file-level frontmatter):
   - `priority:` (required on newly authored cases; uppercase scalar `P0 | P1 | P2 | P3`, never a list,
     lowercase, empty, or `null`)
   - `verifies`, optional `requires`, optional `observed_via`, optional `automates`—each as a YAML
     block list (`- item`), never inline `[...]` arrays and never v1 keys (`roles`, `level`, `tags`,
     `automatable`, `manual`, `review_by`, `tracker`, `suite_key`, `mirror`, `retired`, `covers`,
     `relies_on`).
-- Assign `priority` using the built-in rubric returned by `design brief` / `design classify-brief`
+- Assign `priority` using the effective priority rubric returned by `design brief` / `design classify-brief`
   (`P0` strictly for release-blocking critical-path journeys; `P1` for major functionality,
   permissions/security, data integrity, or major failure modes; `P2` for normal edge cases and
-  validations; `P3` for minor, cosmetic, or corner cases), applying any team override placed under
-  `## Test Design` (`### Priority` or `### Priority Rubric`) in `.qa/conventions.md`.
+  validations; `P3` for minor, cosmetic, or corner cases, with any `## Test Design` `### Priority`
+  or `### Priority Rubric` team overrides already merged).
 - Begin every Test Case's prose with `As <Role>, ` (`As <Role>, <action>`, or
   `As an unauthenticated user, ` / `As an unauthenticated visitor, ` when signed out), written from
   the actor's side (naming a UI control, HTTP method, endpoint, status, or payload field only when a
@@ -84,9 +84,8 @@ failed and how to proceed without citing internal refusal codes, and stop.
 1. **Load the design brief and verify the Rules gate.** Run `design brief <feature>`. If the Feature
    does not exist, has no `rules.md`, or has zero Rules, explain the refusal in plain words, direct the engineer to
    `/qa-deep-dive <feature>` to settle Rules first, and stop. Otherwise review the returned Rules,
-   uncovered Rules, built-in priority rubric, active `.qa/conventions.md` guidance (`## General`
-   and `## Test Design`, including any `### Priority` or `### Priority Rubric` subsection), and
-   existing sibling Case summaries (with their current priorities).
+   uncovered Rules, effective priority rubric, active Conventions (`## General` and `## Test Design`)
+   returned by `design brief`, and existing sibling Case summaries (with their current priorities).
 2. **Propose the two-layer scenario split in chat and wait for confirmation.** Follow
    [the two-layer design guide](references/interactions.md) to group coverage into:
    - **Atomic** scenario file(s) exercising each Rule's partitions, limits, and negative conditions.
@@ -129,8 +128,8 @@ When backfilling unclassified legacy cases or re-calibrating existing priorities
    `<feature>`, adding `--all` to include already-classified cases) to check total counts per
    priority and per feature without flooding context.
 2. **Fetch paginated case pages.** Run `design classify-brief [<feature>] [--all] --limit 50 --offset <m>`
-   (`--limit` defaults to `50`, max `200`) to inspect the built-in rubric, `.qa/conventions.md`
-   guidance, referenced `rules_by_id`, and `cases` (`current_priority`, `lead_summary`, `verifies`,
+   (`--limit` defaults to `50`, max `200`) to inspect the effective priority rubric, returned Conventions
+   (`## General` and `## Test Design`), referenced `rules_by_id`, and `cases` (`current_priority`, `lead_summary`, `verifies`,
    `automates`).
 3. **Present bounded HITL diff cards.** Review 25–50 cases per chat batch, **leading with proposed
    `P0` cases** so release-blocking candidates are scrutinized first. Show each case's ID, title,

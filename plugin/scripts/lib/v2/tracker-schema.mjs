@@ -39,6 +39,7 @@ export const TRACKER_SCHEMA_VERSION = 1;
  *   suite_key: string | null,
  *   cases: Record<string, TrackerCaseEntry>,
  *   retired_keys: string[],
+ *   remote_retired_keys?: string[],
  * }} TrackerSidecarDoc
  */
 
@@ -54,6 +55,7 @@ export const TRACKER_SCHEMA_VERSION = 1;
  *     published_digest: string,
  *   }>>,
  *   retired_keys?: readonly string[],
+ *   remote_retired_keys?: readonly string[],
  * }} TrackerSidecarInput
  */
 
@@ -69,7 +71,14 @@ export const TRACKER_SCHEMA_VERSION = 1;
 
 const SHA256_HEX = /^[0-9a-f]{64}$/i;
 const CONTROL_CHARS = /[\u0000-\u001f\u007f\u2028\u2029]/;
-const TOP_KEYS = Object.freeze(["schema_version", "feature", "suite_key", "cases", "retired_keys"]);
+const TOP_KEYS = Object.freeze([
+  "schema_version",
+  "feature",
+  "suite_key",
+  "cases",
+  "retired_keys",
+  "remote_retired_keys",
+]);
 const CASE_ENTRY_KEYS = Object.freeze(["tracker_key", "former_keys", "published_digest"]);
 
 /**
@@ -244,8 +253,18 @@ export function validateTrackerSidecarObject(raw) {
   const retiredRes = normalizeKeyArray(raw.retired_keys, "retired_keys");
   if (!retiredRes.ok) return retiredRes;
 
+  /** @type {string[]} */
+  let remoteRetiredKeys = [];
+  if (raw.remote_retired_keys !== undefined) {
+    const remoteRetiredRes = normalizeKeyArray(raw.remote_retired_keys, "remote_retired_keys");
+    if (!remoteRetiredRes.ok) return remoteRetiredRes;
+    remoteRetiredKeys = remoteRetiredRes.keys;
+  }
+
   /** @type {Record<string, TrackerCaseEntry>} */
   const cases = {};
+  /** @type {Map<string, string>} */
+  const activeKeyOwners = new Map();
   const caseIds = Object.keys(raw.cases).sort(byCodeUnit);
   for (const caseId of caseIds) {
     if (!CASE_ID.test(caseId)) {
@@ -286,11 +305,34 @@ export function validateTrackerSidecarObject(raw) {
       );
     }
 
+    const trimmedKey = entry.tracker_key.trim();
+    if (!activeKeyOwners.has(trimmedKey)) {
+      activeKeyOwners.set(trimmedKey, caseId);
+    }
     cases[caseId] = {
-      tracker_key: entry.tracker_key.trim(),
+      tracker_key: trimmedKey,
       former_keys: formerRes.keys,
       published_digest: entry.published_digest.toLowerCase(),
     };
+  }
+
+  const retiredSet = new Set(retiredRes.keys);
+  for (const key of remoteRetiredKeys) {
+    if (!retiredSet.has(key)) {
+      return fail(
+        "tracker_invalid",
+        `Tracker \`remote_retired_keys\` entry \`${key}\` must appear in \`retired_keys\`.`,
+        { field: "remote_retired_keys", tracker_key: key },
+      );
+    }
+    const ownerCaseId = activeKeyOwners.get(key);
+    if (ownerCaseId !== undefined) {
+      return fail(
+        "tracker_invalid",
+        `Tracker \`remote_retired_keys\` entry \`${key}\` collides with active \`cases.${ownerCaseId}.tracker_key\`.`,
+        { field: "remote_retired_keys", tracker_key: key, case_id: ownerCaseId },
+      );
+    }
   }
 
   return {
@@ -301,6 +343,7 @@ export function validateTrackerSidecarObject(raw) {
       suite_key: suiteKey,
       cases,
       retired_keys: retiredRes.keys,
+      remote_retired_keys: remoteRetiredKeys,
     },
   };
 }
@@ -340,13 +383,25 @@ export function renderTrackerSidecar(input) {
     suite_key: input.suite_key === undefined ? null : input.suite_key,
     cases: input.cases ?? {},
     retired_keys: input.retired_keys ?? [],
+    ...(input.remote_retired_keys !== undefined && { remote_retired_keys: input.remote_retired_keys }),
   };
   const checked = validateTrackerSidecarObject(normalizedInput);
   if (!checked.ok) return checked;
+  // Omit `remote_retired_keys` from serialized JSON when empty so existing sidecars stay byte-identical.
+  const serializable =
+    (checked.doc.remote_retired_keys?.length ?? 0) > 0
+      ? checked.doc
+      : {
+          schema_version: checked.doc.schema_version,
+          feature: checked.doc.feature,
+          suite_key: checked.doc.suite_key,
+          cases: checked.doc.cases,
+          retired_keys: checked.doc.retired_keys,
+        };
   return {
     ok: true,
     doc: checked.doc,
-    text: `${JSON.stringify(checked.doc, null, 2)}\n`,
+    text: `${JSON.stringify(serializable, null, 2)}\n`,
   };
 }
 

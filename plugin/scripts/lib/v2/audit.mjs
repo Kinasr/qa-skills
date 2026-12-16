@@ -9,7 +9,12 @@ import { LINE_BREAK } from "../dialect.mjs";
 import { repositoryOf, resolveCommit, runGit } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { isUsageError, usageError } from "./args.mjs";
-import { computeAuditDigests } from "./audit-digest.mjs";
+import {
+  computeAuditDigests,
+  computeFeatureRuleDigests,
+  parseDigestEntries,
+  pruneLegacyDigestKeys,
+} from "./audit-digest.mjs";
 import {
   deriveImpactSummary,
   deriveOpenRisks,
@@ -23,10 +28,14 @@ import {
   scrubAuditDoc,
 } from "./audit-parse.mjs";
 import {
+  AUDIT_CODE_STATUSES,
   AUDIT_REFUSAL_CODES,
+  AUDIT_SOURCE_STATUSES,
+  AUDIT_TIERS,
   FINDING_ID,
   FINDING_LABELS,
   FINDING_PRIORITIES,
+  GIT_SHA40,
   IMPACT_ID,
   IMPACT_TIERS,
   VERIFIED_ID,
@@ -36,18 +45,22 @@ import {
   implicatesMatchesCase,
   isAuditPath,
   isFindingPrefix,
+  isValidAuditCodeStatus,
+  isValidAuditSourceStatus,
+  isValidAuditTier,
   isValidFindingPriority,
   isValidFindingToken,
   isValidImpactTarget,
   isValidImpactTier,
   isValidImplicateTarget,
+  isSourceCommitSlug,
   isValidTaskId,
   isValidVerifiedToken,
   matchedRuleIds,
   settledRuleIds,
 } from "./audit-schema.mjs";
 import { createScrubber } from "./codegen.mjs";
-import { readConventionsTopics } from "./design.mjs";
+import { readConventionsTopics } from "./conventions.mjs";
 import { collectUntouchedFragments, normalizeGraphChangeset } from "./feature.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
@@ -59,6 +72,12 @@ import { validateRuleWrites } from "./rule-check.mjs";
 import { compareRules } from "./rule-compare.mjs";
 import { fileKind } from "./schema.mjs";
 import { makeScrubber, readProvenanceMeta } from "./show.mjs";
+import {
+  localSourcePathAliases,
+  parseKeyedRepoMap,
+  parseSourceOverrides,
+  scrubSourceRepoRefusal,
+} from "./source-repo.mjs";
 import { renderAuditHtml } from "./view-html.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
@@ -66,11 +85,14 @@ export { AUDIT_REFUSAL_CODES };
 
 /** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
-/** @import { AuditDigestInputs, AuditDigestResult, DigestFailure } from "./audit-digest.mjs" */
+/** @import { AuditDigestInputs, AuditDigestResult, DigestFailure, ExternalDiffInput, RepoDigestStatus } from "./audit-digest.mjs" */
 /** @import { AuditDoc, AuditFinding, AuditImpactItem, AuditVerifiedItem } from "./audit-parse.mjs" */
-/** @import { AuditRefusal, AuditStatus, FindingPrefix, FindingPriority, ImpactTier } from "./audit-schema.mjs" */
+/** @import { AuditCodeStatus, AuditRefusal, AuditSourceStatus, AuditStatus, AuditTier, FindingPrefix, FindingPriority, ImpactTier } from "./audit-schema.mjs" */
 /** @import { ChangedRule } from "./rule-compare.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { Project } from "./schema-guard.mjs" */
+/** @import { RemoteMismatchWarning, RuntimeSourceOverride } from "./source-repo.mjs" */
+/** @import { AuditViewModel } from "./view-html.mjs" */
 
 /**
  * File-system and transactional writer dependencies for `auditMode`.
@@ -108,6 +130,21 @@ export { AUDIT_REFUSAL_CODES };
 /**
  * Minimal read-only FS dependencies for loading an active audit document.
  * @typedef {{ fs: Pick<AuditFsDeps, "exists" | "readFile" | "readdir"> }} AuditReadDeps
+ */
+
+/**
+ * Summary-mode projection of `AuditFinding`, setting `body` to `null` on terminal/inactive items.
+ * @typedef {Omit<AuditFinding, "body"> & { body: string | null }} AuditFindingSummaryView
+ */
+
+/**
+ * Summary-mode projection of `AuditVerifiedItem`, setting `body` to `null` on terminal/inactive items.
+ * @typedef {Omit<AuditVerifiedItem, "body"> & { body: string | null }} AuditVerifiedSummaryView
+ */
+
+/**
+ * Summary-mode projection of `AuditImpactItem`, setting `body` to `null` on dismissed items.
+ * @typedef {Omit<AuditImpactItem, "body"> & { body: string | null }} AuditImpactSummaryView
  */
 
 /**
@@ -310,15 +347,279 @@ function uniqueOrder(items) {
 }
 
 /**
- * Resolves `HEAD` commit SHA when `root` is inside a git repository, or `null` otherwise.
- * @param {AuditDeps} deps
- * @param {string} root
- * @returns {string | null}
+ * Reads an optional repeatable string CLI option (`values`), returning `undefined` when omitted.
+ * @param {V2Context} ctx
+ * @param {string} name
+ * @param {string} action
+ * @returns {string[] | undefined}
  */
-function currentHeadSha(deps, root) {
-  const repo = deps.git.repositoryOf(root);
-  if (!repo) return null;
-  return deps.git.resolveCommit(repo.top, "HEAD");
+function readStringValuesOption(ctx, name, action) {
+  const raw = ctx.options[name];
+  if (raw === undefined) return undefined;
+  const arr = Array.isArray(raw) ? raw : [raw];
+  /** @type {string[]} */
+  const out = [];
+  for (const item of arr) {
+    if (typeof item !== "string") {
+      throw usageError(`\`--${name}\` values must be strings.`, { mode: "audit", action, option: name });
+    }
+    out.push(item);
+  }
+  return out;
+}
+
+/**
+ * Formats a slug-keyed Map into canonical `byCodeUnit`-sorted `"<slug>=<value>"` strings.
+ * @param {ReadonlyMap<string, string>} map
+ * @returns {string[]}
+ */
+function formatKeyedRepoMap(map) {
+  return [...map.entries()]
+    .sort(([a], [b]) => byCodeUnit(a, b))
+    .map(([slug, val]) => `${slug}=${val}`);
+}
+
+/**
+ * Validates and merges a `source_commits` object (`Record<string, string>`) into an existing Map.
+ * @param {readonly string[]} existing
+ * @param {unknown} rawPatch
+ * @returns {{ ok: true, map: Map<string, string>, entries: string[] } | { ok: false, refusal: AuditRefusal }}
+ */
+function mergeSourceCommits(existing, rawPatch) {
+  const map = parseKeyedRepoMap(existing);
+  if (rawPatch !== undefined) {
+    if (!isPlainObject(rawPatch)) {
+      return {
+        ok: false,
+        refusal: { code: "invalid_input", field: "source_commits", hint: "`source_commits` must be an object mapping `<slug>` to a 40-char hex git SHA." },
+      };
+    }
+    for (const [slug, val] of Object.entries(rawPatch)) {
+      if (!isSourceCommitSlug(slug)) {
+        return {
+          ok: false,
+          refusal: { code: "invalid_input", field: "source_commits", slug, hint: `Invalid source repo slug \`${slug}\` in \`source_commits\`.` },
+        };
+      }
+      if (typeof val !== "string" || !GIT_SHA40.test(val.toLowerCase())) {
+        return {
+          ok: false,
+          refusal: { code: "invalid_input", field: "source_commits", slug, hint: `Commit SHA for \`${slug}\` in \`source_commits\` must be a 40-char hex SHA.` },
+        };
+      }
+      map.set(slug, val.toLowerCase());
+    }
+  }
+  return { ok: true, map, entries: formatKeyedRepoMap(map) };
+}
+
+/**
+ * Validates and merges a `source_statuses` object (`Record<string, string>`) into an existing Map.
+ * @param {readonly string[]} existing
+ * @param {unknown} rawPatch
+ * @returns {{ ok: true, map: Map<string, AuditSourceStatus>, entries: string[] } | { ok: false, refusal: AuditRefusal }}
+ */
+function mergeSourceStatuses(existing, rawPatch) {
+  /** @type {Map<string, AuditSourceStatus>} */
+  const map = new Map();
+  for (const [slug, val] of parseKeyedRepoMap(existing)) {
+    if (isValidAuditSourceStatus(val)) map.set(slug, val);
+  }
+  if (rawPatch !== undefined) {
+    if (!isPlainObject(rawPatch)) {
+      return {
+        ok: false,
+        refusal: { code: "invalid_input", field: "source_statuses", hint: "`source_statuses` must be an object mapping `<slug>` to a source status." },
+      };
+    }
+    for (const [slug, val] of Object.entries(rawPatch)) {
+      if (!isSourceCommitSlug(slug)) {
+        return {
+          ok: false,
+          refusal: { code: "invalid_input", field: "source_statuses", slug, hint: `Invalid source repo slug \`${slug}\` in \`source_statuses\`.` },
+        };
+      }
+      if (!isValidAuditSourceStatus(val)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "invalid_input",
+            field: "source_statuses",
+            slug,
+            hint: `Invalid status \`${String(val)}\` for \`${slug}\` in \`source_statuses\` (expected ${AUDIT_SOURCE_STATUSES.join(", ")}).`,
+          },
+        };
+      }
+      map.set(slug, val);
+    }
+  }
+  return { ok: true, map, entries: formatKeyedRepoMap(map) };
+}
+
+/**
+ * Validates `tiers_audited` and unions it with `existing` in canonical `prompt -> spec -> code -> probe` order.
+ * @param {readonly AuditTier[]} existing
+ * @param {unknown} rawPatch
+ * @returns {{ ok: true, tiers: AuditTier[] } | { ok: false, refusal: AuditRefusal }}
+ */
+function mergeTiersAudited(existing, rawPatch) {
+  /** @type {Set<AuditTier>} */
+  const seen = new Set(existing);
+  if (rawPatch !== undefined) {
+    if (!Array.isArray(rawPatch)) {
+      return {
+        ok: false,
+        refusal: { code: "invalid_input", field: "tiers_audited", hint: "`tiers_audited` must be an array of audit tier names." },
+      };
+    }
+    for (const item of rawPatch) {
+      if (!isValidAuditTier(item)) {
+        return {
+          ok: false,
+          refusal: {
+            code: "invalid_input",
+            field: "tiers_audited",
+            value: item,
+            hint: `Invalid tier \`${String(item)}\` in \`tiers_audited\` (expected ${AUDIT_TIERS.join(", ")}).`,
+          },
+        };
+      }
+      seen.add(item);
+    }
+  }
+  return { ok: true, tiers: AUDIT_TIERS.filter((t) => seen.has(t)) };
+}
+
+/**
+ * Derives `code_status` deterministically from merged `source_statuses`.
+ * @param {ReadonlyMap<string, AuditSourceStatus>} statusMap
+ * @returns {AuditCodeStatus}
+ */
+function deriveCodeStatusFromSources(statusMap) {
+  const statuses = [...statusMap.values()];
+  if (statuses.length === 0) return "unconfigured";
+  const auditedOrExternal = statuses.filter((s) => s === "audited" || s === "external_diff").length;
+  const hasNonAudited = statuses.some((s) => s === "pending" || s === "empty_diff" || s === "unavailable");
+  if (auditedOrExternal >= 1 && !hasNonAudited) return "audited";
+  if (auditedOrExternal >= 1) return "partial";
+  return "pending";
+}
+
+/**
+ * Validates consistency of an explicitly supplied `code_status` against `tiers_audited` and `source_statuses`.
+ * Accepts `"not_applicable"` when `source_statuses` is empty or all `"pending"` (and `"code"` is not in `tiers_audited`).
+ * @param {unknown} rawCodeStatus
+ * @param {readonly AuditTier[]} tiersAudited
+ * @param {ReadonlyMap<string, AuditSourceStatus>} statusMap
+ * @returns {{ ok: true, codeStatus: AuditCodeStatus | null } | { ok: false, refusal: AuditRefusal }}
+ */
+function validateExplicitCodeStatus(rawCodeStatus, tiersAudited, statusMap) {
+  if (rawCodeStatus !== null && !isValidAuditCodeStatus(rawCodeStatus)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "invalid_input",
+        field: "code_status",
+        value: rawCodeStatus,
+        hint: `\`code_status\` must be one of ${AUDIT_CODE_STATUSES.join(", ")} or \`null\`.`,
+      },
+    };
+  }
+  const hasCodeTier = tiersAudited.includes("code");
+  const statuses = [...statusMap.values()];
+  const auditedOrExternal = statuses.filter((s) => s === "audited" || s === "external_diff").length;
+  const hasNonAudited = statuses.some((s) => s === "pending" || s === "empty_diff" || s === "unavailable");
+  const allPending = statuses.every((s) => s === "pending");
+
+  if (rawCodeStatus === null) {
+    if (hasCodeTier || statuses.length > 0) {
+      return {
+        ok: false,
+        refusal: {
+          code: "invalid_input",
+          field: "code_status",
+          hint: "`code_status: null` contradicts `tiers_audited` containing `code` or non-empty `source_statuses`.",
+        },
+      };
+    }
+    return { ok: true, codeStatus: null };
+  }
+
+  if (rawCodeStatus === "audited") {
+    if ((statuses.length > 0 && (auditedOrExternal === 0 || hasNonAudited)) || (tiersAudited.length > 0 && !hasCodeTier)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "invalid_input",
+          field: "code_status",
+          hint: "`code_status: \"audited\"` requires all `source_statuses` to be `audited`/`external_diff` and `\"code\"` in `tiers_audited` when tiers are listed.",
+        },
+      };
+    }
+  } else if (rawCodeStatus === "partial") {
+    if ((statuses.length > 0 && (auditedOrExternal === 0 || !hasNonAudited)) || (tiersAudited.length > 0 && !hasCodeTier)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "invalid_input",
+          field: "code_status",
+          hint: "`code_status: \"partial\"` requires at least one audited/external repo alongside pending/empty/unavailable repos, and `\"code\"` in `tiers_audited` when tiers are listed.",
+        },
+      };
+    }
+  } else if (rawCodeStatus === "pending") {
+    if (hasCodeTier || auditedOrExternal > 0) {
+      return {
+        ok: false,
+        refusal: {
+          code: "invalid_input",
+          field: "code_status",
+          hint: "`code_status: \"pending\"` contradicts `\"code\"` in `tiers_audited` or audited `source_statuses`.",
+        },
+      };
+    }
+  } else if (rawCodeStatus === "unconfigured") {
+    if (hasCodeTier || statuses.length > 0) {
+      return {
+        ok: false,
+        refusal: {
+          code: "invalid_input",
+          field: "code_status",
+          hint: "`code_status: \"unconfigured\"` contradicts `\"code\"` in `tiers_audited` or non-empty `source_statuses`.",
+        },
+      };
+    }
+  } else if (rawCodeStatus === "not_applicable") {
+    if (hasCodeTier || (statuses.length > 0 && !allPending)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "invalid_input",
+          field: "code_status",
+          hint: "`code_status: \"not_applicable\"` requires `\"code\"` absent from `tiers_audited` and `source_statuses` empty or all `pending`.",
+        },
+      };
+    }
+  }
+
+  return { ok: true, codeStatus: rawCodeStatus };
+}
+
+/**
+ * Collects known source repo slugs across project config, `source_commits`, `source_statuses`, and `--source` overrides.
+ * @param {Project | null | undefined} project
+ * @param {ReadonlyMap<string, string>} commitMap
+ * @param {ReadonlyMap<string, string>} statusMap
+ * @param {readonly RuntimeSourceOverride[]} [overrides]
+ * @returns {Set<string>}
+ */
+function collectKnownSlugs(project, commitMap, statusMap, overrides = []) {
+  /** @type {Set<string>} */
+  const slugs = new Set((project?.sourceRepos ?? []).map((r) => r.slug));
+  for (const slug of commitMap.keys()) slugs.add(slug);
+  for (const slug of statusMap.keys()) slugs.add(slug);
+  for (const o of overrides) slugs.add(o.slug);
+  return slugs;
 }
 
 /**
@@ -393,16 +694,23 @@ function findArchivedAuditMatches(deps, root, taskId) {
 }
 
 /**
- * Normalizes `code_touched` entries via `normalizeTouchedCodePath` and deduplicates preserving order.
+ * Normalizes `code_touched` entries via `normalizeTouchedCodePath(rawPath, knownSlugs)` and deduplicates preserving order.
  * @param {readonly string[]} items
+ * @param {ReadonlySet<string>} [knownSlugs]
  * @returns {{ ok: true, items: string[] } | { ok: false, refusal: AuditRefusal }}
  */
-function normalizeCodeTouchedList(items) {
+function normalizeCodeTouchedList(items, knownSlugs) {
   /** @type {string[]} */
   const normalized = [];
   for (const item of items) {
-    const clean = normalizeTouchedCodePath(item);
-    if (clean.length === 0) {
+    const clean = normalizeTouchedCodePath(item, knownSlugs);
+    const colonIdx = clean.indexOf(":");
+    const hasEmptyRepoPath =
+      colonIdx > 0 &&
+      knownSlugs !== undefined &&
+      knownSlugs.has(clean.slice(0, colonIdx)) &&
+      clean.slice(colonIdx + 1).length === 0;
+    if (clean.length === 0 || hasEmptyRepoPath) {
       return {
         ok: false,
         refusal: {
@@ -424,8 +732,8 @@ function normalizeCodeTouchedList(items) {
  * @returns {ConventionsSection[]}
  */
 function readAuditConventions(deps, root) {
-  const { scrub } = createScrubber(deps.scrub, root);
-  return readConventionsTopics(deps, root, AUDIT_CONVENTIONS_TOPICS, scrub);
+  const { scrubConventions } = createScrubber(deps.scrub, root);
+  return readConventionsTopics(deps, root, AUDIT_CONVENTIONS_TOPICS, scrubConventions);
 }
 
 /**
@@ -467,8 +775,30 @@ function runInit(deps, [taskId], ctx) {
   if (!inputRes.ok) return refuse(inputRes.refusal);
   const input = inputRes.data ?? {};
 
+  const commitsRes = mergeSourceCommits([], input.source_commits);
+  if (!commitsRes.ok) return refuse(commitsRes.refusal);
+  const sourceCommits = commitsRes.entries;
+
+  const statusesRes = mergeSourceStatuses([], input.source_statuses);
+  if (!statusesRes.ok) return refuse(statusesRes.refusal);
+  const sourceStatuses = statusesRes.entries;
+
+  const tiersRes = mergeTiersAudited([], input.tiers_audited);
+  if (!tiersRes.ok) return refuse(tiersRes.refusal);
+  const tiersAudited = tiersRes.tiers;
+
+  /** @type {AuditCodeStatus | null} */
+  let codeStatus = null;
+  if (Object.hasOwn(input, "code_status") && input.code_status !== undefined) {
+    const res = validateExplicitCodeStatus(input.code_status, tiersAudited, statusesRes.map);
+    if (!res.ok) return refuse(res.refusal);
+    codeStatus = res.codeStatus;
+  } else if (statusesRes.map.size > 0) {
+    codeStatus = deriveCodeStatusFromSources(statusesRes.map);
+  }
+
   /** @type {string | null} */
-  let headSha = currentHeadSha(deps, ctx.root);
+  let headSha = sourceCommits.length === 1 ? sourceCommits[0].slice(sourceCommits[0].indexOf("=") + 1) : null;
   if (Object.hasOwn(input, "head_sha") && input.head_sha !== undefined) {
     const res = parseNullableString(input.head_sha, "head_sha");
     if (!res.ok) return refuse(res.refusal);
@@ -499,12 +829,13 @@ function runInit(deps, [taskId], ctx) {
     rulesTouched = uniqueOrder(res.items);
   }
 
+  const knownSlugs = collectKnownSlugs(ctx.project, commitsRes.map, statusesRes.map);
   /** @type {string[]} */
   let codeTouched = [];
   if (input.code_touched !== undefined) {
     const res = parseStringArray(input.code_touched, "code_touched");
     if (!res.ok) return refuse(res.refusal);
-    const normRes = normalizeCodeTouchedList(res.items);
+    const normRes = normalizeCodeTouchedList(res.items, knownSlugs);
     if (!normRes.ok) return refuse(normRes.refusal);
     codeTouched = normRes.items;
   }
@@ -517,7 +848,7 @@ function runInit(deps, [taskId], ctx) {
     decisions = res.items;
   }
 
-  const scrub = makeScrubber(deps, ctx.root);
+  const scrub = makeScrubber(deps, ctx.root, localSourcePathAliases(ctx.project, [], ctx.cwd, ctx.root));
   const rendered = renderAudit(
     scrubAuditDoc(
       {
@@ -525,9 +856,13 @@ function runInit(deps, [taskId], ctx) {
         status: "open",
         head_sha: headSha,
         ticket_updated_at: ticketUpdatedAt,
+        code_status: codeStatus,
         features_touched: featuresTouched,
         rules_touched: rulesTouched,
         code_touched: codeTouched,
+        source_commits: sourceCommits,
+        tiers_audited: tiersAudited,
+        source_statuses: sourceStatuses,
         input_digests: [],
         findings: [],
         impacts: [],
@@ -555,9 +890,13 @@ function runInit(deps, [taskId], ctx) {
       status: "open",
       head_sha: headSha,
       ticket_updated_at: ticketUpdatedAt,
+      code_status: codeStatus,
       features_touched: featuresTouched,
       rules_touched: rulesTouched,
       code_touched: codeTouched,
+      source_commits: sourceCommits,
+      tiers_audited: tiersAudited,
+      source_statuses: sourceStatuses,
       input_digests: [],
       open_risks: { total: 0, C: 0, G: 0, W: 0, Q: 0 },
       impact_summary: deriveImpactSummary([]),
@@ -568,7 +907,25 @@ function runInit(deps, [taskId], ctx) {
 }
 
 /**
- * Executes `qa.mjs audit check <task-id>`.
+ * Whether a finding is terminal/inactive under `audit check --summary`.
+ * @param {AuditFinding} f
+ * @returns {boolean}
+ */
+function isInactiveFindingSummary(f) {
+  return settledRuleIds(f.status).length > 0 || f.status === "resolved:no-rule" || f.status === "resolved:defect-fixed";
+}
+
+/**
+ * Whether a `V-xx` verified item is terminal/inactive under `audit check --summary`.
+ * @param {AuditVerifiedItem} v
+ * @returns {boolean}
+ */
+function isInactiveVerifiedSummary(v) {
+  return settledRuleIds(v.status).length > 0 || matchedRuleIds(v.status).length > 0 || v.status === "invalidated";
+}
+
+/**
+ * Executes `qa.mjs audit check <task-id> [--summary]`.
  * @param {AuditDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -624,6 +981,53 @@ function runCheck(deps, [taskId], ctx) {
     else priorityCounts[f.priority]++;
   }
 
+  const pendingSettlements = derivePendingSettlements(doc.findings, doc.verified);
+  const priorityOrder = [...doc.findings].sort(compareFindingsForDisplay).map((f) => f.id);
+  const conventions = readAuditConventions(deps, ctx.root);
+
+  if (ctx.options.summary === true) {
+    /** @type {AuditVerifiedSummaryView[]} */
+    const verified = doc.verified.map((v) => (isInactiveVerifiedSummary(v) ? { ...v, body: null } : v));
+    /** @type {AuditFindingSummaryView[]} */
+    const findings = doc.findings.map((f) => (isInactiveFindingSummary(f) ? { ...f, body: null } : f));
+    /** @type {AuditImpactSummaryView[]} */
+    const impacts = doc.impacts.map((i) => (i.dismissed ? { ...i, body: null } : i));
+
+    return {
+      exit: 0,
+      json: {
+        mode: "audit",
+        ok: true,
+        task_id: doc.task_id,
+        path: relPath,
+        status: doc.status,
+        head_sha: doc.head_sha,
+        ticket_updated_at: doc.ticket_updated_at,
+        code_status: doc.code_status,
+        features_touched: doc.features_touched,
+        rules_touched: doc.rules_touched,
+        code_touched: doc.code_touched,
+        source_commits: doc.source_commits,
+        tiers_audited: doc.tiers_audited,
+        source_statuses: doc.source_statuses,
+        open_risks: doc.open_risks,
+        impact_summary: doc.impact_summary,
+        verified,
+        findings,
+        impacts,
+        pending_settlements: pendingSettlements,
+        missing_matched_rules: missingMatched,
+        priority_order: priorityOrder,
+        priority_counts: priorityCounts,
+        observed_facts: doc.observed_facts.slice(-20),
+        observed_facts_total: doc.observed_facts.length,
+        decisions: doc.decisions.slice(-5),
+        decisions_total: doc.decisions.length,
+        conventions,
+      },
+    };
+  }
+
   return {
     exit: 0,
     json: {
@@ -634,28 +1038,32 @@ function runCheck(deps, [taskId], ctx) {
       status: doc.status,
       head_sha: doc.head_sha,
       ticket_updated_at: doc.ticket_updated_at,
+      code_status: doc.code_status,
       features_touched: doc.features_touched,
       rules_touched: doc.rules_touched,
       code_touched: doc.code_touched,
+      source_commits: doc.source_commits,
+      tiers_audited: doc.tiers_audited,
+      source_statuses: doc.source_statuses,
       input_digests: doc.input_digests,
       open_risks: doc.open_risks,
       impact_summary: doc.impact_summary,
       verified: doc.verified,
       findings: doc.findings,
       impacts: doc.impacts,
-      pending_settlements: derivePendingSettlements(doc.findings, doc.verified),
+      pending_settlements: pendingSettlements,
       missing_matched_rules: missingMatched,
-      priority_order: [...doc.findings].sort(compareFindingsForDisplay).map((f) => f.id),
+      priority_order: priorityOrder,
       priority_counts: priorityCounts,
       observed_facts: doc.observed_facts,
       decisions: doc.decisions,
-      conventions: readAuditConventions(deps, ctx.root),
+      conventions,
     },
   };
 }
 
 /**
- * Executes `qa.mjs audit digest <task-id> [--base <ref>] [--head <ref>] [--committed-only] [--input <file>]`.
+ * Executes `qa.mjs audit digest <task-id> [--source <slug>=<path>...] [--repos <slug>...] [--base <ref-or-slug=ref>...] [--head <ref-or-slug=ref>...] [--committed-only] [--code-less] [--input <file>]`.
  * @param {AuditDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -670,21 +1078,75 @@ function runDigest(deps, [taskId], ctx) {
   if (!inputRes.ok) return refuse(inputRes.refusal);
   const input = inputRes.data ?? {};
 
-  const repo = deps.git.repositoryOf(ctx.root);
-  const base = typeof ctx.options.base === "string" ? ctx.options.base : undefined;
-  const head = typeof ctx.options.head === "string" ? ctx.options.head : undefined;
-  const committedOnly = ctx.options["committed-only"] === true;
+  const rawSourceOverrides = readStringValuesOption(ctx, "source", "digest");
+  if (rawSourceOverrides === undefined && input.source_overrides !== undefined && !Array.isArray(input.source_overrides)) {
+    return refuse({ code: "invalid_input", field: "source_overrides", hint: "`source_overrides` must be an array of `<slug>=<path>` strings." });
+  }
+  const sourceOverrides = rawSourceOverrides ?? /** @type {readonly string[] | undefined} */ (input.source_overrides);
+  const rawRepos = readStringValuesOption(ctx, "repos", "digest");
+  const repos = rawRepos ?? /** @type {readonly string[] | undefined} */ (input.repos);
+  const rawBases = readStringValuesOption(ctx, "base", "digest");
+  const bases = rawBases ?? /** @type {readonly string[] | undefined} */ (input.bases);
+  const rawHeads = readStringValuesOption(ctx, "head", "digest");
+  const heads = rawHeads ?? /** @type {readonly string[] | undefined} */ (input.heads);
+  const committedOnly = ctx.options["committed-only"] === true || input.committed_only === true || input.committedOnly === true;
+  const codeLess = ctx.options["code-less"] === true ? true : /** @type {boolean | undefined} */ (input.code_less);
 
-  const digestRes = deps.git.computeAuditDigests(repo?.top ?? null, ctx.root, {
-    base,
-    head,
+  const validAliases = Array.isArray(sourceOverrides) && sourceOverrides.every((s) => typeof s === "string")
+    ? sourceOverrides
+    : [];
+  const sourceAliases = localSourcePathAliases(ctx.project, validAliases, ctx.cwd, ctx.root);
+  const scrub = makeScrubber(deps, ctx.root, sourceAliases);
+
+  const digestRes = deps.git.computeAuditDigests(null, ctx.root, {
+    project: ctx.project,
+    cwd: ctx.cwd,
+    ...(sourceOverrides !== undefined && { source_overrides: sourceOverrides }),
+    ...(repos !== undefined && { repos }),
+    ...(bases !== undefined && { bases }),
+    ...(heads !== undefined && { heads }),
+    ...(bases === undefined && input.base !== undefined && { base: /** @type {string} */ (input.base) }),
+    ...(heads === undefined && input.head !== undefined && { head: /** @type {string} */ (input.head) }),
     committedOnly,
-    prompt: /** @type {string | undefined} */ (input.prompt),
-    tracker: /** @type {{ id: string, payload: unknown } | undefined} */ (input.tracker),
-    inspected_files: /** @type {readonly string[] | undefined} */ (input.inspected_files),
+    ...(codeLess !== undefined && { code_less: codeLess }),
+    ...(input.prompt !== undefined && { prompt: /** @type {string} */ (input.prompt) }),
+    ...(input.tracker !== undefined && { tracker: /** @type {{ id: string, payload: unknown }} */ (input.tracker) }),
+    ...(input.trackers !== undefined && { trackers: /** @type {readonly { id: string, payload: unknown }[]} */ (input.trackers) }),
+    ...(input.specs !== undefined && { specs: /** @type {readonly string[]} */ (input.specs) }),
+    ...(input.inspected_files !== undefined && { inspected_files: /** @type {readonly string[]} */ (input.inspected_files) }),
+    ...(input.external_diffs !== undefined && { external_diffs: /** @type {readonly ExternalDiffInput[]} */ (input.external_diffs) }),
+    features_touched: /** @type {readonly string[]} */ (input.features_touched !== undefined ? input.features_touched : doc.features_touched),
+    rules_touched: /** @type {readonly string[]} */ (input.rules_touched !== undefined ? input.rules_touched : doc.rules_touched),
     stored_digests: doc.input_digests,
+    stored_tiers: doc.tiers_audited,
+    stored_code_status: doc.code_status,
+    stored_code_touched: doc.code_touched,
   });
-  if (!digestRes.ok) return refuse(digestRes.refusal);
+  if (!digestRes.ok) {
+    const scrubbedRefusal = scrubSourceRepoRefusal(digestRes.refusal, sourceAliases);
+    return refuse({
+      ...scrubbedRefusal,
+      hint: scrub(scrubbedRefusal.hint),
+      ...(typeof scrubbedRefusal.path === "string" && { path: scrub(scrubbedRefusal.path) }),
+      ...(typeof scrubbedRefusal.reason === "string" && { reason: scrub(scrubbedRefusal.reason) }),
+    });
+  }
+
+  /** @type {Record<string, RepoDigestStatus>} */
+  const scrubbedRepoStatuses = {};
+  for (const [slug, st] of Object.entries(digestRes.repo_statuses)) {
+    scrubbedRepoStatuses[slug] = {
+      ...st,
+      ...(typeof st.reason === "string" && { reason: scrub(st.reason) }),
+      ...(typeof st.scope_banner === "string" && { scope_banner: scrub(st.scope_banner) }),
+    };
+  }
+  /** @type {RemoteMismatchWarning[]} */
+  const scrubbedWarnings = digestRes.warnings.map((w) => ({
+    ...w,
+    expected: scrub(w.expected),
+    actual: scrub(w.actual),
+  }));
 
   return {
     exit: 0,
@@ -697,30 +1159,20 @@ function runDigest(deps, [taskId], ctx) {
       entries: digestRes.entries,
       changed_keys: digestRes.changed_keys,
       unchanged_keys: digestRes.unchanged_keys,
+      source_commits: digestRes.source_commits,
+      head_sha: digestRes.head_sha,
+      code_status: digestRes.code_status,
+      source_statuses: digestRes.source_statuses,
+      repo_statuses: scrubbedRepoStatuses,
+      stale_lenses: digestRes.stale_lenses,
+      notices: digestRes.notices,
+      warnings: scrubbedWarnings,
       merge_base: digestRes.merge_base,
       scope_key: digestRes.scope_key,
-      scope_banner: digestRes.scope_banner,
-      head_sha: digestRes.head_sha,
+      scope_banner: digestRes.scope_banner === null ? null : scrub(digestRes.scope_banner),
       scope_mode: digestRes.mode,
     },
   };
-}
-
-/**
- * Parses stored `"<kind>:<id>=<digest>"` entries into a lookup Map.
- * @param {readonly string[]} entries
- * @returns {Map<string, string>}
- */
-function parseDigestMap(entries) {
-  /** @type {Map<string, string>} */
-  const map = new Map();
-  for (const entry of entries) {
-    const eq = entry.indexOf("=");
-    if (eq > 0 && eq < entry.length - 1) {
-      map.set(entry.slice(0, eq), entry.slice(eq + 1));
-    }
-  }
-  return map;
 }
 
 /**
@@ -752,25 +1204,16 @@ function applyTouchedList(existing, patch, field) {
 }
 
 /**
- * Scrubs `observed_facts` using `loadKnownSecrets` and `scrubText`.
- * @param {AuditDeps} deps
- * @param {string} root
+ * Scrubs `observed_facts` using the configured secret + source-path scrubber.
+ * @param {(value: unknown) => string} scrub
  * @param {readonly string[]} rawFacts
  * @returns {{ ok: true, facts: string[] } | { ok: false, refusal: AuditRefusal }}
  */
-function scrubObservedFacts(deps, root, rawFacts) {
-  /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
-  let bundle = { entries: [], headerNames: [] };
-  try {
-    bundle = deps.scrub.loadKnownSecrets(root);
-  } catch {
-    // Fall back to baseline 7-pattern and auth-header scrubbing if secrets cannot be loaded.
-  }
-
+function scrubObservedFacts(scrub, rawFacts) {
   /** @type {string[]} */
   const facts = [];
   for (const raw of rawFacts) {
-    const scrubbed = deps.scrub.scrubText(raw, bundle.entries, bundle.headerNames).trim();
+    const scrubbed = scrub(raw).trim();
     if (scrubbed.length === 0 || hasControlOrBreak(scrubbed)) {
       return {
         ok: false,
@@ -1503,7 +1946,7 @@ function loadMutableAuditDoc(deps, root, taskId) {
 }
 
 /**
- * Executes `qa.mjs audit reconcile <task-id> --input <file>`.
+ * Executes `qa.mjs audit reconcile <task-id> --input <file> [--source <slug>=<path>...]`.
  * @param {AuditDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -1514,15 +1957,50 @@ function runReconcile(deps, [taskId], ctx) {
   if (!inputRes.ok) return refuse(inputRes.refusal);
   const input = /** @type {Record<string, unknown>} */ (inputRes.data);
 
+  const rawSourceOverrides = readStringValuesOption(ctx, "source", "reconcile") ?? [];
+  const parsedOverrides = parseSourceOverrides(rawSourceOverrides, ctx.project, ctx.cwd);
+  if (!parsedOverrides.ok) {
+    return refuse(scrubSourceRepoRefusal(parsedOverrides.refusal, localSourcePathAliases(ctx.project, [], ctx.cwd, ctx.root)));
+  }
+
   const loaded = loadMutableAuditDoc(deps, ctx.root, taskId);
   if (!loaded.ok) return refuse(loaded.refusal);
   const { doc, relPath } = loaded;
+
+  const commitsRes = mergeSourceCommits(doc.source_commits, input.source_commits);
+  if (!commitsRes.ok) return refuse(commitsRes.refusal);
+  const nextSourceCommits = commitsRes.entries;
+
+  const statusesRes = mergeSourceStatuses(doc.source_statuses, input.source_statuses);
+  if (!statusesRes.ok) return refuse(statusesRes.refusal);
+  const nextSourceStatuses = statusesRes.entries;
+  const sourceStatusesChanged =
+    nextSourceStatuses.length !== doc.source_statuses.length ||
+    nextSourceStatuses.some((entry, idx) => entry !== doc.source_statuses[idx]);
+
+  const tiersRes = mergeTiersAudited(doc.tiers_audited, input.tiers_audited);
+  if (!tiersRes.ok) return refuse(tiersRes.refusal);
+  const nextTiersAudited = tiersRes.tiers;
+
+  /** @type {AuditCodeStatus | null} */
+  let nextCodeStatus = doc.code_status;
+  if (Object.hasOwn(input, "code_status") && input.code_status !== undefined) {
+    const codeRes = validateExplicitCodeStatus(input.code_status, nextTiersAudited, statusesRes.map);
+    if (!codeRes.ok) return refuse(codeRes.refusal);
+    nextCodeStatus = codeRes.codeStatus;
+  } else if (sourceStatusesChanged) {
+    nextCodeStatus = deriveCodeStatusFromSources(statusesRes.map);
+  }
 
   let headSha = doc.head_sha;
   if (Object.hasOwn(input, "head_sha") && input.head_sha !== undefined) {
     const res = parseNullableString(input.head_sha, "head_sha");
     if (!res.ok) return refuse(res.refusal);
     headSha = res.value;
+  } else if (input.source_commits !== undefined || nextSourceCommits.length > 0) {
+    headSha = nextSourceCommits.length === 1
+      ? nextSourceCommits[0].slice(nextSourceCommits[0].indexOf("=") + 1)
+      : null;
   }
 
   let ticketUpdatedAt = doc.ticket_updated_at;
@@ -1541,16 +2019,21 @@ function runReconcile(deps, [taskId], ctx) {
     deltaKind = input.delta_kind;
   }
 
+  const knownSlugs = collectKnownSlugs(ctx.project, commitsRes.map, statusesRes.map, parsedOverrides.overrides);
   const featuresRes = applyTouchedList(doc.features_touched, input.features_touched, "features_touched");
   if (!featuresRes.ok) return refuse(featuresRes.refusal);
   const rulesRes = applyTouchedList(doc.rules_touched, input.rules_touched, "rules_touched");
   if (!rulesRes.ok) return refuse(rulesRes.refusal);
-  const codePatchRes = applyTouchedList(doc.code_touched.map(normalizeTouchedCodePath).filter(Boolean), input.code_touched, "code_touched");
+  const codePatchRes = applyTouchedList(
+    doc.code_touched.map((p) => normalizeTouchedCodePath(p, knownSlugs)).filter(Boolean),
+    input.code_touched,
+    "code_touched",
+  );
   if (!codePatchRes.ok) return refuse(codePatchRes.refusal);
-  const codeRes = normalizeCodeTouchedList(codePatchRes.items);
+  const codeRes = normalizeCodeTouchedList(codePatchRes.items, knownSlugs);
   if (!codeRes.ok) return refuse(codeRes.refusal);
 
-  const prevDigestMap = parseDigestMap(doc.input_digests);
+  const prevDigestMap = parseDigestEntries(doc.input_digests);
   const mergedDigestMap = new Map(prevDigestMap);
   /** @type {string[]} */
   const changedKeys = [];
@@ -1573,9 +2056,6 @@ function runReconcile(deps, [taskId], ctx) {
       mergedDigestMap.set(key, value);
     }
   }
-  const nextDigests = [...mergedDigestMap.entries()]
-    .sort(([a], [b]) => byCodeUnit(a, b))
-    .map(([k, v]) => `${k}=${v}`);
 
   const findingsRes = mergeFindings(doc.findings, input.upsert_findings);
   if (!findingsRes.ok) return refuse(findingsRes.refusal);
@@ -1590,12 +2070,36 @@ function runReconcile(deps, [taskId], ctx) {
     ...verifiedRes.verified.flatMap((v) => matchedRuleIds(v.status)).sort(byCodeUnit),
   ]);
 
+  // Only backfill missing `rules:<feature>` keys so unreviewed Rule drift is never silently masked
+  // and engine-backfilled keys never inflate `changedCount` in `nextReconcileStatus`.
+  if (featuresRes.items.length > 0 || rulesTouched.length > 0) {
+    const loadedGraph = loadWorkingGraph(ctx.root, deps.fs);
+    const graph = "graph" in loadedGraph ? loadedGraph.graph : null;
+    const ruleDigests = computeFeatureRuleDigests(ctx.root, graph, featuresRes.items, rulesTouched);
+    for (const [key, digest] of Object.entries(ruleDigests)) {
+      if (!mergedDigestMap.has(key)) {
+        mergedDigestMap.set(key, digest);
+      }
+    }
+  }
+
+  // When repo-qualified `code:<slug>:*` keys exist, prune stale legacy `code:<scope>` and matching
+  // bare `file:<path>` keys so legacy audits normalize on reconcile (Spec Item 5).
+  pruneLegacyDigestKeys(mergedDigestMap);
+
+  const nextDigests = [...mergedDigestMap.entries()]
+    .sort(([a], [b]) => byCodeUnit(a, b))
+    .map(([k, v]) => `${k}=${v}`);
+
+  const sourceAliases = localSourcePathAliases(ctx.project, rawSourceOverrides, ctx.cwd, ctx.root);
+  const scrub = makeScrubber(deps, ctx.root, sourceAliases);
+
   let nextObservedFacts = [...doc.observed_facts];
   if (input.observed_facts !== undefined) {
     if (!Array.isArray(input.observed_facts) || !input.observed_facts.every((item) => typeof item === "string")) {
       return refuse({ code: "invalid_input", field: "observed_facts", hint: "`observed_facts` must be an array of strings." });
     }
-    const scrubbed = scrubObservedFacts(deps, ctx.root, input.observed_facts);
+    const scrubbed = scrubObservedFacts(scrub, input.observed_facts);
     if (!scrubbed.ok) return refuse(scrubbed.refusal);
     nextObservedFacts = [...nextObservedFacts, ...scrubbed.facts];
   }
@@ -1619,9 +2123,13 @@ function runReconcile(deps, [taskId], ctx) {
         status: nextStatus,
         head_sha: headSha,
         ticket_updated_at: ticketUpdatedAt,
+        code_status: nextCodeStatus,
         features_touched: featuresRes.items,
         rules_touched: rulesTouched,
         code_touched: codeRes.items,
+        source_commits: nextSourceCommits,
+        tiers_audited: nextTiersAudited,
+        source_statuses: nextSourceStatuses,
         input_digests: nextDigests,
         verified: verifiedRes.verified,
         findings: findingsRes.findings,
@@ -1629,7 +2137,7 @@ function runReconcile(deps, [taskId], ctx) {
         observed_facts: nextObservedFacts,
         decisions: nextDecisions,
       },
-      makeScrubber(deps, ctx.root),
+      scrub,
     ),
   );
   if (!rendered.ok) return refuse(rendered.refusal);
@@ -1649,6 +2157,11 @@ function runReconcile(deps, [taskId], ctx) {
       path: relPath,
       previous_status: doc.status,
       status: nextStatus,
+      head_sha: headSha,
+      code_status: nextCodeStatus,
+      source_commits: nextSourceCommits,
+      tiers_audited: nextTiersAudited,
+      source_statuses: nextSourceStatuses,
       open_risks: nextOpenRisks,
       impact_summary: nextImpactSummary,
       changed_keys: changedKeys,
@@ -1929,6 +2442,15 @@ function runSettle(deps, [taskId], ctx) {
   const impactsRes = mergeImpacts(doc.impacts, undefined, input.dismiss_impacts);
   if (!impactsRes.ok) return refuse(impactsRes.refusal);
 
+  if (doc.code_status === "pending") {
+    return refuse({
+      code: "audit_pending_code_cannot_settle",
+      task_id: doc.task_id,
+      code_status: doc.code_status,
+      hint: `Audit \`${doc.task_id}\` has \`code_status: "pending"\` (pre-dev Shift-Left audit); run a post-dev code audit and \`audit reconcile\` before \`audit settle\`.`,
+    });
+  }
+
   let nextDecisions = [...doc.decisions];
   if (input.decisions !== undefined) {
     const decRes = parseStringArray(input.decisions, "decisions");
@@ -1938,6 +2460,39 @@ function runSettle(deps, [taskId], ctx) {
 
   const working = deps.fs ? loadWorkingGraph(ctx.root, deps.fs) : loadWorkingGraph(ctx.root);
   if ("refusal" in working) return refuse(working.refusal);
+
+  // Pre-write Rule-drift check: refuse if any feature being settled has a stored `rules:<feature>`
+  // digest that already disagrees with pre-write on-disk `rules.md`.
+  const prevDigestMap = parseDigestEntries(doc.input_digests);
+  /** @type {string[]} */
+  const settleFeatureCandidates = [];
+  for (const w of writesRes.writes) {
+    const fk = fileKind(w.path);
+    if (fk) settleFeatureCandidates.push(fk.feature);
+  }
+  for (const s of settlementsRes.settlements) {
+    for (const ruleId of s.rule_ids) {
+      const node = lookup(working.graph, ruleId);
+      if (node && node.kind === "rule") settleFeatureCandidates.push(node.feature);
+    }
+  }
+  for (const feature of uniqueOrder(settleFeatureCandidates)) {
+    const digestKey = `rules:${feature}`;
+    const storedDigest = prevDigestMap.get(digestKey);
+    if (storedDigest === undefined) continue;
+    const preWriteDigest = computeFeatureRuleDigests(ctx.root, null, [feature], [])[digestKey];
+    if (storedDigest !== preWriteDigest) {
+      return refuse({
+        code: "rules_drift_unreviewed",
+        task_id: doc.task_id,
+        feature,
+        digest_key: digestKey,
+        stored_digest: storedDigest,
+        current_digest: preWriteDigest,
+        hint: `On-disk \`features/${feature}/rules.md\` drifted since the last audit digest (${digestKey}); run \`audit digest\` and \`audit reconcile\` to review before settling.`,
+      });
+    }
+  }
 
   const modifiedRelPaths = writesRes.writes.map((w) => w.path);
   const untouched = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
@@ -2035,6 +2590,33 @@ function runSettle(deps, [taskId], ctx) {
   const pendingSettlements = derivePendingSettlements(nextFindings, nextVerified);
   const nextStatus = nextOpenRisks.total > 0 ? "open" : pendingSettlements.length === 0 ? "settled" : "clean";
 
+  // Refresh `rules:<feature>` digests ONLY for features actually written by `audit settle` against
+  // their post-write content, keeping foreign features' digests untouched.
+  /** @type {Map<string, string>} */
+  const writtenRuleContentByFeature = new Map();
+  for (const w of writesRes.writes) {
+    const fk = fileKind(w.path);
+    if (!fk || fk.kind !== "rule") continue;
+    writtenRuleContentByFeature.set(fk.feature, w.content);
+  }
+  const nextDigestMap = new Map(prevDigestMap);
+  if (writtenRuleContentByFeature.size > 0) {
+    const refreshedRuleDigests = computeFeatureRuleDigests(
+      ctx.root,
+      null,
+      [...writtenRuleContentByFeature.keys()],
+      [],
+      { ruleContentByFeature: writtenRuleContentByFeature },
+    );
+    for (const [key, digest] of Object.entries(refreshedRuleDigests)) {
+      nextDigestMap.set(key, digest);
+    }
+  }
+  const nextInputDigests = [...nextDigestMap.entries()]
+    .sort(([a], [b]) => byCodeUnit(a, b))
+    .map(([k, v]) => `${k}=${v}`);
+
+  const scrub = makeScrubber(deps, ctx.root, localSourcePathAliases(ctx.project, [], ctx.cwd, ctx.root));
   const rendered = renderAudit(
     scrubAuditDoc(
       {
@@ -2042,17 +2624,21 @@ function runSettle(deps, [taskId], ctx) {
         status: nextStatus,
         head_sha: doc.head_sha,
         ticket_updated_at: doc.ticket_updated_at,
+        code_status: doc.code_status,
         features_touched: nextFeaturesTouched,
         rules_touched: nextRulesTouched,
         code_touched: doc.code_touched,
-        input_digests: doc.input_digests,
+        source_commits: doc.source_commits,
+        tiers_audited: doc.tiers_audited,
+        source_statuses: doc.source_statuses,
+        input_digests: nextInputDigests,
         verified: nextVerified,
         findings: nextFindings,
         impacts: impactsRes.impacts,
         observed_facts: doc.observed_facts,
         decisions: nextDecisions,
       },
-      makeScrubber(deps, ctx.root),
+      scrub,
     ),
   );
   if (!rendered.ok) return refuse(rendered.refusal);
@@ -2072,6 +2658,10 @@ function runSettle(deps, [taskId], ctx) {
       path: relPath,
       previous_status: doc.status,
       status: nextStatus,
+      code_status: doc.code_status,
+      source_commits: doc.source_commits,
+      tiers_audited: doc.tiers_audited,
+      source_statuses: doc.source_statuses,
       open_risks: nextOpenRisks,
       impact_summary: nextImpactSummary,
       settled: settlementsRes.settlements,
@@ -2275,7 +2865,7 @@ function loadAuditForView(deps, root, taskId, releaseId) {
 }
 
 /**
- * Executes `qa.mjs audit view <task-id> [--release <release-id>]`.
+ * Executes `qa.mjs audit view <task-id> [--release <release-id>] [--source <slug>=<path>...]`.
  * @param {AuditDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -2284,6 +2874,12 @@ function loadAuditForView(deps, root, taskId, releaseId) {
 function runView(deps, [taskId], ctx) {
   if (!isValidTaskId(taskId)) {
     return refuse({ code: "invalid_task_id", task_id: taskId, hint: `Invalid task ID \`${taskId}\`.` });
+  }
+
+  const rawSourceOverrides = readStringValuesOption(ctx, "source", "view") ?? [];
+  const parsedOverrides = parseSourceOverrides(rawSourceOverrides, ctx.project, ctx.cwd);
+  if (!parsedOverrides.ok) {
+    return refuse(scrubSourceRepoRefusal(parsedOverrides.refusal, localSourcePathAliases(ctx.project, [], ctx.cwd, ctx.root)));
   }
 
   const rawRelease = ctx.options.release;
@@ -2305,7 +2901,7 @@ function runView(deps, [taskId], ctx) {
   if (!loaded.ok) return refuse(loaded.refusal);
   const { doc, relPath, archived, releaseId: resolvedReleaseId } = loaded;
 
-  const scrub = makeScrubber(deps, ctx.root);
+  const scrub = makeScrubber(deps, ctx.root, localSourcePathAliases(ctx.project, rawSourceOverrides, ctx.cwd, ctx.root));
   const { headSha, qaDirty } = readProvenanceMeta(deps, ctx.root);
 
   const refreshCommand = resolvedReleaseId !== undefined
@@ -2313,11 +2909,16 @@ function runView(deps, [taskId], ctx) {
     : `node plugin/scripts/qa.mjs audit view ${doc.task_id}`;
 
   const clean = scrubAuditDoc(doc, scrub);
+  /** @type {AuditViewModel} */
   const scrubbedModel = {
     task_id: scrub(doc.task_id),
     status: doc.status,
     head_sha: doc.head_sha === null ? null : scrub(doc.head_sha),
     ticket_updated_at: doc.ticket_updated_at === null ? null : scrub(doc.ticket_updated_at),
+    code_status: doc.code_status,
+    source_commits: doc.source_commits.map(scrub),
+    tiers_audited: [...doc.tiers_audited],
+    source_statuses: doc.source_statuses.map(scrub),
     features_touched: doc.features_touched.map(scrub),
     rules_touched: doc.rules_touched.map(scrub),
     code_touched: doc.code_touched.map(scrub),
@@ -2393,7 +2994,7 @@ function runView(deps, [taskId], ctx) {
  */
 export function auditMode(deps = AUDIT_DEFAULT_DEPS) {
   return {
-    usage: "audit <init <task-id> [--input <file>] | check <task-id> | digest <task-id> [--base <ref>] [--head <ref>] [--committed-only] [--input <file>] | reconcile <task-id> --input <file> | settle <task-id> --input <file> | deferred [--feature <slug>] | view <task-id> [--release <release-id>]>",
+    usage: "audit <init <task-id> [--input <file>] | check <task-id> [--summary] | digest <task-id> [--source <slug>=<path>...] [--repos <slug>...] [--base <ref-or-slug=ref>...] [--head <ref-or-slug=ref>...] [--committed-only] [--code-less] [--input <file>] | reconcile <task-id> --input <file> [--source <slug>=<path>...] | settle <task-id> --input <file> | deferred [--feature <slug>] | view <task-id> [--release <release-id>] [--source <slug>=<path>...]>",
     actions: {
       init: {
         usage: "audit init <task-id> [--input <file>]",
@@ -2402,20 +3003,28 @@ export function auditMode(deps = AUDIT_DEFAULT_DEPS) {
         run: (args, ctx) => runInit(deps, args, ctx),
       },
       check: {
-        usage: "audit check <task-id>",
-        options: {},
+        usage: "audit check <task-id> [--summary]",
+        options: { summary: "flag" },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runCheck(deps, args, ctx),
       },
       digest: {
-        usage: "audit digest <task-id> [--base <ref>] [--head <ref>] [--committed-only] [--input <file>]",
-        options: { base: "value", head: "value", "committed-only": "flag", input: "value" },
+        usage: "audit digest <task-id> [--source <slug>=<path>...] [--repos <slug>...] [--base <ref-or-slug=ref>...] [--head <ref-or-slug=ref>...] [--committed-only] [--code-less] [--input <file>]",
+        options: {
+          source: "values",
+          repos: "values",
+          base: "values",
+          head: "values",
+          "committed-only": "flag",
+          "code-less": "flag",
+          input: "value",
+        },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runDigest(deps, args, ctx),
       },
       reconcile: {
-        usage: "audit reconcile <task-id> --input <file>",
-        options: { input: "value" },
+        usage: "audit reconcile <task-id> --input <file> [--source <slug>=<path>...]",
+        options: { input: "value", source: "values" },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runReconcile(deps, args, ctx),
       },
@@ -2432,8 +3041,8 @@ export function auditMode(deps = AUDIT_DEFAULT_DEPS) {
         run: (_args, ctx) => runDeferred(deps, ctx),
       },
       view: {
-        usage: "audit view <task-id> [--release <release-id>]",
-        options: { release: "value" },
+        usage: "audit view <task-id> [--release <release-id>] [--source <slug>=<path>...]",
+        options: { release: "value", source: "values" },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runView(deps, args, ctx),
       },

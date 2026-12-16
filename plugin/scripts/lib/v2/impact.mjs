@@ -4,15 +4,19 @@
 // `dependency` edges forward over the union of both graphs, and return every case an inbound edge
 // reaches, with every reason. Git, the run folder and the file system are passed in as `deps`, so
 // tests need no module patching. `computeImpact`, `explain` and `checkAnnotations` are pure.
-import { readQaAtResult, repositoryOf, resolveRef } from "../git-tree-raw.mjs";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
+import { join } from "node:path";
+import { inspectRepository, inspectRepoWithFallback, readQaAtResult, repositoryOf, resolveRef, scrubGitStderr } from "../git-tree-raw.mjs";
 import { newRunDir } from "../run-dir.mjs";
 import { buildGraph, byCodeUnit, collectImpactedCases, compareArrays, findCycles, forwardClosure, lookup, outbound, union } from "./graph.mjs";
-import { loadWorkingGraph, scanRefFeatureFiles } from "./graph-index.mjs";
+import { loadWorkingGraph, scanRefFeatureFiles, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { parseFile } from "./parse.mjs";
 import { compareRules } from "./rule-compare.mjs";
 import { LINT_CODES, MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION, inGraph } from "./schema.mjs";
 import { readProject } from "./schema-guard.mjs";
+import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { EdgeOrigin, Graph } from "./graph.mjs" */
 /** @import { IndexDeps, Provenance } from "./graph-index.mjs" */
@@ -27,11 +31,15 @@ import { readProject } from "./schema-guard.mjs";
  * @typedef {"base" | "target"} Side
  * @typedef {{
  *   repositoryOf: typeof repositoryOf,
+ *   inspectRepository?: typeof inspectRepository,
  *   resolveRef: typeof resolveRef,
  *   readQaAtResult: (repo: Repository | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
  *   newRunDir: typeof newRunDir,
  *   fs?: IndexDeps,
+ *   writeQa?: typeof writeQaV2,
  * }} ImpactDeps
+ * @typedef {{ path: string, content: string }} ProposedWrite
+ * @typedef {{ writes?: readonly ProposedWrite[], deletes?: readonly string[] }} ProposedOverlay
  * @typedef {{ graph: Graph, project: Project, unreadable: string[] }} LoadedSide
  * @typedef {LoadedSide & { commit: string }} RefSide
  * @typedef {{
@@ -57,14 +65,15 @@ import { readProject } from "./schema-guard.mjs";
  * }} ImpactResult
  * @typedef {{
  *   base: { ref: string, commit: string },
- *   target: { ref: string | null, commit: string | null, working_tree: boolean },
+ *   baseGraph: Graph,
+ *   target: { ref: string | null, commit: string | null, working_tree: boolean, proposed?: true },
  *   index: Provenance | null,
  *   result: ImpactResult,
  * }} PreparedRun
  */
 
 /** @type {ImpactDeps} */
-export const DEFAULT_DEPS = { repositoryOf, resolveRef, readQaAtResult, newRunDir };
+export const DEFAULT_DEPS = { repositoryOf, inspectRepository, resolveRef, readQaAtResult, newRunDir };
 
 /** @type {readonly ImpactAction[]} */
 export const ACTION_RANK = Object.freeze(["logic_regression", "setup_review", "assertion_review"]);
@@ -84,12 +93,22 @@ const SHALLOW_HINT = "In a shallow clone, fetch more history with `git fetch --d
  * @param {string} ref
  * @param {Side} side
  * @param {Pick<ImpactDeps, "resolveRef" | "readQaAtResult">} [deps]
+ * @param {string | null} [gitError]
  * @returns {RefSide | { refusal: Refusal }}
  */
-export function loadRefGraph(repo, ref, side, deps = DEFAULT_DEPS) {
+export function loadRefGraph(repo, ref, side, deps = DEFAULT_DEPS, gitError = null) {
   const code = UNAVAILABLE[side];
   if (!repo) {
-    return { refusal: { code, ref, hint: "`impact` reads refs from git, and this .qa/ is not inside a git repository. Run it from a git checkout." } };
+    return {
+      refusal: {
+        code,
+        ref,
+        ...(gitError && { git_error: gitError }),
+        hint: gitError
+          ? `\`impact\` reads refs from git, and this .qa/ is not inside a git repository (${gitError}). Run it from a git checkout.`
+          : "`impact` reads refs from git, and this .qa/ is not inside a git repository. Run it from a git checkout.",
+      },
+    };
   }
   const commit = deps.resolveRef(repo.top, ref);
   if (!commit) {
@@ -115,14 +134,183 @@ export function loadRefGraph(repo, ref, side, deps = DEFAULT_DEPS) {
   return { graph: buildGraph(fragments), project: project.project, unreadable: [], commit };
 }
 
+/** @param {string} text */
+const sha256 = (text) => createHash("sha256").update(text).digest("hex");
+
+/** @type {IndexDeps} */
+const DEFAULT_INDEX_FS = { readFile: readFileSync, readdir: readdirSync, lstatSync };
+
 /**
- * The target graph: the working tree under `qaRoot`, or `.qa/` at `ref`.
- * @param {{ qaRoot: string } | { repo: Repository | null, ref: string }} where
+ * Checks folder-level and file-level case collisions across `features/` paths and existing
+ * `features/` directories on disk when building an in-memory proposed target graph.
+ * @param {string} qaRoot
+ * @param {IndexDeps} fsDeps
+ * @param {readonly string[]} paths
+ * @returns {Refusal | null}
+ */
+function checkProposedCaseCollisions(qaRoot, fsDeps, paths) {
+  /** @type {Map<string, Map<string, string[]>>} */
+  const folderSpellings = new Map();
+  /** @type {Map<string, string[]>} */
+  const fileLower = new Map();
+  /** @type {Set<string>} */
+  const touchedFolders = new Set();
+
+  for (const relPath of paths) {
+    const parts = relPath.split("/");
+    if (parts.length !== 3 || parts[0] !== "features") continue;
+    const [, folder, leaf] = parts;
+    touchedFolders.add(folder);
+    const fKey = folder.toLowerCase();
+    const spellings = folderSpellings.get(fKey) ?? new Map();
+    spellings.set(folder, [...(spellings.get(folder) ?? []), relPath]);
+    folderSpellings.set(fKey, spellings);
+
+    const fileKey = `${fKey}/${leaf.toLowerCase()}`;
+    fileLower.set(fileKey, [...(fileLower.get(fileKey) ?? []), relPath]);
+  }
+
+  /** @type {Set<string>} */
+  const colliding = new Set();
+  for (const spellings of folderSpellings.values()) {
+    if (spellings.size < 2) continue;
+    for (const ps of spellings.values()) for (const p of ps) colliding.add(p);
+  }
+  for (const ps of fileLower.values()) {
+    if (ps.length < 2) continue;
+    for (const p of ps) colliding.add(p);
+  }
+
+  try {
+    const featureDirents = fsDeps.readdir(join(qaRoot, "features"), { withFileTypes: true });
+    for (const folder of touchedFolders) {
+      for (const entry of featureDirents) {
+        if (entry.name !== folder && entry.name.toLowerCase() === folder.toLowerCase() && !/\.md$/i.test(entry.name)) {
+          colliding.add(`features/${entry.name}`);
+        }
+      }
+    }
+  } catch {
+    // Missing `.qa/features/` on disk is valid (may be introduced by `--proposed`)
+  }
+
+  if (colliding.size === 0) return null;
+  const sorted = [...colliding].sort(byCodeUnit);
+  return {
+    code: "proposed_invalid",
+    side: "target",
+    path: sorted[0],
+    paths: sorted,
+    hint: "A feature folder or file has conflicting letter casings between working files and `--proposed` entries.",
+  };
+}
+
+/**
+ * Loads the target graph with an in-memory `proposed` writes/deletes overlay applied on top
+ * of working `.qa/features/`, never writing to disk.
+ * @param {string} qaRoot
+ * @param {ProposedOverlay} proposed
+ * @param {ImpactDeps} [deps]
+ * @returns {(LoadedSide & { provenance: Provenance }) | { refusal: Refusal }}
+ */
+export function loadProposedGraph(qaRoot, proposed, deps = DEFAULT_DEPS) {
+  const fsDeps = deps.fs ?? DEFAULT_INDEX_FS;
+  let projectText = null;
+  try {
+    projectText = fsDeps.readFile(join(qaRoot, "project.md"), "utf8");
+  } catch {
+    projectText = null;
+  }
+  const projectRead = readProject(projectText);
+  if ("refusal" in projectRead) return { refusal: { ...projectRead.refusal, side: "target" } };
+
+  const scan = scanWorkingFeatureFiles(qaRoot, fsDeps);
+  if (!scan.ok) return { refusal: { ...scan.refusal, side: "target" } };
+
+  const writes = proposed.writes ?? [];
+  const deletes = proposed.deletes ?? [];
+  const exactDeletes = new Set(deletes);
+  /** @type {Set<string>} */
+  const caseOnlyDiskColliding = new Set();
+  for (const w of writes) {
+    const wLower = w.path.toLowerCase();
+    for (const relPath of scan.files) {
+      if (relPath !== w.path && relPath.toLowerCase() === wLower && !exactDeletes.has(relPath)) {
+        caseOnlyDiskColliding.add(relPath);
+        caseOnlyDiskColliding.add(w.path);
+      }
+    }
+  }
+  for (const d of deletes) {
+    const dLower = d.toLowerCase();
+    for (const relPath of scan.files) {
+      if (relPath !== d && relPath.toLowerCase() === dLower) {
+        caseOnlyDiskColliding.add(relPath);
+        caseOnlyDiskColliding.add(d);
+      }
+    }
+  }
+  if (caseOnlyDiskColliding.size > 0) {
+    const sorted = [...caseOnlyDiskColliding].sort(byCodeUnit);
+    return {
+      refusal: {
+        code: "proposed_invalid",
+        side: "target",
+        path: sorted[0],
+        paths: sorted,
+        hint: "A feature folder or file has conflicting letter casings between working files and `--proposed` entries.",
+      },
+    };
+  }
+  const touchedLower = new Set([
+    ...writes.map((w) => w.path.toLowerCase()),
+    ...deletes.map((d) => d.toLowerCase()),
+  ]);
+
+  /** @type {string[]} */
+  const unreadable = [...scan.unreadable];
+  /** @type {Map<string, string>} */
+  const files = new Map();
+  for (const relPath of scan.files) {
+    if (touchedLower.has(relPath.toLowerCase())) continue;
+    try {
+      files.set(relPath, fsDeps.readFile(join(qaRoot, ...relPath.split("/")), "utf8"));
+    } catch {
+      unreadable.push(relPath);
+    }
+  }
+  for (const w of writes) {
+    files.set(w.path, w.content);
+  }
+
+  const collision = checkProposedCaseCollisions(qaRoot, fsDeps, [...files.keys()]);
+  if (collision !== null) return { refusal: collision };
+
+  const validated = scanRefFeatureFiles(files, new Set(), { side: "target" });
+  if (!validated.ok) return { refusal: validated.refusal };
+
+  const orderedEntries = validated.files
+    .map((p) => /** @type {[string, string]} */ ([p, /** @type {string} */ (files.get(p))]));
+  const graph = buildGraph(orderedEntries.map(([path, text]) => parseFile(path, text)));
+  const digest = sha256(orderedEntries.map(([path, text]) => `${path}\u0000${sha256(text)}\n`).join(""));
+
+  return {
+    graph,
+    project: projectRead.project,
+    unreadable: unreadable.sort(byCodeUnit),
+    provenance: { format_version: 1, source_digest: digest, rebuilt: true },
+  };
+}
+
+/**
+ * The target graph: the working tree under `qaRoot`, `.qa/` at `ref`, or an in-memory `proposed` overlay.
+ * @param {{ qaRoot: string } | { repo: Repository | null, ref: string } | { qaRoot: string, proposed: ProposedOverlay }} where
  * @param {ImpactDeps} [deps]
  * @returns {(LoadedSide & { provenance?: Provenance, commit?: string }) | { refusal: Refusal }}
  */
 export function loadTargetGraph(where, deps = DEFAULT_DEPS) {
   if ("ref" in where) return loadRefGraph(where.repo, where.ref, "target", deps);
+  if ("proposed" in where) return loadProposedGraph(where.qaRoot, where.proposed, deps);
   const working = loadWorkingGraph(where.qaRoot, deps.fs);
   if ("refusal" in working) return { refusal: { ...working.refusal, side: "target" } };
   return working;
@@ -140,10 +328,25 @@ const blocks = (code) => (LINT_CODES[code].layer === "local" && LINT_CODES[code]
  * The `graph_incomplete` refusal for one side, or `null` when its graph is complete.
  * @param {Side} side
  * @param {LoadedSide} loaded
+ * @param {{ allowRetiredBaseRules?: Graph }} [options]
  * @returns {Refusal | null}
  */
-export function checkComplete(side, loaded) {
-  const diagnostics = lintGraph(loaded.graph, loaded.project).filter((d) => blocks(d.code))
+export function checkComplete(side, loaded, options = {}) {
+  const allowRetiredBaseRules = side === "target" ? options.allowRetiredBaseRules : undefined;
+  const diagnostics = lintGraph(loaded.graph, loaded.project)
+    .filter((d) => {
+      if (!blocks(d.code)) return false;
+      if (
+        allowRetiredBaseRules !== undefined
+        && d.code === "ref_unresolved"
+        && d.ids.length >= 2
+        && lookup(loaded.graph, d.ids[0])?.kind === "case"
+        && lookup(allowRetiredBaseRules, d.ids[1])?.kind === "rule"
+      ) {
+        return false;
+      }
+      return true;
+    })
     .map(({ code, path, line, ids }) => ({ code, path, line, ids }));
   if (!diagnostics.length && !loaded.unreadable.length) return null;
   return {
@@ -316,23 +519,37 @@ export function checkAnnotations(result, annotations) {
 /**
  * Loads both sides and computes impact, or returns the first refusal: the base, then the target,
  * then completeness of the base and of the target.
- * @param {{ qaRoot: string, base: string, target?: string }} args
+ * @param {{ qaRoot: string, base: string, target?: string, proposed?: ProposedOverlay }} args
  * @param {ImpactDeps} [deps]
  * @returns {PreparedRun | { refusal: Refusal }}
  */
-export function prepareRun({ qaRoot, base, target }, deps = DEFAULT_DEPS) {
-  const repo = deps.repositoryOf(qaRoot);
-  const baseSide = loadRefGraph(repo, base, "base", deps);
+export function prepareRun({ qaRoot, base, target, proposed }, deps = DEFAULT_DEPS) {
+  const inspected = inspectRepoWithFallback(qaRoot, deps.inspectRepository, deps.repositoryOf);
+  const repo = inspected.ok ? inspected.repo : null;
+  const gitError = !inspected.ok && inspected.reason ? scrubGitStderr(inspected.reason) : null;
+  const baseSide = loadRefGraph(repo, base, "base", deps, gitError);
   if ("refusal" in baseSide) return baseSide;
-  const targetSide = loadTargetGraph(target === undefined ? { qaRoot } : { repo, ref: target }, deps);
+  const targetSide = loadTargetGraph(
+    proposed !== undefined
+      ? { qaRoot, proposed }
+      : target === undefined
+        ? { qaRoot }
+        : { repo, ref: target },
+    deps,
+  );
   if ("refusal" in targetSide) return targetSide;
-  const incomplete = checkComplete("base", baseSide) ?? checkComplete("target", targetSide);
+  const incomplete =
+    checkComplete("base", baseSide)
+    ?? checkComplete("target", targetSide, proposed !== undefined ? { allowRetiredBaseRules: baseSide.graph } : {});
   if (incomplete) return { refusal: incomplete };
   return {
     base: { ref: base, commit: baseSide.commit },
-    target: target === undefined
-      ? { ref: null, commit: null, working_tree: true }
-      : { ref: target, commit: /** @type {string} */ (targetSide.commit), working_tree: false },
+    baseGraph: baseSide.graph,
+    target: proposed !== undefined
+      ? { ref: null, commit: null, working_tree: false, proposed: true }
+      : target === undefined
+        ? { ref: null, commit: null, working_tree: true }
+        : { ref: target, commit: /** @type {string} */ (targetSide.commit), working_tree: false },
     index: targetSide.provenance ?? null,
     result: computeImpact(baseSide.graph, targetSide.graph),
   };

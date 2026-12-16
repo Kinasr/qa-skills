@@ -17,9 +17,9 @@ and you report the result.
 A Convention in .qa/conventions.md that contradicts an Invariant is void.
 
 - **The tracker is read-only except `/qa-publish`.**
-- **You write one file: `annotations.json` in the run folder.** Never write inside `.qa/`, and
-  never stage or commit. The run folder is the `dir` that `impact run` prints, an empty folder in
-  the OS temp folder.
+- **You write one temp file (`annotations.json`) and persist verdicts only through `qa.mjs`.** Never
+  hand-edit inside `.qa/`, and never run git to stage or commit. The run folder is the `dir` that `impact run`
+  prints, an empty folder in the OS temp folder; `--persist` writes `.qa/impact/verdicts.json` atomically through `qa.mjs`.
 - **A result is reported only after `impact check-annotations` passes.** Until then, every
   verdict is a draft.
 - **The base ref is stated, never guessed.** Say the ref you compare against and the commit it
@@ -39,8 +39,9 @@ prefix or `cd`. Pass every command the same `--base`, and the same `--target` wh
 - `impact run --base <ref> [--target <ref>]`: the changed Rules, the candidates and the run folder.
   Without `--target`, the working tree is compared.
 - `impact explain <case-id> --base <ref>`: every path by which one case became a candidate.
-- `impact check-annotations --base <ref> --input "<dir>/annotations.json"`: checks your verdicts
-  against the candidates, recomputed. Quote the path: the OS temp folder can contain spaces.
+- `impact check-annotations --base <ref> [--target <ref>] --input "<dir>/annotations.json" [--persist]`:
+  checks your verdicts against the candidates, recomputed, and optionally persists working-tree verdicts
+  to `.qa/impact/verdicts.json` for `/qa-plan`. Quote the path: the OS temp folder can contain spaces.
 
 **`ok: false`**: each refusal in `refusals` carries facts and a `hint`. Tell the engineer in plain
 words what is wrong and what to do, built from those facts and the hint, leaving the code out.
@@ -70,7 +71,8 @@ Then stop, except for a refused annotation check, which step 5 fixes.
     "cases": [{"case": "<case id>", "verdict": "dismissed", "reason": "..."}]}
    ```
 
-   Run `impact check-annotations` on it. When it refuses, fix each entry its facts name: a
+   Run `impact check-annotations --persist` on it when comparing the working tree (omit `--persist`
+   when checking an immutable `--target <ref>`). When it refuses, fix each entry its facts name: a
    candidate with no verdict, an ID that is neither a trigger Rule nor a candidate, a verdict other
    than `confirmed` or `dismissed`, a dismissal without a reason, or an ID given twice. Run it
    again until it passes.

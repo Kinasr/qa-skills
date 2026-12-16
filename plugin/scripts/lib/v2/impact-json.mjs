@@ -29,6 +29,9 @@ export const REFUSAL_CODES = Object.freeze([
   "dir_unavailable",
   "annotations_unreadable",
   "annotations_invalid",
+  "proposed_unreadable",
+  "proposed_invalid",
+  "impact_verdicts_invalid",
 ]);
 
 /**
@@ -59,9 +62,34 @@ export function toExplainJson(explained) {
 }
 
 /**
- * The `impact check-annotations` success object: both values are counts.
- * @param {{ candidates: number, rules_checked: number }} counts
+ * The `impact check-annotations` success object: both values are counts, plus optional persistence details.
+ * @param {{
+ *   candidates: number,
+ *   rules_checked: number,
+ *   persisted?: true,
+ *   verdicts_path?: string,
+ *   persisted_dismissed?: number,
+ *   persisted_confirmed?: number,
+ * }} counts
  */
-export function toCheckJson({ candidates, rules_checked }) {
-  return { mode: "impact", ok: true, candidates, rules_checked };
+export function toCheckJson({
+  candidates,
+  rules_checked,
+  persisted,
+  verdicts_path,
+  persisted_dismissed,
+  persisted_confirmed,
+}) {
+  return {
+    mode: "impact",
+    ok: true,
+    candidates,
+    rules_checked,
+    ...(persisted === true && {
+      persisted: true,
+      verdicts_path,
+      persisted_dismissed,
+      persisted_confirmed,
+    }),
+  };
 }

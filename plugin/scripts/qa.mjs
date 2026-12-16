@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // @ts-check
-// The v2 entry point (D7, ADR-0077). Zero dependencies; every call prints one JSON object, `mode`
+// The v2 entry point (D7, ADR-0077). Zero dependencies; every call prints one compact
+// single-line JSON object by default (`QA_PRETTY=1` prints 2-space formatted JSON), `mode`
 // first, and exits 0 (ok), 1 (refused) or 2 (usage error).
 //
 //   node qa.mjs <mode> [<action>] [<argument>...] [--<option> [<value>]]... [--root <dir>]
@@ -149,5 +150,6 @@ async function main(argv) {
 }
 
 const { exit, json } = await main(process.argv.slice(2));
-process.stdout.write(`${JSON.stringify(json, null, 2)}\n`);
+const indent = process.env.QA_PRETTY === "1" ? 2 : undefined;
+process.stdout.write(`${JSON.stringify(json, null, indent)}\n`);
 process.exitCode = exit;

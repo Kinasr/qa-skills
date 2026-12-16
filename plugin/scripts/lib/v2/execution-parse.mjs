@@ -5,7 +5,7 @@
 // `## Cases` blocks and validates every field fail-closed. Pure: no I/O.
 import { parseYaml } from "../dialect.mjs";
 import { splitFile } from "../markdown.mjs";
-import { quote } from "../render.mjs";
+import { quote, stripAnsi } from "../render.mjs";
 import { isValidTaskId } from "./audit-schema.mjs";
 import { byCodeUnit } from "./graph.mjs";
 import { normalizeText } from "./parse.mjs";
@@ -282,12 +282,17 @@ function normalizeAndRenderAutomations(entries) {
     }
     /** @type {string[]} */
     const diagnostics = [];
+    /** @type {Set<string>} */
+    const seenDiag = new Set();
     for (const d of raw.diagnostics ?? []) {
       if (typeof d !== "string") {
         return { refusal: makeRefusal("execution_invalid_entry", `Diagnostics on automation \`${key}\` must be strings.`, { key }) };
       }
       const line = sanitizeSingleLine(d);
-      if (line.length > 0) diagnostics.push(line);
+      if (line.length > 0 && !seenDiag.has(line)) {
+        seenDiag.add(line);
+        diagnostics.push(line);
+      }
     }
     normalized.push({ key, status: raw.status, finished_at: ts.value, diagnostics });
   }
@@ -865,7 +870,7 @@ function validateIsoTimestamp(value, field, code, line) {
  * @returns {string}
  */
 function sanitizeSingleLine(text) {
-  return normalizeText(text)
+  return stripAnsi(normalizeText(text))
     .replace(LINE_BREAKS, " ")
     .replace(/[\u0000-\u001f\u007f]/g, " ")
     .trim();

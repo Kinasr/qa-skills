@@ -32,14 +32,14 @@ node <this skill's directory>/../../scripts/qa.mjs codefix <action> ... [--root 
 
 Commands that take `--input <file>` read JSON from a file you write in an OS temp or scratch directory (never inside `.qa/` or the repository); quote the path if it may contain spaces.
 
-- `codefix brief (--run <dir> | --execution <path>) [--case <tc_8>]`: load failing Automation items, linked Rule and Test Case claims from the knowledge graph, and active `.qa/conventions.md` guidance (`## General` and `## Test Code`).
+- `codefix brief (--run <dir> | --execution <path>) [--case <tc_8>]`: load failing Automation items, linked Rule and Test Case claims from the knowledge graph, and active team Conventions (`## General` and `## Test Code`).
 - `codefix verify --input <file>`: validate and apply `source_edits` under the edit guard and secret scan, then run bound tests through the configured runner and test-proof verification.
 
 **`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what failed and how to proceed without citing internal refusal codes, and stop.
 
 ## Steps
 
-1. **Load the repair brief (`codefix brief`).** Run `codefix brief` with `--run "<dir>"` or `--execution "<path>"` (and optional `--case <tc_8>`). Inspect the failing Automation items, linked Rule and Test Case expectations, and `.qa/conventions.md` (`## General` and `## Test Code`). Read no raw Tester artifact or credential file outside the brief.
+1. **Load the repair brief (`codefix brief`).** Run `codefix brief` with `--run "<dir>"` or `--execution "<path>"` (and optional `--case <tc_8>`). Inspect the failing Automation items, linked Rule and Test Case expectations, and the active team Conventions (`## General` and `## Test Code`) returned by `codefix brief`. Read no raw Tester artifact or credential file outside the brief.
 2. **Diagnose test code vs. application defect.** Compare the failure output and test source (reading application source read-only) against the pinned Test Case claims and Feature Rules:
    - If the failure is stale or broken test code (such as an outdated locator, brittle setup, or missing wait condition), prepare minimal `source_edits` (`{ "path": "...", "before": "...", "after": "..." }`) under configured module paths. For existing files, `before` must be non-empty and match either the full file contents or an exact unique snippet in the file (new files use `before: ""`; multiple edits to the same file apply sequentially). Only change a stale literal to match the pinned Case prose, Feature Rule, or passed execution evidence; never weaken assertions or change test identity.
    - If the failure reflects an application defect (the test accurately asserts a stated Rule or Case outcome that the application violates), do not alter the test to pass. Stop and recommend `/qa-bug --run "<dir>" --case <tc_8>` or `/qa-bug --execution "<path>" --case <tc_8>` (or `/qa-execute` first if fresh execution evidence is needed).

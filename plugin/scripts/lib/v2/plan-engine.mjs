@@ -11,6 +11,7 @@ import {
   union,
 } from "./graph.mjs";
 import { checkP0Inflation } from "./graph-lint.mjs";
+import { computeCaseEdgesDigest, computeRuleDigest } from "./impact-verdicts.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { compareRules } from "./rule-compare.mjs";
 import { EDGE_ACTION, LINT_CODES } from "./schema.mjs";
@@ -20,6 +21,7 @@ import {
   derivePendingSettlements,
   FINDING_PRIORITIES,
   implicatesMatchesCase,
+  isSourceCommitSlug,
 } from "./audit-schema.mjs";
 import { normalizeTouchedCodePath } from "./audit-parse.mjs";
 import { canonicalText } from "./parse.mjs";
@@ -28,6 +30,7 @@ import { sortAndCountPlanCases } from "./plan-schema.mjs";
 /** @import { Graph, Reach } from "./graph.mjs" */
 /** @import { CaseNode } from "./parse.mjs" */
 /** @import { ImpactAction } from "./schema.mjs" */
+/** @import { ImpactVerdictEntry } from "./impact-verdicts.mjs" */
 /** @import { AuditDoc, AuditImpactItem } from "./audit-parse.mjs" */
 /** @import { FindingPrefix, FindingPriority, ImpactTier } from "./audit-schema.mjs" */
 /** @import { BaselineMode, Disposition, InclusionSource, PlanCaseRow, PlanCounts, RiskTier } from "./plan-schema.mjs" */
@@ -151,12 +154,31 @@ export function collectPlanAuditFindings(audits) {
  */
 
 /**
+ * Per-repository staleness breakdown for multi-repo and decoupled audits.
+ * @typedef {{
+ *   slug: string,
+ *   status: string,
+ *   drifted_files: string[],
+ * }} RepoStalenessEntry
+ */
+
+/**
  * Per-task staleness entry passed through by `synthesizePlan`.
  * @typedef {{
  *   task_id: string,
  *   status: string,
  *   drifted_files: string[],
+ *   unavailable_repos?: string[],
+ *   repo_staleness?: RepoStalenessEntry[],
  * }} TaskStalenessEntry
+ */
+
+/**
+ * Partitioned `code_touched` entry for one source repository slug.
+ * @typedef {{
+ *   barePath: string,
+ *   displayPath: string,
+ * }} PartitionedCodePath
  */
 
 /**
@@ -302,6 +324,7 @@ export const UNCOVERED_IMPACT_REASONS = Object.freeze([
  *   code: string,
  *   hint: string,
  *   ref?: string,
+ *   slug?: string,
  *   task_id?: string,
  *   rule_id?: string,
  *   feature?: string,
@@ -316,6 +339,9 @@ export const UNCOVERED_IMPACT_REASONS = Object.freeze([
  *   finding_ids?: string[],
  *   unscoped?: boolean,
  *   release_id?: string,
+ *   expected?: string,
+ *   actual?: string,
+ *   git_error?: string,
  * }} PlanSynthesisWarning
  */
 
@@ -332,7 +358,21 @@ export const UNCOVERED_IMPACT_REASONS = Object.freeze([
  *   unauditedFiles?: readonly string[],
  *   staleness?: readonly TaskStalenessEntry[],
  *   proofVerdicts?: ReadonlyMap<string, CaseProofVerdict> | Readonly<Record<string, CaseProofVerdict>> | null,
+ *   impactVerdicts?: readonly ImpactVerdictEntry[],
+ *   verdictBaseGraph?: Graph | null,
+ *   verdictBaseCommit?: string | null,
  * }} SynthesizePlanInput
+ */
+
+/**
+ * One impacted Case suppressed from the manual queue by a fresh persisted dismissal verdict.
+ * @typedef {{
+ *   id: string,
+ *   feature: string,
+ *   path: string,
+ *   trigger_rules: string[],
+ *   reason: string,
+ * }} DismissedImpactCase
  */
 
 /**
@@ -340,6 +380,7 @@ export const UNCOVERED_IMPACT_REASONS = Object.freeze([
  * @typedef {{
  *   counts: PlanCounts,
  *   cases: PlanCaseRow[],
+ *   dismissed_impact_cases: DismissedImpactCase[],
  *   test_hints: PlanTestHint[],
  *   uncovered_affected_rules: string[],
  *   unscoped_feature_risks: UnscopedFeatureRisk[],
@@ -787,8 +828,12 @@ export function synthesizePlan({
   unauditedFiles = [],
   staleness = [],
   proofVerdicts = null,
+  impactVerdicts = [],
+  verdictBaseGraph = undefined,
+  verdictBaseCommit = null,
 }) {
   const analysisGraph = baseGraph ? union(baseGraph, targetGraph) : targetGraph;
+  const effectiveVerdictBaseGraph = verdictBaseGraph !== undefined ? verdictBaseGraph : baseGraph;
   const sortedAudits = [...audits].sort((a, b) => byCodeUnit(a.task_id, b.task_id));
 
   /** @type {PlanSynthesisWarning[]} */
@@ -809,6 +854,10 @@ export function synthesizePlan({
   const uncoveredAffectedRules = new Set();
   /** @type {Map<string, Map<string, Map<string, Reach>>>} */
   const forwardClosureCache = new Map();
+  /** @type {Array<{ caseId: string, riskTier: RiskTier, hop: number, action: ImpactAction, taskId: string | null, viaRule: string, triggerRule: string }>} */
+  const rawClosureHits = [];
+  /** @type {Map<string, Set<string>>} */
+  const rawEdgeSourceTasks = new Map();
 
   // 1. Optional --base unaudited Rule diff & separate closure seeding (no synthetic Collision Rule 1).
   /** @type {UnauditedRule[]} */
@@ -836,14 +885,14 @@ export function synthesizePlan({
       for (const r of uncovered) uncoveredAffectedRules.add(r);
       for (const [caseId, reasons] of reasonsByCase) {
         for (const reason of reasons) {
-          recordPlanCandidateHit(candidates, {
+          rawClosureHits.push({
             caseId,
             riskTier: reason.hop === 0 ? "high" : "medium",
             hop: reason.hop,
             action: reason.action,
             taskId: null,
             viaRule: reason.via_rule,
-            inclusionSource: "impact",
+            triggerRule: reason.trigger_rule,
           });
         }
       }
@@ -904,16 +953,17 @@ export function synthesizePlan({
       );
       for (const r of uncovered) uncoveredAffectedRules.add(r);
       for (const [caseId, reasons] of reasonsByCase) {
+        addToSetMap(rawEdgeSourceTasks, caseId, audit.task_id);
         for (const reason of reasons) {
           const baseTier = reason.edge === "verifies" && reason.hop === 0 ? "high" : "medium";
-          recordPlanCandidateHit(candidates, {
+          rawClosureHits.push({
             caseId,
             riskTier: baseTier,
             hop: reason.hop,
             action: reason.action,
             taskId: audit.task_id,
             viaRule: reason.via_rule,
-            inclusionSource: "impact",
+            triggerRule: reason.trigger_rule,
           });
         }
       }
@@ -1054,7 +1104,7 @@ export function synthesizePlan({
     }
   }
 
-  // 4. Three-rule Graph/Behavioral Collisions.
+  // 4. Three-rule Graph/Behavioral Collisions (computed BEFORE verdict suppression).
   /** @type {Set<string>} */
   const sharedRules = new Set();
   for (const [ruleId, tasks] of tasksReachingRule) {
@@ -1066,6 +1116,135 @@ export function synthesizePlan({
   for (const [feature, touchingTasks] of tasksTouchingFeature) {
     if (touchingTasks.size >= 2 && (unscopedTasksOnFeature.get(feature)?.size ?? 0) >= 1) {
       unscopedOverlappingFeatures.add(feature);
+    }
+  }
+
+  /** @type {Set<string>} */
+  const collidingCaseIds = new Set();
+  for (const hit of rawClosureHits) {
+    if (sharedRules.has(hit.viaRule) || (rawEdgeSourceTasks.get(hit.caseId)?.size ?? 0) >= 2) {
+      collidingCaseIds.add(hit.caseId);
+    }
+  }
+  for (const feature of unscopedOverlappingFeatures) {
+    for (const node of targetGraph.nodes) {
+      if (node.kind === "case" && node.feature === feature) {
+        collidingCaseIds.add(node.id);
+      }
+    }
+  }
+
+  // Evaluate persisted dismissal verdicts against targetGraph and effectiveVerdictBaseGraph.
+  /** @type {Map<string, ImpactVerdictEntry>} */
+  const freshDismissalByCase = new Map();
+  /** @type {Map<string, { status: "stale" | "require_base", entry: ImpactVerdictEntry }>} */
+  const rejectedDismissalByCase = new Map();
+
+  /** @type {Map<string, Set<string>> | null} */
+  let headChangedTriggersByCase = null;
+  if (
+    effectiveVerdictBaseGraph !== null
+    && impactVerdicts.some((v) => v.verdict === "dismissed")
+  ) {
+    const verdictChangedIds = compareRules(effectiveVerdictBaseGraph, targetGraph)
+      .filter((c) => c.class !== "moved")
+      .map((c) => c.id);
+    if (verdictChangedIds.length > 0) {
+      const verdictAnalysisGraph = baseGraph !== null && effectiveVerdictBaseGraph === baseGraph
+        ? analysisGraph
+        : union(effectiveVerdictBaseGraph, targetGraph);
+      const verdictChangedClosure = forwardClosure(verdictAnalysisGraph, verdictChangedIds);
+      const { reasonsByCase: verdictChangedByCase } = collectImpactedCases(
+        verdictAnalysisGraph,
+        targetGraph,
+        verdictChangedClosure,
+      );
+      headChangedTriggersByCase = new Map();
+      for (const [caseId, reasons] of verdictChangedByCase) {
+        headChangedTriggersByCase.set(caseId, new Set(reasons.map((r) => r.trigger_rule)));
+      }
+    }
+  }
+
+  for (const entry of impactVerdicts) {
+    if (entry.verdict !== "dismissed") continue;
+    const caseNode = lookup(targetGraph, entry.case);
+    if (caseNode?.kind !== "case") continue;
+
+    if (
+      effectiveVerdictBaseGraph === null
+      || (verdictBaseCommit !== null && entry.base_commit !== verdictBaseCommit)
+    ) {
+      rejectedDismissalByCase.set(entry.case, { status: "require_base", entry });
+      continue;
+    }
+
+    const caseEdgesMatch = computeCaseEdgesDigest(targetGraph, entry.case) === entry.case_edges_digest;
+    const rulesMatch = entry.trigger_rules.every((tr) => {
+      const baseDigest = computeRuleDigest(effectiveVerdictBaseGraph, tr.rule);
+      const targetDigest = computeRuleDigest(targetGraph, tr.rule);
+      return baseDigest === tr.base_digest && targetDigest === tr.target_digest && tr.base_digest !== tr.target_digest;
+    });
+    const recordedTriggers = new Set(entry.trigger_rules.map((tr) => tr.rule));
+    const headChangedTriggers = headChangedTriggersByCase?.get(entry.case);
+    const hasUnrecordedHeadTrigger = headChangedTriggers !== undefined
+      && [...headChangedTriggers].some((trigger) => !recordedTriggers.has(trigger));
+    if (!caseEdgesMatch || !rulesMatch || hasUnrecordedHeadTrigger) {
+      rejectedDismissalByCase.set(entry.case, { status: "stale", entry });
+      continue;
+    }
+    freshDismissalByCase.set(entry.case, entry);
+  }
+
+  /** @type {Map<string, { entry: ImpactVerdictEntry, triggerRules: Set<string> }>} */
+  const suppressedImpactByCase = new Map();
+  /** @type {Map<string, "stale" | "require_base">} */
+  const verdictWarningByCase = new Map();
+
+  for (const hit of rawClosureHits) {
+    if (!collidingCaseIds.has(hit.caseId)) {
+      const fresh = freshDismissalByCase.get(hit.caseId);
+      if (fresh !== undefined && fresh.trigger_rules.some((tr) => tr.rule === hit.triggerRule)) {
+        let suppressed = suppressedImpactByCase.get(hit.caseId);
+        if (!suppressed) {
+          suppressed = { entry: fresh, triggerRules: new Set() };
+          suppressedImpactByCase.set(hit.caseId, suppressed);
+        }
+        suppressed.triggerRules.add(hit.triggerRule);
+        continue;
+      }
+      const rejected = rejectedDismissalByCase.get(hit.caseId);
+      if (rejected !== undefined && rejected.entry.trigger_rules.some((tr) => tr.rule === hit.triggerRule)) {
+        if (!verdictWarningByCase.has(hit.caseId)) {
+          verdictWarningByCase.set(hit.caseId, rejected.status);
+        }
+      }
+    }
+
+    recordPlanCandidateHit(candidates, {
+      caseId: hit.caseId,
+      riskTier: hit.riskTier,
+      hop: hit.hop,
+      action: hit.action,
+      taskId: hit.taskId,
+      viaRule: hit.viaRule,
+      inclusionSource: "impact",
+    });
+  }
+
+  for (const [caseId, kind] of [...verdictWarningByCase.entries()].sort(([a], [b]) => byCodeUnit(a, b))) {
+    if (kind === "stale") {
+      warnings.push({
+        code: "impact_verdict_stale",
+        case_id: caseId,
+        hint: `Persisted impact dismissal for \`${caseId}\` is stale after Rule or Case changes; re-run \`/qa-impact\` and refresh \`verdicts.json\`.`,
+      });
+    } else {
+      warnings.push({
+        code: "impact_verdicts_require_base",
+        case_id: caseId,
+        hint: `Persisted impact dismissal for \`${caseId}\` requires \`--base <ref>\` matching its Rule comparison; keeping \`${caseId}\` in the plan.`,
+      });
     }
   }
 
@@ -1242,6 +1421,21 @@ export function synthesizePlan({
 
   const { cases, counts } = sortAndCountPlanCases(rawCases, unautomatedBaselineP0);
 
+  /** @type {DismissedImpactCase[]} */
+  const dismissedImpactCases = [];
+  for (const [caseId, suppressed] of [...suppressedImpactByCase.entries()].sort(([a], [b]) => byCodeUnit(a, b))) {
+    if (candidates.has(caseId)) continue;
+    const caseNode = lookup(targetGraph, caseId);
+    if (caseNode?.kind !== "case") continue;
+    dismissedImpactCases.push({
+      id: caseNode.id,
+      feature: caseNode.feature,
+      path: caseNode.path,
+      trigger_rules: [...suppressed.triggerRules].sort(byCodeUnit),
+      reason: suppressed.entry.reason,
+    });
+  }
+
   /** @type {FileOverlap[]} */
   const fileOverlaps = [...fileTasks]
     .filter(([, tasks]) => tasks.size >= 2)
@@ -1254,7 +1448,16 @@ export function synthesizePlan({
   testHints.sort(comparePlanTestHints);
   const sortedUnauditedFiles = [...new Set(unauditedFiles.map(normalizeTouchedCodePath).filter(Boolean))].sort(byCodeUnit);
   const sortedStaleness = [...staleness]
-    .map((s) => ({ ...s, drifted_files: [...s.drifted_files].sort(byCodeUnit) }))
+    .map((s) => ({
+      ...s,
+      drifted_files: [...s.drifted_files].sort(byCodeUnit),
+      ...(s.unavailable_repos !== undefined && { unavailable_repos: [...s.unavailable_repos].sort(byCodeUnit) }),
+      ...(s.repo_staleness !== undefined && {
+        repo_staleness: [...s.repo_staleness]
+          .map((r) => ({ ...r, drifted_files: [...r.drifted_files].sort(byCodeUnit) }))
+          .sort((a, b) => byCodeUnit(a.slug, b.slug)),
+      }),
+    }))
     .sort((a, b) => byCodeUnit(a.task_id, b.task_id));
 
   const sortedWarnings = sortPlanWarnings(warnings);
@@ -1262,6 +1465,7 @@ export function synthesizePlan({
   return {
     counts,
     cases,
+    dismissed_impact_cases: dismissedImpactCases,
     test_hints: testHints,
     uncovered_affected_rules: [...uncoveredAffectedRules].sort(byCodeUnit),
     unscoped_feature_risks: unscopedFeatureRisks,
@@ -1273,9 +1477,185 @@ export function synthesizePlan({
   };
 }
 
+/** @type {Readonly<Record<string, number>>} */
+export const STALENESS_STATUS_PRECEDENCE = Object.freeze({
+  code_changed_since_head: 0,
+  head_not_ancestor: 1,
+  head_commit_missing: 2,
+  head_missing: 3,
+  code_audit_pending: 4,
+  source_repo_unavailable: 5,
+  external_diff_unverified_locally: 6,
+  code_unconfigured: 7,
+  no_code_touched: 8,
+  not_applicable: 9,
+  fresh: 10,
+});
+
+/**
+ * Compares two staleness statuses by aggregate precedence (`< 0` means `a` takes precedence over `b`).
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+export function compareStalenessStatus(a, b) {
+  const rankA = Object.hasOwn(STALENESS_STATUS_PRECEDENCE, a) ? STALENESS_STATUS_PRECEDENCE[a] : 99;
+  const rankB = Object.hasOwn(STALENESS_STATUS_PRECEDENCE, b) ? STALENESS_STATUS_PRECEDENCE[b] : 99;
+  return rankA - rankB || byCodeUnit(a, b);
+}
+
+/**
+ * Aggregates per-repository staleness entries into one deterministic `TaskStalenessEntry`.
+ * @param {string} taskId
+ * @param {readonly RepoStalenessEntry[]} repoEntries
+ * @param {{ unavailableRepos?: readonly string[], includeRepoBreakdown?: boolean }} [options]
+ * @returns {TaskStalenessEntry}
+ */
+export function aggregateRepoStaleness(taskId, repoEntries, options = {}) {
+  const sortedRepos = [...repoEntries]
+    .map((r) => ({
+      slug: r.slug,
+      status: r.status,
+      drifted_files: [...new Set(r.drifted_files)].sort(byCodeUnit),
+    }))
+    .sort((a, b) => byCodeUnit(a.slug, b.slug));
+
+  let aggregateStatus = "fresh";
+  if (sortedRepos.length > 0) {
+    aggregateStatus = sortedRepos[0].status;
+    for (let i = 1; i < sortedRepos.length; i++) {
+      if (compareStalenessStatus(sortedRepos[i].status, aggregateStatus) < 0) {
+        aggregateStatus = sortedRepos[i].status;
+      }
+    }
+  }
+
+  const driftedFiles = [...new Set(sortedRepos.flatMap((r) => r.drifted_files))].sort(byCodeUnit);
+  const unavailableRepos = [...new Set(options.unavailableRepos ?? [])].sort(byCodeUnit);
+  const includeBreakdown = Boolean(options.includeRepoBreakdown)
+    || sortedRepos.length > 1
+    || unavailableRepos.length > 0
+    || sortedRepos.some((r) => r.status === "external_diff_unverified_locally");
+
+  return {
+    task_id: taskId,
+    status: aggregateStatus,
+    drifted_files: driftedFiles,
+    ...(unavailableRepos.length > 0 && { unavailable_repos: unavailableRepos }),
+    ...(includeBreakdown && sortedRepos.length > 0 && { repo_staleness: sortedRepos }),
+  };
+}
+
+/**
+ * Partitions an audit's `code_touched` list by `<slug>:` prefix, falling back to bare paths
+ * ONLY when `sameRepoSlugValue` is non-null (monorepo `same_repo: true` opt-in).
+ * @param {readonly string[]} codeTouched
+ * @param {ReadonlySet<string>} knownSlugs
+ * @param {string | null} [sameRepoSlugValue]
+ * @returns {{ bySlug: Map<string, PartitionedCodePath[]>, barePaths: string[] }}
+ */
+export function partitionAuditCodeTouched(codeTouched, knownSlugs, sameRepoSlugValue = null) {
+  /** @type {Map<string, PartitionedCodePath[]>} */
+  const bySlug = new Map();
+  /** @type {string[]} */
+  const barePaths = [];
+  /** @type {Map<string, Set<string>>} */
+  const seenPerSlug = new Map();
+
+  /**
+   * @param {string} slug
+   * @param {string} barePath
+   * @param {string} displayPath
+   */
+  const pushForSlug = (slug, barePath, displayPath) => {
+    let seen = seenPerSlug.get(slug);
+    if (!seen) {
+      seen = new Set();
+      seenPerSlug.set(slug, seen);
+    }
+    const key = `${barePath}\0${displayPath}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    let list = bySlug.get(slug);
+    if (!list) {
+      list = [];
+      bySlug.set(slug, list);
+    }
+    list.push({ barePath, displayPath });
+  };
+
+  for (const rawPath of codeTouched) {
+    const normalized = normalizeTouchedCodePath(rawPath, knownSlugs);
+    if (!normalized) continue;
+    const colonIdx = normalized.indexOf(":");
+    if (colonIdx > 0) {
+      const slug = normalized.slice(0, colonIdx);
+      const rest = normalized.slice(colonIdx + 1);
+      const isWindowsDrive = /^[a-zA-Z]$/.test(slug) && /^[\\/]/.test(rest);
+      const isUrl = rest.startsWith("//");
+      if (isSourceCommitSlug(slug) && knownSlugs.has(slug) && !isWindowsDrive && !isUrl && rest.length > 0) {
+        pushForSlug(slug, rest, normalized);
+        continue;
+      }
+    }
+    barePaths.push(normalized);
+    if (sameRepoSlugValue !== null) {
+      pushForSlug(sameRepoSlugValue, normalized, normalized);
+    }
+  }
+
+  return { bySlug, barePaths };
+}
+
+/**
+ * Returns sorted source repo slugs marked `pending` when `audit.code_status` is `"pending"` or `"partial"`.
+ * @param {Pick<AuditDoc, "code_status" | "source_statuses">} audit
+ * @returns {string[]}
+ */
+export function pendingCodeAuditRepos(audit) {
+  if (audit.code_status !== "pending" && audit.code_status !== "partial") return [];
+  /** @type {string[]} */
+  const pending = [];
+  for (const entry of audit.source_statuses ?? []) {
+    const eq = entry.indexOf("=");
+    if (eq > 0 && entry.slice(eq + 1) === "pending") {
+      pending.push(entry.slice(0, eq));
+    }
+  }
+  return pending.sort(byCodeUnit);
+}
+
+/**
+ * Whether an audit still has a pending Shift-Left code audit (`code_status: "pending"`, or
+ * `"partial"` with any `pending` repo in `source_statuses`).
+ * @param {Pick<AuditDoc, "code_status" | "source_statuses">} audit
+ * @returns {boolean}
+ */
+export function hasPendingCodeAudit(audit) {
+  if (audit.code_status === "pending") return true;
+  return audit.code_status === "partial" && pendingCodeAuditRepos(audit).length > 0;
+}
+
+/**
+ * Whether a shipped audit skipped code auditing (`code_status === "unconfigured"`, or
+ * `"partial"` with `unavailable` / `empty_diff` repos in `source_statuses`).
+ * @param {Pick<AuditDoc, "code_status" | "source_statuses">} audit
+ * @returns {boolean}
+ */
+export function hasSkippedCodeAudit(audit) {
+  if (audit.code_status === "unconfigured") return true;
+  if (audit.code_status !== "partial") return false;
+  return (audit.source_statuses ?? []).some((entry) => {
+    const eq = entry.indexOf("=");
+    if (eq <= 0) return false;
+    const status = entry.slice(eq + 1);
+    return status === "unavailable" || status === "empty_diff";
+  });
+}
+
 /**
  * Deterministically sorts plan synthesis and CLI warnings by `code` and identifying facts.
- * @template {{ code: string, task_id?: string, rule_id?: string, feature?: string, case_id?: string, impact_id?: string, target?: string, path?: string, release_id?: string, ref?: string }} T
+ * @template {{ code: string, task_id?: string, slug?: string, rule_id?: string, feature?: string, case_id?: string, impact_id?: string, target?: string, path?: string, release_id?: string, ref?: string }} T
  * @param {readonly T[]} warnings
  * @returns {T[]}
  */
@@ -1284,6 +1664,7 @@ export function sortPlanWarnings(warnings) {
     (a, b) =>
       byCodeUnit(a.code, b.code)
       || byCodeUnit(a.task_id ?? "", b.task_id ?? "")
+      || byCodeUnit(a.slug ?? "", b.slug ?? "")
       || byCodeUnit(a.impact_id ?? "", b.impact_id ?? "")
       || byCodeUnit(a.target ?? "", b.target ?? "")
       || byCodeUnit(a.path ?? "", b.path ?? "")

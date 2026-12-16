@@ -1,23 +1,38 @@
 // @ts-check
 // Read-only `show` mode engine for `qa.mjs` (Wave 4 PR 1): inspects a single feature or whole
 // working graph (`rules`, `cases`, `uncovered_rules`, `lint_diagnostics`, `summary`) and, when
-// `--html` is set, writes a scrubbed zero-JS ADR-0032 HTML snapshot under `$TMPDIR/qa-skills/`.
+// `--html` is set, writes a scrubbed zero-JS ADR-0032 HTML snapshot under `$TMPDIR/qa-skills/`
+// with lean stdout, or `--summary-only` for per-feature breakdown without `rules`/`cases`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { scrubText } from "../credentials.mjs";
+import { aliasSourcePaths, scrubText } from "../credentials.mjs";
 import { resolveCommit, runGit } from "../git.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
-import { byCodeUnit, inbound, lookup, outbound } from "./graph.mjs";
+import { byCodeUnit, inbound, outbound } from "./graph.mjs";
 import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
-import { lintGraph } from "./graph-lint.mjs";
+import { capDiagnostics, lintGraph, scopeDiagnosticsToFeature } from "./graph-lint.mjs";
 import { writeHtmlSnapshot } from "./html-snapshot.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
 import { renderShowHtml } from "./view-html.mjs";
 
-/** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { KnownSecretInput, SourcePathAlias } from "../credentials.mjs" */
+/** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { CasePriority } from "./schema.mjs" */
 /** @import { ShowViewModel, ViewMeta } from "./view-html.mjs" */
+
+/**
+ * Per-feature aggregate counts for `show --summary-only`.
+ * @typedef {{
+ *   feature: string,
+ *   rules: number,
+ *   cases: number,
+ *   uncovered_rules: number,
+ *   automated_cases: number,
+ *   by_priority: { P0: number, P1: number, P2: number, P3: number, unclassified: number },
+ * }} ShowFeatureSummary
+ */
 
 /**
  * Refusal codes owned by `show` mode.
@@ -105,12 +120,14 @@ function refuse(refusal) {
 }
 
 /**
- * Builds a scrubber function using `.qa/auth` + Access note secrets (falling back to baseline).
+ * Builds a scrubber function using `.qa/auth` + Access note secrets (falling back to baseline)
+ * and optional source repository checkout path aliases (`<source:<slug>>`).
  * @param {{ scrub: ShowScrubDeps }} deps
  * @param {string} root
+ * @param {readonly SourcePathAlias[]} [sourcePathAliases]
  * @returns {(value: unknown) => string}
  */
-export function makeScrubber(deps, root) {
+export function makeScrubber(deps, root, sourcePathAliases = []) {
   /** @type {{ entries: KnownSecretInput[], headerNames: string[] }} */
   let bundle = { entries: [], headerNames: [] };
   try {
@@ -118,7 +135,7 @@ export function makeScrubber(deps, root) {
   } catch {
     // Fall back to baseline 7-pattern and auth-header scrubbing if secrets cannot be loaded.
   }
-  return (value) => deps.scrub.scrubText(value, bundle.entries, bundle.headerNames);
+  return (value) => aliasSourcePaths(deps.scrub.scrubText(value, bundle.entries, bundle.headerNames), sourcePathAliases);
 }
 
 /**
@@ -193,7 +210,70 @@ function scrubShowModel(scrub, model) {
 }
 
 /**
- * Executes `qa.mjs show [<feature>] [--html]`.
+ * Counts Test Cases by static priority bucket (`P0`–`P3` and `unclassified`).
+ * @param {readonly { priority: CasePriority | null }[]} cases
+ * @returns {{ P0: number, P1: number, P2: number, P3: number, unclassified: number }}
+ */
+function countCasePriorities(cases) {
+  const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 };
+  for (const c of cases) {
+    if (c.priority === null) byPriority.unclassified++;
+    else byPriority[c.priority]++;
+  }
+  return byPriority;
+}
+
+/**
+ * Aggregates per-feature rule, case, coverage, automation, and priority counts from full arrays.
+ * @param {string | null} feature
+ * @param {Graph} graph
+ * @param {readonly { feature: string, covered: boolean }[]} rules
+ * @param {readonly { feature: string, priority: CasePriority | null, automates: readonly string[] }[]} cases
+ * @returns {ShowFeatureSummary[]}
+ */
+function summarizeByFeature(feature, graph, rules, cases) {
+  const featureSlugs = feature !== null
+    ? [feature]
+    : [...new Set([
+        ...(graph.rule_features ?? []),
+        ...(graph.case_features ?? []),
+        ...rules.map((r) => r.feature),
+        ...cases.map((c) => c.feature),
+      ])].sort(byCodeUnit);
+
+  /** @type {Map<string, { rules: number, uncovered: number }>} */
+  const ruleStats = new Map();
+  for (const r of rules) {
+    let entry = ruleStats.get(r.feature);
+    if (!entry) ruleStats.set(r.feature, (entry = { rules: 0, uncovered: 0 }));
+    entry.rules += 1;
+    if (!r.covered) entry.uncovered += 1;
+  }
+
+  /** @type {Map<string, typeof cases[number][]>} */
+  const casesByFeature = new Map();
+  for (const c of cases) {
+    let list = casesByFeature.get(c.feature);
+    if (!list) casesByFeature.set(c.feature, (list = []));
+    list.push(c);
+  }
+
+  return featureSlugs.map((slug) => {
+    const rStats = ruleStats.get(slug) ?? { rules: 0, uncovered: 0 };
+    const fCases = casesByFeature.get(slug) ?? [];
+    return {
+      feature: slug,
+      rules: rStats.rules,
+      cases: fCases.length,
+      uncovered_rules: rStats.uncovered,
+      automated_cases: fCases.filter((c) => c.automates.length > 0).length,
+      by_priority: countCasePriorities(fCases),
+    };
+  });
+}
+
+/**
+ * Executes `qa.mjs show [<feature>] [--html] [--summary-only]`.
  * @param {ShowDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -266,20 +346,10 @@ function runShow(deps, args, ctx) {
     };
   });
 
-  const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 };
-  for (const c of cases) {
-    if (c.priority === null) byPriority.unclassified++;
-    else byPriority[c.priority]++;
-  }
+  const byPriority = countCasePriorities(cases);
 
   const uncoveredRules = rules.filter((r) => !r.covered).map((r) => r.id).sort(byCodeUnit);
-  const lintDiagnostics = feature === null
-    ? allDiagnostics
-    : allDiagnostics.filter(
-        (d) =>
-          d.path.startsWith(`features/${feature}/`) ||
-          d.ids.some((id) => lookup(working.graph, id)?.feature === feature),
-      );
+  const lintDiagnostics = scopeDiagnosticsToFeature(working.graph, allDiagnostics, feature);
 
   const summary = {
     features: feature !== null
@@ -294,8 +364,9 @@ function runShow(deps, args, ctx) {
     warnings: lintDiagnostics.filter((d) => d.severity === "warning").length,
   };
 
-  /** @type {string | null} */
-  let snapshotPath = null;
+  /** @type {ShowFeatureSummary[]} */
+  const byFeature = summarizeByFeature(feature, working.graph, rules, cases);
+
   if (ctx.options.html === true) {
     const scrub = makeScrubber(deps, ctx.root);
     const { headSha, qaDirty } = readProvenanceMeta(deps, ctx.root);
@@ -330,7 +401,35 @@ function runShow(deps, args, ctx) {
     if (!snapRes.ok) {
       return refuse({ ...snapRes.refusal, code: "snapshot_failed" });
     }
-    snapshotPath = snapRes.path;
+    return {
+      exit: 0,
+      json: {
+        mode: "show",
+        ok: true,
+        feature,
+        summary,
+        snapshot_path: snapRes.path,
+      },
+    };
+  }
+
+  const { diagnostics: cappedLint, omitted } = capDiagnostics(lintDiagnostics);
+
+  if (ctx.options["summary-only"] === true) {
+    return {
+      exit: 0,
+      json: {
+        mode: "show",
+        ok: true,
+        feature,
+        summary,
+        by_feature: byFeature,
+        uncovered_rules: uncoveredRules,
+        lint_diagnostics: cappedLint,
+        ...(omitted.length > 0 && { lint_diagnostics_omitted: omitted }),
+        snapshot_path: null,
+      },
+    };
   }
 
   return {
@@ -343,21 +442,22 @@ function runShow(deps, args, ctx) {
       rules,
       cases,
       uncovered_rules: uncoveredRules,
-      lint_diagnostics: lintDiagnostics,
-      snapshot_path: snapshotPath,
+      lint_diagnostics: cappedLint,
+      ...(omitted.length > 0 && { lint_diagnostics_omitted: omitted }),
+      snapshot_path: null,
     },
   };
 }
 
 /**
- * The `show` mode for `qa.mjs` (`show [<feature>] [--html]`).
+ * The `show` mode for `qa.mjs` (`show [<feature>] [--html] [--summary-only]`).
  * @param {ShowDeps} [deps]
  * @returns {V2Mode}
  */
 export function showMode(deps = SHOW_DEFAULT_DEPS) {
   return {
-    usage: "show [<feature>] [--html]",
-    options: { html: "flag" },
+    usage: "show [<feature>] [--html] [--summary-only]",
+    options: { html: "flag", "summary-only": "flag" },
     positionals: { min: 0, max: 1 },
     run: (args, ctx) => runShow(deps, args, ctx),
   };

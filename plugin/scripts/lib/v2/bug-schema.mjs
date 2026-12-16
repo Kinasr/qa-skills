@@ -12,6 +12,7 @@ import { toPosix } from "./schema.mjs";
  */
 
 /** @typedef {"draft" | "published"} BugStatus */
+/** @typedef {"source" | "qa"} BugCommitRepo */
 /** @typedef {"Summary" | "Steps / Context" | "Expected vs. Actual" | "Observed Facts"} BugSection */
 
 /**
@@ -23,6 +24,8 @@ import { toPosix } from "./schema.mjs";
  *   case: string | null,
  *   features: string[],
  *   commit_sha: string | null,
+ *   commit_repo: BugCommitRepo | null,
+ *   source_commits: string[],
  *   tracker_key: string | null,
  *   summary: string,
  *   steps_context: string,
@@ -34,8 +37,11 @@ import { toPosix } from "./schema.mjs";
 /** @type {readonly BugStatus[]} */
 export const BUG_STATUSES = Object.freeze(["draft", "published"]);
 
+/** @type {readonly BugCommitRepo[]} */
+export const BUG_COMMIT_REPOS = Object.freeze(["source", "qa"]);
+
 /** @type {readonly string[]} */
-export const BUG_FRONTMATTER_KEYS = Object.freeze([
+export const BUG_REQUIRED_KEYS = Object.freeze([
   "id",
   "status",
   "provenance",
@@ -43,6 +49,19 @@ export const BUG_FRONTMATTER_KEYS = Object.freeze([
   "features",
   "commit_sha",
   "tracker_key",
+]);
+
+/** @type {readonly string[]} */
+export const BUG_NULLABLE_SCALAR_KEYS = Object.freeze(["commit_repo"]);
+
+/** @type {readonly string[]} */
+export const BUG_OPTIONAL_LIST_KEYS = Object.freeze(["source_commits"]);
+
+/** @type {readonly string[]} */
+export const BUG_FRONTMATTER_KEYS = Object.freeze([
+  ...BUG_REQUIRED_KEYS,
+  ...BUG_NULLABLE_SCALAR_KEYS,
+  ...BUG_OPTIONAL_LIST_KEYS,
 ]);
 
 /** @type {readonly BugSection[]} */
@@ -87,6 +106,15 @@ export function isValidBugCaseId(caseId) {
  */
 export function isValidBugFeature(feature) {
   return isValidFeatureSlug(feature);
+}
+
+/**
+ * Whether `value` is a valid bug `commit_repo` tag (`"source" | "qa"`).
+ * @param {unknown} value
+ * @returns {value is BugCommitRepo}
+ */
+export function isValidBugCommitRepo(value) {
+  return typeof value === "string" && /** @type {readonly string[]} */ (BUG_COMMIT_REPOS).includes(value);
 }
 
 /**

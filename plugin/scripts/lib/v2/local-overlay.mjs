@@ -8,7 +8,7 @@ import { authKeysNeeded } from "../auth-template.mjs";
 import { checkoutRoots, fileStanding } from "../credential-source.mjs";
 import { repositoryOf } from "../git.mjs";
 import { isContained } from "../paths.mjs";
-import { overlayTargets, parseLocalProject } from "./schema-guard.mjs";
+import { overlaySourceRepos, overlayTargets, parseLocalProject } from "./schema-guard.mjs";
 
 /** @import { AccessSetResult } from "../access-read.mjs" */
 /** @import { OriginAlias } from "../credentials.mjs" */
@@ -20,6 +20,7 @@ import { overlayTargets, parseLocalProject } from "./schema-guard.mjs";
  *   project_local: boolean,
  *   access_local: boolean,
  *   target_sources: Record<string, "shared" | "local">,
+ *   source_repo_sources: Record<string, "shared-same-repo" | "local" | "unmapped">,
  *   project_local_refusal: SchemaRefusal | null,
  *   access_local_refusal: { code: string, hint: string, [fact: string]: unknown } | null,
  *   notices: string[],
@@ -33,6 +34,7 @@ import { overlayTargets, parseLocalProject } from "./schema-guard.mjs";
  *   project_local: boolean,
  *   access_local: boolean,
  *   targets: Record<string, "shared" | "local">,
+ *   source_repos: Record<string, "shared-same-repo" | "local" | "unmapped">,
  *   notes: Record<string, "shared" | "local" | "local-replaces-shared">,
  *   auth_keys_local_only: string[],
  *   notices: string[],
@@ -56,6 +58,20 @@ function sharedTargetSources(sharedProject) {
 }
 
 /**
+ * @param {Project | null} sharedProject
+ * @returns {Record<string, "shared-same-repo" | "local" | "unmapped">}
+ */
+function sharedSourceRepoSources(sharedProject) {
+  if (!sharedProject) return {};
+  /** @type {Record<string, "shared-same-repo" | "local" | "unmapped">} */
+  const out = {};
+  for (const decl of sharedProject.sourceRepos) {
+    out[decl.slug] = decl.same_repo ? "shared-same-repo" : "unmapped";
+  }
+  return out;
+}
+
+/**
  * Builds a clean default `LocalOverlayState` for `"skip"` mode or fallback callers.
  * @param {Project | null} sharedProject
  * @returns {LocalOverlayState}
@@ -65,6 +81,7 @@ export function emptyOverlayState(sharedProject) {
     project_local: false,
     access_local: false,
     target_sources: sharedTargetSources(sharedProject),
+    source_repo_sources: sharedSourceRepoSources(sharedProject),
     project_local_refusal: null,
     access_local_refusal: null,
     notices: [],
@@ -259,23 +276,34 @@ export function loadProjectOverlay(root, sharedProject) {
     };
   }
 
-  const merged = overlayTargets(sharedProject, parsed.targets);
-  if ("refusal" in merged) {
+  const mergedTargets = overlayTargets(sharedProject, parsed.targets);
+  if ("refusal" in mergedTargets) {
     return {
       project: sharedProject,
       sharedProject,
-      overlay: { ...baseOverlay, project_local: true, project_local_refusal: merged.refusal },
-      refusal: merged.refusal,
+      overlay: { ...baseOverlay, project_local: true, project_local_refusal: mergedTargets.refusal },
+      refusal: mergedTargets.refusal,
+    };
+  }
+
+  const mergedRepos = overlaySourceRepos(mergedTargets.project, parsed.source_repos);
+  if ("refusal" in mergedRepos) {
+    return {
+      project: sharedProject,
+      sharedProject,
+      overlay: { ...baseOverlay, project_local: true, project_local_refusal: mergedRepos.refusal },
+      refusal: mergedRepos.refusal,
     };
   }
 
   return {
-    project: merged.project,
+    project: mergedRepos.project,
     sharedProject,
     overlay: {
       ...baseOverlay,
       project_local: true,
-      target_sources: merged.sources,
+      target_sources: mergedTargets.sources,
+      source_repo_sources: mergedRepos.sources,
     },
     refusal: null,
   };
@@ -361,6 +389,7 @@ export function summarizeLocalState(root, overlay, accessSet) {
     project_local: overlay.project_local,
     access_local: overlay.access_local || accessSet?.local !== null,
     targets: { ...overlay.target_sources },
+    source_repos: { ...overlay.source_repo_sources },
     notes,
     auth_keys_local_only: authKeysLocalOnly,
     notices,
