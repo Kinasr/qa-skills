@@ -25,6 +25,7 @@ import { splice } from "./splice.mjs";
 import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from "./descriptors.mjs";
 
 /**
+ * @import { Hiding } from "../code-index.mjs"
  * @import { SpliceEdit } from "./splice.mjs"
  * @import { CodegenAdapter, CodegenShape } from "../stack.mjs"
  */
@@ -32,6 +33,7 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
 /**
  * A node of the TypeScript syntax tree, as this adapter reads it: the compiler API's `ts.Node`.
  * @typedef {object} TsNode
+ * @property {number} kind
  * @property {number} pos
  * @property {number} end
  * @property {(sourceFile?: unknown) => number} getStart
@@ -85,12 +87,12 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
 
 /**
  * An arrow function.
- * @typedef {TsNode & { body: TsBlock }} TsArrowFunction
+ * @typedef {TsNode & { body: TsBlock, parameters: { name: TsNode }[] }} TsArrowFunction
  */
 
 /**
  * A function expression.
- * @typedef {TsNode & { body: TsBlock }} TsFunctionExpression
+ * @typedef {TsNode & { body: TsBlock, parameters: { name: TsNode }[] }} TsFunctionExpression
  */
 
 /**
@@ -114,8 +116,20 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  */
 
 /**
+ * One declared variable, and the list it sits in, whose flags say whether it is a `const`. The list
+ * sits in a statement of the block or file where the name is in scope, or in a loop, which is its scope.
+ * @typedef {TsNode & { name: TsNode, initializer?: TsExpression, parent: { flags: number, parent: TsNode & { parent: TsNode } } }} TsVariableDeclaration
+ */
+
+/**
+ * An expression around another that has the same value: parentheses or a type assertion.
+ * @typedef {TsNode & { expression: TsExpression }} TsWrappingExpression
+ */
+
+/**
  * A parsed file: its statements, and the line an offset falls on.
  * @typedef {{
+ *   kind: number,
  *   pos: number,
  *   end: number,
  *   getStart: (sourceFile?: unknown) => number,
@@ -149,13 +163,25 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  * @property {(node: TsNode) => boolean} isForInStatement
  * @property {(node: TsNode) => boolean} isWhileStatement
  * @property {(node: TsNode) => boolean} isDoStatement
+ * @property {(node: TsNode) => boolean} isIfStatement
+ * @property {(node: TsNode) => boolean} isFunctionLike
+ * @property {(node: TsNode) => node is TsWrappingExpression} isExpressionStatement
+ * @property {(node: TsNode) => node is TsWrappingExpression} isAwaitExpression
  * @property {(node: TsNode) => node is TsPropertyAssignment} isPropertyAssignment
  * @property {(node: TsNode) => node is TsShorthandPropertyAssignment} isShorthandPropertyAssignment
  * @property {(node: TsNode) => node is TsArrayLiteralExpression} isArrayLiteralExpression
  * @property {(node: TsNode) => node is TsObjectLiteralExpression} isObjectLiteralExpression
+ * @property {(node: TsNode) => boolean} isVariableStatement
+ * @property {(node: TsNode) => node is TsVariableDeclaration} isVariableDeclaration
+ * @property {(node: TsNode) => node is TsNode & { name: TsNode }} isParameter
+ * @property {(node: TsNode) => node is TsNode & { name: TsNode }} isBindingElement
+ * @property {(node: TsNode) => node is TsWrappingExpression} isParenthesizedExpression
+ * @property {(node: TsNode) => node is TsWrappingExpression} isAsExpression
+ * @property {(node: TsNode) => node is TsWrappingExpression} [isSatisfiesExpression] since TypeScript 4.9
+ * @property {{ Const: number }} NodeFlags
  * @property {{ TS: number, TSX: number, JS: number, JSX: number }} ScriptKind
  * @property {{ Latest: number }} ScriptTarget
- * @property {{ SingleLineCommentTrivia: number }} SyntaxKind
+ * @property {{ SingleLineCommentTrivia: number, TrueKeyword: number }} SyntaxKind
  */
 
 /**
@@ -209,19 +235,24 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  *   path: string,
  *   carriers: TsCarrier[],
  *   skipped: boolean,
+ *   hides: Hiding[],
  *   call: { start: number },
  * }} TsClass
 
 /**
- * The scope a test call is found in: the classes above it, whether it is generated, whether an
- * enclosing `describe` is skipped, and the file's own scope.
+ * What a skip disables as one: the file, or a `describe` with or without a title, inside another.
+ * @typedef {{ skipped: boolean, hides: Set<Hiding>, outer: TsGroup | null }} TsGroup
+ */
+
+/**
+ * The scope a test call is found in: the classes above it, whether it is generated, whether its
+ * code runs only sometimes (an `if`, a helper function), and the group it belongs to.
  * @typedef {{
  *   path: string[],
- *   cls: TsClass | null,
  *   classes: TsClass[],
  *   generated: boolean,
- *   whole: { skipped: boolean },
- *   skipped?: boolean,
+ *   sometimes: boolean,
+ *   group: TsGroup,
  * }} TsScope
  */
 
@@ -233,6 +264,7 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  *   classPath: string,
  *   carriers: TsCarrier[],
  *   skipped: boolean,
+ *   hides: Hiding[],
  *   scope: TsScope,
  *   generated: boolean,
  *   template: boolean,
@@ -250,6 +282,7 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  *   classes: TsClass[],
  *   carriers: TsCarrier[],
  *   skipped: boolean,
+ *   hides: Hiding[],
  *   generated: boolean,
  *   template: boolean,
  *   call: { start: number },
@@ -298,6 +331,7 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  *   names: string[],
  *   home: string | null,
  *   prefix: { name: string, home: string | null },
+ *   keyOnly?: boolean,
  * }} TsWriteCarrier
 
 /**
@@ -373,6 +407,7 @@ import { carrierSupported, isTsPlaywrightStack, TS_PLAYWRIGHT_CARRIERS } from ".
  *   isTest: (fn: TsTest) => boolean,
  *   parameterised: (fn: TsTest) => boolean,
  *   disabled: (node: TsClass | TsTest) => boolean,
+ *   hides: (fn: TsTest) => Hiding[],
  *   sep: string,
  *   ownTrackerKeyScopes: boolean,
  *   fileKeyPrefix: boolean,
@@ -480,6 +515,7 @@ function adapterWith(ts) {
     isTest: () => true, // `parse` lists test calls only
     parameterised: (fn) => fn.generated || fn.template,
     disabled: (node) => node.skipped,
+    hides: (fn) => fn.hides,
     sep: SEP,
     // A Playwright project puts tracker keys on its tests (`annotation: {type: 'issue'}`, a title):
     // tests with no enclosing describe are normal, and so are keyed tests inside describes; its
@@ -683,7 +719,12 @@ function codegenShape(ts, text, file) {
 /** @type {Set<string>} */
 const DISABLING = new Set(["skip", "fixme"]);
 /** @type {Set<string>} */
+const FAILING = new Set(["fail"]);
+/** @type {Set<string>} */
 const VARIANTS = new Set(["only", "skip", "fixme", "fail"]);
+
+/** What an `only` in a call's chain hides. @param {readonly string[]} chain @returns {Set<Hiding>} */
+const focusOf = (chain) => new Set(chain.includes("only") ? /** @type {const} */ (["focused"]) : []);
 
 // `test.describe.serial.skip` → {root: "test", chain: ["describe", "serial", "skip"]}, or null.
 /**
@@ -724,6 +765,46 @@ function literal(ts, node, sf) {
 const isFunction = (ts, n) => ts.isArrowFunction(n) || ts.isFunctionExpression(n);
 
 /**
+ * Whether a `skip`, `fixme` or `fail` call that declares no test always applies: it has no condition,
+ * or one that is plainly true. Any other condition applies only sometimes.
+ * @param {TsApi} ts
+ * @param {TsCallExpression} call
+ * @returns {boolean}
+ */
+function alwaysApplies(ts, call) {
+  const [condition] = call.arguments;
+  if (!condition) return true;
+  if (condition.kind === ts.SyntaxKind.TrueKeyword) return true;
+  // A lone string is a condition too, and a true one unless it is empty.
+  return call.arguments.length === 1 && ts.isStringLiteral(condition) && condition.text !== "";
+}
+
+/**
+ * Whether the body of a test or a hook always makes one of the `named` calls: one of its own statements
+ * is that call, on `test`, `test.info()` or the body's `testInfo` parameter, and always applies.
+ * @param {TsApi} ts
+ * @param {TsArrowFunction | TsFunctionExpression} fn
+ * @param {Set<string>} named
+ * @returns {boolean}
+ */
+function bodyCalls(ts, fn, named) {
+  const info = fn.parameters[1]?.name;
+  /** @type {(on: TsExpression) => boolean} */
+  const isTestObject = (on) => {
+    if (ts.isIdentifier(on)) return on.text === "test" || Boolean(info && ts.isIdentifier(info) && on.text === info.text);
+    if (!ts.isCallExpression(on)) return false;
+    const c = callee(ts, on.expression);
+    return c?.root === "test" && c.chain.join(".") === "info";
+  };
+  return (fn.body.statements ?? [fn.body]).some((statement) => {
+    let call = ts.isExpressionStatement(statement) ? statement.expression : statement;
+    if (ts.isAwaitExpression(call)) call = call.expression;
+    if (!ts.isCallExpression(call) || !ts.isPropertyAccessExpression(call.expression)) return false;
+    return named.has(call.expression.name.text) && isTestObject(call.expression.expression) && alwaysApplies(ts, call);
+  });
+}
+
+/**
  * The property name text of an identifier or string-literal key, or null.
  * @param {TsApi} ts
  * @param {TsNode} name
@@ -735,15 +816,17 @@ function propertyKey(ts, name) {
 }
 
 // `{classes, functions, header}` of one file (lib/stack.mjs `parse`):
-//   classes    [{name, line, path, carriers, skipped, call}]    one per titled describe
-//   functions  [{name, line, classPath, carriers, skipped, generated, template, call}]
+//   classes    [{name, line, path, carriers, skipped, hides, call}]    one per titled describe
+//   functions  [{name, line, classPath, carriers, skipped, hides, generated, template, call}]
 //   header     {keyPrefixes: [{key, line}], at}   the `// qa-key-prefix:` lines among the comments
 //              before the first statement, and the offset a new one goes at
 // A carrier is `{name, line, strings, span?}`: `span` the offsets of the literal it is written in,
 // absent for one read from the title. `call` is the call's `{start}` offset. A test is generated
 // when a loop or a `forEach`/`map` callback defines it, and skipped when it or an enclosing describe
-// is `skip`/`fixme`, or a bare `test.skip()` disables its scope; a conditional
-// `test.skip(condition, …)` skips only sometimes, so it disables nothing.
+// is `skip`/`fixme`, or a `test.skip()` that always runs is in its body, in its scope, or in a
+// `beforeEach`/`beforeAll` of its scope; a conditional `test.skip(condition, …)` skips only
+// sometimes, so it disables nothing. `hides` is what else keeps a failure from showing, found in the
+// same places: "expects_failure" for `test.fail`, and "focused" for `.only`, which stops every other test.
 /**
  * @param {TsApi} ts
  * @param {string} text
@@ -756,8 +839,8 @@ function parseWith(ts, text, file = "x.ts") {
   const lineOf = (pos) => sf.getLineAndCharacterOfPosition(pos).line + 1;
   /** @type {TsClass[]} */
   const classes = [];
-  /** @type {Map<TsClass, TsClass | null>} */
-  const parentOf = new Map();
+  /** @type {Map<TsClass, TsGroup>} */
+  const groupOf = new Map();
   /** @type {TsFunction[]} */
   const functions = [];
 
@@ -811,6 +894,7 @@ function parseWith(ts, text, file = "x.ts") {
     let inner = scope;
     if (ts.isForStatement(node) || ts.isForOfStatement(node) || ts.isForInStatement(node) || ts.isWhileStatement(node) || ts.isDoStatement(node)) inner = { ...scope, generated: true };
     if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) && ["forEach", "map", "flatMap"].includes(node.expression.name.text)) inner = { ...scope, generated: true };
+    if (ts.isIfStatement(node) || ts.isFunctionLike(node)) inner = { ...inner, sometimes: true };
     ts.forEachChild(node, (n) => visit(n, inner));
   };
 
@@ -822,11 +906,10 @@ function parseWith(ts, text, file = "x.ts") {
     const body = call.arguments.find((a) => isFunction(ts, a));
     if (first === "describe") {
       if (rest.includes("configure")) return;
+      const inner = { ...scope, sometimes: false, group: { skipped: rest.some((m) => DISABLING.has(m)), hides: focusOf(rest), outer: scope.group } };
       if (!title) {
-        // An untitled describe groups nothing a key can name: its tests belong to the scope.
-        const untitledSkipped = Boolean(scope.skipped || rest.some((m) => DISABLING.has(m)));
-        const nextScope = untitledSkipped === Boolean(scope.skipped) ? scope : { ...scope, skipped: untitledSkipped };
-        if (body) ts.forEachChild(body.body, (n) => visit(n, nextScope));
+        // An untitled describe groups nothing a key can name: its tests belong to the class above.
+        if (body) ts.forEachChild(body.body, (n) => visit(n, inner));
         return;
       }
       const cls = {
@@ -834,20 +917,26 @@ function parseWith(ts, text, file = "x.ts") {
         line: lineOf(call.getStart(sf)),
         path: [...scope.path, title.text].join(SEP),
         carriers: carriers(call, titleNode),
-        skipped: Boolean(scope.skipped || scope.cls?.skipped || rest.some((m) => DISABLING.has(m))),
+        skipped: false, // both read from its group once the whole file is walked
+        hides: [],
         call: { start: call.getStart(sf) },
       };
-      parentOf.set(cls, scope.cls);
+      groupOf.set(cls, inner.group);
       classes.push(cls);
-      if (body) ts.forEachChild(body.body, (n) => visit(n, { ...scope, path: [...scope.path, title.text], cls, classes: [...scope.classes, cls], skipped: cls.skipped }));
+      if (body) ts.forEachChild(body.body, (n) => visit(n, { ...inner, path: [...scope.path, title.text], classes: [...scope.classes, cls] }));
       return;
     }
-    if (DISABLING.has(first) && !(title && body)) {
+    if ((DISABLING.has(first) || FAILING.has(first)) && !(title && body)) {
       // `test.skip()` disables its scope; `test.skip(condition, reason)` only sometimes.
-      if (call.arguments.length === 0) {
-        if (scope.cls) scope.cls.skipped = true;
-        else scope.whole.skipped = true;
+      if (!scope.sometimes && alwaysApplies(ts, call)) {
+        if (DISABLING.has(first)) scope.group.skipped = true;
+        else scope.group.hides.add("expects_failure");
       }
+      return;
+    }
+    if (first === "beforeEach" || first === "beforeAll") {
+      if (!scope.sometimes && body && bodyCalls(ts, body, DISABLING)) scope.group.skipped = true;
+      if (!scope.sometimes && body && bodyCalls(ts, body, FAILING)) scope.group.hides.add("expects_failure");
       return;
     }
     if (first !== undefined && !VARIANTS.has(first)) return; // hooks, `test.step`, `test.use`, …
@@ -857,7 +946,8 @@ function parseWith(ts, text, file = "x.ts") {
       line: lineOf(call.getStart(sf)),
       classPath: scope.path.join(SEP),
       carriers: carriers(call, titleNode),
-      skipped: DISABLING.has(first),
+      skipped: DISABLING.has(first) || bodyCalls(ts, body, DISABLING),
+      hides: [...focusOf(chain), .../** @type {Hiding[]} */ (FAILING.has(first) || bodyCalls(ts, body, FAILING) ? ["expects_failure"] : [])],
       scope,
       generated: scope.generated,
       template: title.template,
@@ -866,14 +956,20 @@ function parseWith(ts, text, file = "x.ts") {
     });
   };
 
-  /** @type {{ skipped: boolean }} */
-  const whole = { skipped: false }; // the file, as a scope
-  ts.forEachChild(sf, (n) => visit(n, { path: [], cls: null, classes: [], generated: false, whole }));
+  /** @type {TsScope} */
+  const fileScope = { path: [], classes: [], generated: false, sometimes: false, group: { skipped: false, hides: new Set(), outer: null } };
+  ts.forEachChild(sf, (n) => visit(n, fileScope));
+  // Read after the walk: a `test.skip()` written after a describe's tests skips them too.
+  /** @type {(group: TsGroup | null) => boolean} */
+  const isSkipped = (group) => group !== null && (group.skipped || isSkipped(group.outer));
+  /** @type {(group: TsGroup | null) => Hiding[]} */
+  const hidesOf = (group) => (group === null ? [] : [...group.hides, ...hidesOf(group.outer)]);
   for (const cls of classes) {
-    if (parentOf.get(cls)?.skipped) cls.skipped = true;
+    const group = groupOf.get(cls) ?? null;
+    cls.skipped = isSkipped(group);
+    cls.hides = [...new Set(hidesOf(group))];
   }
-  // A describe or file skipped by a bare `test.skip()` after its tests skips them too.
-  const fns = functions.map(({ scope, ...f }) => ({ ...f, classes: scope.classes, skipped: f.skipped || whole.skipped || Boolean(scope.skipped || scope.cls?.skipped) }));
+  const fns = functions.map(({ scope, ...f }) => ({ ...f, classes: scope.classes, skipped: f.skipped || isSkipped(scope.group), hides: [...new Set([...f.hides, ...hidesOf(scope.group)])] }));
   return { classes, functions: fns, header: headerOf(ts, sf, text, lineOf) };
 }
 
@@ -1099,8 +1195,13 @@ function render(ts, text, { annotate, rekey, prefix, header = [] }, { name, name
  */
 function carrierEdit(ts, sf, call, carrier, value) {
   if (!carrierSupported(TS_PLAYWRIGHT_CARRIERS, carrier, "write")) return { problem: `a test's \`${carrier}\` is never written: keys are written in \`tag\` or an \`annotation.<type>\`` };
-  const [title] = /** @type {TsCallExpression} */ (call).arguments;
+  const [title, second] = /** @type {TsCallExpression} */ (call).arguments;
   const details = detailsOf(ts, /** @type {TsCallExpression} */ (call));
+  const shown = `\`${title.getText(sf)}\``;
+  // Anything the source does not spell out could drop the key, or the tags already there, when it runs.
+  if (!details && second && !isFunction(ts, second)) return { problem: `${shown} takes its details from \`${second.getText(sf)}\`: write them as an object in the call first` };
+  const plain = (/** @type {TsNode} */ p) => (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) && propertyKey(ts, p.name) !== null;
+  if (details && !details.properties.every(plain)) return { problem: `${shown} spreads or computes some of its details, which may replace the key: write them out in the call first` };
   const first = title.getText(sf)[0];
   const q = first === "\"" ? "\"" : "'";
   const prop = carrier === "tag" ? { key: "tag", value: `${q}@${value}${q}` } : { key: "annotation", value: `{ type: ${q}${carrier.slice("annotation.".length)}${q}, description: ${q}${value}${q} }` };
@@ -1110,13 +1211,59 @@ function carrierEdit(ts, sf, call, carrier, value) {
     if (!details.properties.length) return { edits: [{ at: details.getStart(sf), del: details.end - details.getStart(sf), ins: `{ ${prop.key}: ${prop.value} }` }] };
     return { edits: [{ at: details.getStart(sf) + 1, del: 0, ins: ` ${prop.key}: ${prop.value},` }] };
   }
-  if (ts.isShorthandPropertyAssignment(existing)) {
-    return { edits: [{ at: existing.end, del: 0, ins: `: [${existing.name.getText(sf)}, ${prop.value}]` }] };
-  }
-  const init = /** @type {TsPropertyAssignment} */ (existing).initializer;
+  const init = ts.isShorthandPropertyAssignment(existing) ? existing.name : /** @type {TsPropertyAssignment} */ (existing).initializer;
   if (ts.isArrayLiteralExpression(init)) {
     const last = init.elements[init.elements.length - 1];
     return { edits: [last ? { at: last.end, del: 0, ins: `, ${prop.value}` } : { at: init.getStart(sf) + 1, del: 0, ins: prop.value }] };
   }
-  return { edits: [{ at: init.getStart(sf), del: init.end - init.getStart(sf), ins: `[${init.getText(sf)}, ${prop.value}]` }] };
+  const written = unwrapped(ts, constantOf(ts, sf, init));
+  const one = written && (prop.key === "tag" ? literal(ts, written, sf) !== null : ts.isObjectLiteralExpression(written));
+  const many = written && ts.isArrayLiteralExpression(written);
+  if (!one && !many) return { problem: `${shown} takes its \`${prop.key}\` from \`${init.getText(sf)}\`, which this file does not spell out: write it in the call first` };
+  const list = `[${many ? "..." : ""}${init.getText(sf)}, ${prop.value}]`;
+  return ts.isShorthandPropertyAssignment(existing)
+    ? { edits: [{ at: existing.end, del: 0, ins: `: ${list}` }] }
+    : { edits: [{ at: init.getStart(sf), del: init.end - init.getStart(sf), ins: list }] };
+}
+
+// `node` without the parentheses and type assertions around it (`['@a'] as const`).
+/**
+ * @param {TsApi} ts
+ * @param {TsExpression | null} node
+ * @returns {TsExpression | null}
+ */
+function unwrapped(ts, node) {
+  let inner = node;
+  while (inner && (ts.isParenthesizedExpression(inner) || ts.isAsExpression(inner) || ts.isSatisfiesExpression?.(inner))) inner = inner.expression;
+  return inner;
+}
+
+// What `node` is written as: itself, or, for a name this file declares exactly once and as a
+// `const` in scope there, that constant's value. Null for a name declared elsewhere, twice, or not
+// as a constant.
+/**
+ * @param {TsApi} ts
+ * @param {TsSourceFile} sf
+ * @param {TsExpression} node
+ * @returns {TsExpression | null}
+ */
+function constantOf(ts, sf, node) {
+  if (!ts.isIdentifier(node)) return node;
+  /** @type {(TsExpression | null)[]} */
+  const values = [];
+  /** @type {(n: TsVariableDeclaration) => boolean} */
+  const inScope = (n) => {
+    const holder = n.parent.parent;
+    const scope = ts.isVariableStatement(holder) ? holder.parent : holder;
+    return (n.parent.flags & ts.NodeFlags.Const) !== 0 && scope.getStart(sf) <= node.getStart(sf) && node.end <= scope.end;
+  };
+  /** @type {(n: TsNode) => void} */
+  const visit = (n) => {
+    if ((ts.isVariableDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n)) && ts.isIdentifier(n.name) && n.name.text === node.text) {
+      values.push(ts.isVariableDeclaration(n) && inScope(n) ? n.initializer ?? null : null);
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return values.length === 1 ? values[0] : null;
 }

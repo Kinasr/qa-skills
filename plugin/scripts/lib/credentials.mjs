@@ -7,8 +7,9 @@ import { isMap } from "./dialect.mjs";
 /**
  * A known secret passed into the scrubber or static validator: either a raw string or a
  * structured entry carrying optional `user` (for Basic Auth `user:value` forms) and `scheme`
- * (for HTTP `scheme value` forms).
- * @typedef {string | { value: string, user?: string, scheme?: string }} KnownSecretInput
+ * (for HTTP `scheme value` forms). `typed` marks a password a Tester typed into the app, which is
+ * masked even when it is short (ADR-0066).
+ * @typedef {string | { value: string, user?: string, scheme?: string, typed?: true }} KnownSecretInput
  */
 
 /** @type {string} */
@@ -18,9 +19,27 @@ export { stripAnsi } from "./render.mjs";
 
 const MIN_SECRET_LENGTH = 8;
 const MIN_SCHEME_SECRET_LENGTH = 4;
+/** The fewest characters a password a Tester types may have: a shorter one can't be masked (ADR-0066). @type {number} */
+export const MIN_TYPED_LENGTH = 4;
+
+// The one definition of a word for a short typed password: letters, marks, digits and `_`, in any script.
+const WORD = "[\\p{L}\\p{M}\\p{N}_]";
+const IS_WORD = new RegExp(WORD, "u");
+// An escaped character right before the password (`%3D`, `%253D`, `\n`, `\u003d`) ends in a letter or digit
+// that is no part of a word. One right after it starts with `%` or `\`, which never is.
+const AFTER_ESCAPE = "(?<=%(?:25){0,3}[0-9A-Fa-f]{2}|\\\\(?:[bfnrt]|u[0-9A-Fa-f]{4}))";
+const WORD_START = `(?:(?<!${WORD})|${AFTER_ESCAPE})`;
+const WORD_END = `(?!${WORD})`;
 
 /** @type {readonly string[]} */
 const UNCONDITIONAL_AUTH_HEADERS = ["authorization", "proxy-authorization", "cookie", "set-cookie"];
+
+// Named like a credential, but a challenge or a CORS flag: neither ever holds one.
+const OPEN_HEADERS = new Set(["www-authenticate", "proxy-authenticate", "access-control-allow-credentials"]);
+const SENSITIVE_HEADER = /token|secret|session|cookie|csrf|xsrf|passw(?:or)?d|credential|(?:api|access|private|auth)[-_]?key|(?:^|[-_])(?:auth|authorization|authentication|jwt|bearer|sid)(?:[-_]|$)/;
+// Outside a header list, `token` or `session-length` is an ordinary JSON field, so a sensitive name
+// counts as a header's only when it is spelled like one.
+const HEADER_SPELLING = /^x-|-(?:token|key|secret|auth|session|cookie)$/;
 
 const PEM_BLOCK_PATTERN = /-----BEGIN ([A-Z0-9 ]*PRIVATE KEY)-----[\s\S]*?-----END \1-----/g;
 const URL_CREDS_SCRUB = /(:\/\/)[^\s/:@]+:[^\s/@]+@/g;
@@ -73,6 +92,60 @@ export const WITHHELD = "(withheld: it looks like a credential)";
  */
 export const shownKey = (key) => (typeof key === "string" && tokenIn(key) ? WITHHELD : key);
 
+/** @param {string} value How a secret is spelled in plain, JSON and URL text. */
+const plainSpellings = (value) => [value, JSON.stringify(value).slice(1, -1), encodeURIComponent(value)];
+/** @param {string} value How a secret is spelled in Base64, alone and as `value:`. */
+const base64Spellings = (value) => [value, `${value}:`].map((text) => Buffer.from(text, "utf8").toString("base64"));
+
+/**
+ * How many characters of a password show: spaces at its ends may be cut wherever it is shown.
+ * @param {string} value
+ * @returns {number}
+ */
+export const shownLength = (value) => [...value.trim()].length;
+
+/**
+ * The typed passwords of 4 to 7 characters among `entries`, each spelling with the pattern that finds
+ * it as a whole word, longest first. A password that starts or ends with punctuation needs no word
+ * boundary on that side. Longer ones are masked anywhere, by `expandSecretVariants`.
+ * @param {readonly KnownSecretInput[]} entries
+ * @returns {Array<[spelling: string, pattern: string]>}
+ */
+function typedWords(entries) {
+  /** @type {Map<string, string>} */
+  const words = new Map();
+  for (const entry of entries) {
+    if (typeof entry === "string" || entry?.typed !== true || typeof entry.value !== "string") continue;
+    const { value } = entry;
+    if (value.length >= MIN_SECRET_LENGTH || shownLength(value) < MIN_TYPED_LENGTH) continue;
+    const add = (/** @type {string} */ spelling, /** @type {string} */ edges) => {
+      const chars = [...edges];
+      words.set(spelling, `${IS_WORD.test(chars[0]) ? WORD_START : ""}${escapeRegex(spelling)}${IS_WORD.test(chars[chars.length - 1]) ? WORD_END : ""}`);
+    };
+    for (const spelling of base64Spellings(value)) add(spelling, spelling);
+    for (const spelling of plainSpellings(value)) add(spelling, value);
+  }
+  return [...words].sort(([a], [b]) => b.length - a.length);
+}
+
+/**
+ * `text` with each short typed password in `entries` masked where it stands as a whole word, and
+ * nothing else: `scrubText` does this too, with everything else it masks.
+ * @param {string} text
+ * @param {readonly KnownSecretInput[]} entries
+ * @returns {{ text: string, masked: number }}
+ */
+export function maskTypedWords(text, entries) {
+  const found = typedWords(entries).filter(([spelling]) => text.includes(spelling));
+  if (found.length === 0) return { text, masked: 0 };
+  let masked = 0;
+  const out = text.replace(new RegExp(found.map(([, pattern]) => pattern).join("|"), "gu"), () => {
+    masked++;
+    return REDACTED;
+  });
+  return { text: out, masked };
+}
+
 /**
  * Expand known secrets into deduplicated, longest-first literal strings for scrubbing and scanning:
  * - When `value.length >= 8`: raw `value`, `JSON.stringify(value).slice(1, -1)`,
@@ -94,11 +167,7 @@ export function expandSecretVariants(entries = []) {
     if (typeof value !== "string" || !value) continue;
 
     if (value.length >= MIN_SECRET_LENGTH) {
-      variants.add(value);
-      variants.add(JSON.stringify(value).slice(1, -1));
-      variants.add(encodeURIComponent(value));
-      variants.add(Buffer.from(value, "utf8").toString("base64"));
-      variants.add(Buffer.from(`${value}:`, "utf8").toString("base64"));
+      for (const spelling of [...plainSpellings(value), ...base64Spellings(value)]) variants.add(spelling);
     }
 
     if (typeof user === "string" && user.length > 0 && `${user}:${value}`.length >= MIN_SECRET_LENGTH) {
@@ -130,7 +199,7 @@ export function credentialIn(text, knownSecrets = []) {
   if (tok) return tok;
   if (knownSecrets.length > 0) {
     const variants = expandSecretVariants(knownSecrets);
-    if (variants.some((variant) => text.includes(variant))) return "a known credential";
+    if (variants.some((variant) => text.includes(variant)) || maskTypedWords(text, knownSecrets).masked > 0) return "a known credential";
   }
   return null;
 }
@@ -150,18 +219,348 @@ function normalizedHeaderNames(headerNames = []) {
 }
 
 /**
- * Redact HTTP header values in JSON key-value text and `Header: value` lines unconditionally.
+ * @param {string} lower A header name in lower case.
+ * @param {readonly string[]} headerNames
+ * @returns {boolean}
+ */
+const isConfiguredHeader = (lower, headerNames) => headerNames.some((name) => name.trim().toLowerCase() === lower);
+
+/**
+ * Whether a header's value may be a credential: a configured credential header (`headerNames`), an auth
+ * or cookie header, or a name with a word such as `token`. The one answer for the headers
+ * `tester request` and `probe request` show and for header lists found in text.
+ * @param {string} name
+ * @param {readonly string[]} [headerNames]
+ * @returns {boolean}
+ */
+export function isSensitiveHeader(name, headerNames = []) {
+  const lower = name.toLowerCase();
+  return isConfiguredHeader(lower, headerNames) || (!OPEN_HEADERS.has(lower) && SENSITIVE_HEADER.test(lower));
+}
+
+/**
+ * Whether `name` is a sensitive header's where it stands: in a header list any `isSensitiveHeader` name
+ * is; elsewhere it must be an auth, cookie or configured header, or be spelled like a header.
+ * @param {string} name
+ * @param {readonly string[]} headerNames
+ * @param {boolean} inHeaders
+ * @returns {boolean}
+ */
+export function namesSecretHeader(name, headerNames, inHeaders) {
+  const lower = name.toLowerCase();
+  if (UNCONDITIONAL_AUTH_HEADERS.includes(lower) || isConfiguredHeader(lower, headerNames)) return true;
+  return isSensitiveHeader(lower) && (inHeaders || HEADER_SPELLING.test(lower));
+}
+
+// A quoted name in JSON text, at any depth of JSON inside a JSON string: `"name"`, `\"name\"`, …
+const QUOTED_NAME = /(?<!\\)(\\{0,15})"([\w!#$%&'*+.^`|~-]{1,100})\1"/g;
+const QUOTED_NAME_HERE = new RegExp(QUOTED_NAME.source, "y");
+const JSON_SPACE = /(?:\s|\\+[nrt])*/y;
+const JSON_NUMBER = /-?\d[\w.+-]*/y;
+const JSON_LITERAL = /true|false|null/y;
+const HEADER_LIST_KEY = /headers?$/i;
+const NAME_MEMBER = /^(?:name|key|header|headername)$/i;
+const VALUE_MEMBER = /^values?$/i;
+// The only list `namedHeader` reads past: short and flat, so nested lists are not read again and again.
+const SHORT_LIST = /\[[^[\]{}]{0,4000}\]/y;
+/** How many members after a `name` or `value` one are searched for the other. */
+const MAX_MEMBERS = 8;
+
+/**
+ * One sensitive header value found in JSON text: where it stands, without its quotes.
+ * @typedef {{ name: string, start: number, end: number, slashes: number, quoted: boolean }} HeaderValueSpan
+ */
+
+/**
  * @param {string} text
- * @param {readonly string[]} headers
+ * @param {number} at
+ * @returns {number}
+ */
+function afterSpace(text, at) {
+  JSON_SPACE.lastIndex = at;
+  JSON_SPACE.exec(text);
+  return Math.max(at, JSON_SPACE.lastIndex);
+}
+
+/**
+ * Whether the last thing before `at`, spaces aside, is `[`.
+ * @param {string} text
+ * @param {number} at
+ * @returns {boolean}
+ */
+function opensList(text, at) {
+  let i = at - 1;
+  while (i >= 0) {
+    if (/\s/.test(text[i])) i--;
+    else if (/[nrt]/.test(text[i]) && text[i - 1] === "\\") {
+      i--;
+      while (text[i] === "\\") i--;
+    } else break;
+  }
+  return text[i] === "[";
+}
+
+/**
+ * The end of the JSON string whose content starts at `from`, its quotes written after `slashes`
+ * backslashes. A string cut short ends at the line's end, or at the quote that ends the text around it.
+ * @param {string} text
+ * @param {number} from
+ * @param {number} slashes
+ * @returns {{ end: number, next: number }} The end of the content, and what follows the closing quote.
+ */
+function stringEnd(text, from, slashes) {
+  for (let at = from; ;) {
+    const quote = text.indexOf('"', at);
+    const stop = quote === -1 ? text.length : quote;
+    const newline = text.slice(at, stop).indexOf("\n");
+    if (newline !== -1) return { end: at + newline, next: at + newline };
+    if (quote === -1) return { end: stop, next: stop };
+    let before = 0;
+    while (quote - before > from && text[quote - before - 1] === "\\") before++;
+    const own = before % (2 * (slashes + 1));
+    if (own === slashes) return { end: quote - slashes, next: quote + 1 };
+    if (own < slashes) return { end: quote - before, next: quote - before };
+    at = quote + 1;
+  }
+}
+
+/**
+ * Reads the JSON value at `at` and returns where it ends, giving each string and number in it (member
+ * names aside) to `found`. Text that stops being JSON ends it.
+ * @param {string} text
+ * @param {number} at
+ * @param {number} slashes
+ * @param {(start: number, end: number, quoted: boolean) => void} found
+ * @returns {number}
+ */
+function readJsonValue(text, at, slashes, found) {
+  const quote = `${"\\".repeat(slashes)}"`;
+  let depth = 0;
+  let i = at;
+  while (i < text.length) {
+    if (text[i] === "{" || text[i] === "[") {
+      depth++;
+      i++;
+    } else if (depth > 0 && (text[i] === "}" || text[i] === "]")) {
+      depth--;
+      i++;
+    } else if (depth > 0 && (text[i] === "," || text[i] === ":")) {
+      i++;
+    } else if (text.startsWith(quote, i)) {
+      const start = i + quote.length;
+      const { end, next } = stringEnd(text, start, slashes);
+      if (depth === 0 || text[afterSpace(text, next)] !== ":") found(start, end, true);
+      i = next;
+    } else {
+      JSON_NUMBER.lastIndex = i;
+      JSON_LITERAL.lastIndex = i;
+      if (JSON_NUMBER.test(text)) {
+        found(i, JSON_NUMBER.lastIndex, false);
+        i = JSON_NUMBER.lastIndex;
+      } else if (JSON_LITERAL.test(text)) i = JSON_LITERAL.lastIndex;
+      else return i;
+    }
+    if (depth === 0) return i;
+    i = afterSpace(text, i);
+  }
+  return i;
+}
+
+/**
+ * The header a `{"name": …, "value": …}` object holds, read from its first such member on, whichever
+ * comes first: its name and where its value starts.
+ * @param {string} text
+ * @param {number} at The start of the member's name.
+ * @returns {{ name: string, valueAt: number } | null}
+ */
+function namedHeader(text, at) {
+  /** @type {string | null} */
+  let name = null;
+  let valueAt = -1;
+  let i = at;
+  for (let n = 0; n < MAX_MEMBERS; n++) {
+    QUOTED_NAME_HERE.lastIndex = i;
+    const key = QUOTED_NAME_HERE.exec(text);
+    if (!key) break;
+    const colon = afterSpace(text, QUOTED_NAME_HERE.lastIndex);
+    if (text[colon] !== ":") break;
+    const start = afterSpace(text, colon + 1);
+    if (VALUE_MEMBER.test(key[2])) valueAt = start;
+    if (name !== null && valueAt !== -1) break;
+    SHORT_LIST.lastIndex = start;
+    if (text[start] === "{" || (text[start] === "[" && !SHORT_LIST.test(text))) break;
+    const end = readJsonValue(text, start, key[1].length, (from, to, quoted) => {
+      if (quoted && NAME_MEMBER.test(key[2])) name = text.slice(from, to);
+    });
+    if (name !== null && valueAt !== -1) break;
+    const comma = afterSpace(text, end);
+    if (text[comma] !== ",") break;
+    i = afterSpace(text, comma + 1);
+  }
+  return name !== null && valueAt !== -1 ? { name, valueAt } : null;
+}
+
+/**
+ * Every sensitive header value in the JSON that `text` holds, whole, cut short, or inside other text:
+ * `{"Name": value}`, `["Name", value]` and `{"name": "Name", "value": value}`, on one line or several,
+ * and as JSON inside a JSON string. Each is found from its own quoted name, so text that is not JSON
+ * around it can't hide it, and nothing is read more than a fixed number of times.
+ * @param {string} text
+ * @param {readonly string[]} [headerNames]
+ * @returns {HeaderValueSpan[]} In the text's order, none inside another.
+ */
+export function headerValuesInJson(text, headerNames = []) {
+  /** @type {HeaderValueSpan[]} */
+  const spans = [];
+  let headersEnd = 0;
+  QUOTED_NAME.lastIndex = 0;
+  for (let match = QUOTED_NAME.exec(text); match !== null; match = QUOTED_NAME.exec(text)) {
+    const at = match.index;
+    const slashes = match[1].length;
+    const name = match[2];
+    const after = QUOTED_NAME.lastIndex;
+    const inHeaders = at < headersEnd;
+    const next = afterSpace(text, after);
+    const isMember = text[next] === ":";
+    if (!isMember && (text[next] !== "," || !opensList(text, at))) continue;
+    const valueAt = afterSpace(text, next + 1);
+    const isList = text[valueAt] === "{" || text[valueAt] === "[";
+
+    /** @type {{ name: string, valueAt: number } | null} */
+    let header = null;
+    if (namesSecretHeader(name, headerNames, inHeaders)) header = { name, valueAt };
+    else if (isMember && isList && !inHeaders && HEADER_LIST_KEY.test(name)) {
+      headersEnd = readJsonValue(text, valueAt, slashes, () => {});
+    } else if (isMember && (NAME_MEMBER.test(name) || VALUE_MEMBER.test(name))) {
+      const named = namedHeader(text, at);
+      if (named !== null && namesSecretHeader(named.name, headerNames, inHeaders)) header = named;
+    }
+    if (header === null) continue;
+
+    const { name: found, valueAt: from } = header;
+    /** @type {HeaderValueSpan[]} */
+    const values = [];
+    const end = readJsonValue(text, from, slashes, (start, stop, quoted) => {
+      if (stop > start) values.push({ name: found, start, end: stop, slashes, quoted });
+    });
+    // A longer list, such as the names of allowed headers, is no pair.
+    if (!isMember && text[afterSpace(text, end)] === ",") continue;
+    spans.push(...values);
+    // A list is not searched again: its values are all here.
+    if (text[from] === "{" || text[from] === "[") QUOTED_NAME.lastIndex = Math.max(after, end);
+  }
+  let last = 0;
+  return spans.sort((a, b) => a.start - b.start).filter((span) => {
+    if (span.start < last) return false;
+    last = span.end;
+    return true;
+  });
+}
+
+/**
+ * What stands for a value the writer left out: `<token>`, `{{token}}`, `${TOKEN}`, `$TOKEN`, `YOUR_TOKEN`,
+ * `***`, `…`, or a pointer such as `env:TOKEN`.
+ */
+const PLACEHOLDER = [
+  "<[^<>\\n]{1,80}>",
+  "\\{\\{[^{}\\n]{1,80}\\}\\}",
+  "\\$\\{[^{}\\n]{1,80}\\}",
+  "\\$[A-Z_][A-Z0-9_]*(?![\\w])",
+  "\\$[A-Za-z_]{0,40}(?:[tT]oken|[sS]ecret|[pP]assword|[kK]ey|[jJ]wt|[sS]ession)(?![\\w])",
+  "\\{[A-Za-z_][\\w .-]{0,60}\\}",
+  "\\[[A-Za-z_][\\w .-]{0,60}\\]",
+  "%[A-Za-z_]\\w{0,60}%",
+  "(?<![\\w])(?:env|auth):[A-Z_][A-Z0-9_]*(?![\\w])",
+  "(?<![\\w])[A-Z]+(?:_[A-Z]+)+(?![\\w])",
+  "(?<![\\w])[yY]our[-_][A-Za-z_-]{1,40}(?![\\w])",
+  "(?<![\\w])[xX]{3,}(?![\\w])",
+  "\\*{3,}",
+  "\\.{3}",
+  "…",
+].join("|");
+const PLACEHOLDERS = new RegExp(PLACEHOLDER, "g");
+const URL_PASSWORD_PLACEHOLDER = new RegExp(`(:\\/\\/)[^\\s/:@]+:(?:${PLACEHOLDER})(?=@)`, "g");
+const URL_QUERY_PLACEHOLDER = new RegExp(`([?#&][^\\s=&#<>"'\`]{1,60}=)(?:${PLACEHOLDER})(?=[\\s&#"'\`<>()\\[\\].,;:!|*]|$)`, "g");
+
+/**
+ * `text` with each URL password and query value that is only a placeholder emptied, so a check for
+ * credentials in URLs passes an example such as `https://<user>:<password>@host`.
+ * @param {string} text
  * @returns {string}
  */
-function scrubHeaderLines(text, headers) {
-  if (!headers.length) return text;
-  const alt = headers.map(escapeRegex).join("|");
-  return text
-    .replace(new RegExp(`(["'])(${alt})\\1([ \\t]*:[ \\t]*)(["'])(?:\\\\.|(?!\\4)[^\\r\\n])*\\4`, "gi"), `$1$2$1$3$4${REDACTED}$4`)
-    .replace(new RegExp(`(^|[^\\w-])(${alt})([ \\t]*:[ \\t]*)(["'])(?:\\\\.|(?!\\4)[^\\r\\n])*\\4`, "gi"), `$1$2$3$4${REDACTED}$4`)
-    .replace(new RegExp(`(^|[^\\w-])(${alt})([ \\t]*:[ \\t]*)(?!["'])(?=\\S)[^\\r\\n]+`, "gi"), `$1$2$3${REDACTED}`);
+export const withoutUrlPlaceholders = (text) =>
+  text.replace(URL_PASSWORD_PLACEHOLDER, "$1<>").replace(URL_QUERY_PLACEHOLDER, "$1<>");
+
+/**
+ * `text` with each placeholder replaced by `by`.
+ * @param {string} text
+ * @param {string} by
+ * @returns {string}
+ */
+export const replacePlaceholders = (text, by) => text.replace(PLACEHOLDERS, () => by);
+
+/**
+ * Whether a header's value holds only placeholders: `<token>`, `Bearer <token>`, `sid=<id>`.
+ * @param {string} value
+ * @returns {boolean}
+ */
+const isOnlyPlaceholders = (value) => /^\s*(?:[A-Za-z][\w-]*(?:=|\s+))?\0[\s"'`.,;)\]}*]*$/.test(replacePlaceholders(value, "\0"));
+
+/**
+ * Redact HTTP header values: in the JSON `text` holds, in quoted key-value text, and in `Header: value` lines.
+ * @param {string} text
+ * @param {readonly string[]} headerNames
+ * @param {(value: string) => string} mask
+ * @returns {string}
+ */
+function scrubHeaderValues(text, headerNames, mask) {
+  let out = "";
+  let last = 0;
+  for (const { start, end, slashes, quoted } of text.includes('"') ? headerValuesInJson(text, headerNames) : []) {
+    const quote = quoted ? "" : `${"\\".repeat(slashes)}"`;
+    out += `${text.slice(last, start)}${quote}${mask(text.slice(start, end))}${quote}`;
+    last = end;
+  }
+  out += text.slice(last);
+
+  const alt = normalizedHeaderNames(headerNames).map(escapeRegex).join("|");
+  // A quoted value ends at its quote, or with the line when it was cut short.
+  const quoted = (/** @type {number} */ group) => `(["'])((?:\\\\.|(?!\\${group})[^\\\\\\r\\n])*)(?:\\${group}|\\\\?(?=[\\r\\n]|$))`;
+  return out
+    .replace(new RegExp(`(["'])(${alt})\\1([ \\t]*:[ \\t]*)${quoted(4)}`, "gi"), (_, q, name, colon, open, value) => `${q}${name}${q}${colon}${open}${mask(value)}${open}`)
+    .replace(new RegExp(`(^|[^\\w-])(${alt})([ \\t]*:[ \\t]*)${quoted(4)}`, "gi"), (_, before, name, colon, open, value) => `${before}${name}${colon}${open}${mask(value)}${open}`)
+    .replace(new RegExp(`(^|[^\\w-])(${alt})([ \\t]*:[ \\t]*)(?!["'])(?=\\S)([^\\r\\n]+)`, "gi"), (_, before, name, colon, value) => `${before}${name}${colon}${mask(value)}`);
+}
+
+/**
+ * `scrubText`, with how many credentials it masked. A placeholder where a header's value goes is masked
+ * as before but not counted.
+ * @param {unknown} text
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
+ * @returns {{ text: string, masked: number }}
+ */
+export function scrubTextCounted(text, knownSecrets = [], headerNames = []) {
+  let masked = 0;
+  let out = scrubHeaderValues(String(text), headerNames, (value) => {
+    if (value !== "" && !isOnlyPlaceholders(value)) masked++;
+    return REDACTED;
+  });
+  for (const variant of expandSecretVariants(knownSecrets)) {
+    const parts = out.split(variant);
+    masked += parts.length - 1;
+    out = parts.join(REDACTED);
+  }
+  const count = (/** @type {string} */ by) => () => {
+    masked++;
+    return by;
+  };
+  out = out.replace(PEM_BLOCK_PATTERN, count(REDACTED)).replace(URL_CREDS_SCRUB, count(`://${REDACTED}@`));
+  for (const { pattern } of SEVEN_PATTERN_FLOOR) {
+    out = out.replace(new RegExp(pattern.source, "g"), count(REDACTED));
+  }
+  const words = maskTypedWords(out, knownSecrets);
+  return { text: words.text, masked: masked + words.masked };
 }
 
 /**
@@ -172,46 +571,51 @@ function scrubHeaderLines(text, headers) {
  * @returns {string}
  */
 export function scrubText(text, knownSecrets = [], headerNames = []) {
-  let out = scrubHeaderLines(String(text), normalizedHeaderNames(headerNames));
-  for (const variant of expandSecretVariants(knownSecrets)) {
-    out = out.split(variant).join(REDACTED);
-  }
-  out = out.replace(PEM_BLOCK_PATTERN, REDACTED).replace(URL_CREDS_SCRUB, `$1${REDACTED}@`);
-  for (const { pattern } of SEVEN_PATTERN_FLOOR) {
-    out = out.replace(new RegExp(pattern.source, "g"), REDACTED);
-  }
-  return out;
+  return scrubTextCounted(text, knownSecrets, headerNames).text;
 }
 
 /**
- * Recursively scrub a parsed JSON value: strings and keys go through `scrubText`, and unconditional
- * auth headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, and configured
- * `headerNames`) have their values redacted regardless of length.
+ * Recursively scrub a parsed JSON value: strings and keys go through `scrubText`, and the value of a
+ * sensitive header (`namesSecretHeader`) is redacted whatever its length, as `{"Name": value}`,
+ * `["Name", value]` or `{"name": "Name", "value": value}`. A number is masked when a typed password is
+ * that number.
  * @param {unknown} value
  * @param {readonly KnownSecretInput[]} [knownSecrets]
  * @param {readonly string[]} [headerNames]
  * @returns {unknown}
  */
 export function scrubJsonValue(value, knownSecrets = [], headerNames = []) {
-  if (typeof value === "string") return scrubText(value, knownSecrets, headerNames);
-  if (Array.isArray(value)) return value.map((item) => scrubJsonValue(item, knownSecrets, headerNames));
-  if (value === null || typeof value !== "object") return value;
-  const authHeaders = new Set(normalizedHeaderNames(headerNames));
-  const rawName = /** @type {Record<string, unknown>} */ (value).name;
-  const namesAuthHeader = typeof rawName === "string" && authHeaders.has(rawName.toLowerCase());
-  /** @type {Record<string, unknown>} */
-  const out = {};
-  for (const [k, v] of Object.entries(value)) {
-    let key = scrubText(k, knownSecrets, headerNames);
-    for (let n = 2; Object.hasOwn(out, key); n++) key = `${REDACTED}-${n}`;
-    const isAuthValue = authHeaders.has(k.toLowerCase()) || (namesAuthHeader && k.toLowerCase() === "value");
-    if (isAuthValue && v !== null && typeof v !== "boolean") {
-      out[key] = Array.isArray(v) ? v.map((item) => (item === null || typeof item === "boolean" ? item : REDACTED)) : REDACTED;
-    } else {
-      out[key] = scrubJsonValue(v, knownSecrets, headerNames);
+  const typed = knownSecrets.flatMap((entry) => (typeof entry !== "string" && entry?.typed === true ? [entry.value] : []));
+  const hide = (/** @type {unknown} */ v) => {
+    if (v === null || typeof v === "boolean") return v;
+    return Array.isArray(v) ? v.map((item) => (item === null || typeof item === "boolean" ? item : REDACTED)) : REDACTED;
+  };
+  /**
+   * @param {unknown} v
+   * @param {boolean} inHeaders
+   * @returns {unknown}
+   */
+  const scrub = (v, inHeaders) => {
+    if (typeof v === "string") return scrubText(v, knownSecrets, headerNames);
+    if (typeof v === "number") return typed.includes(String(v)) ? REDACTED : v;
+    if (Array.isArray(v)) {
+      const isPair = v.length === 2 && typeof v[0] === "string" && namesSecretHeader(v[0], headerNames, inHeaders);
+      return isPair ? [scrub(v[0], inHeaders), hide(v[1])] : v.map((item) => scrub(item, inHeaders));
     }
-  }
-  return out;
+    if (v === null || typeof v !== "object") return v;
+    const entries = Object.entries(v);
+    const isNamed = entries.some(([k, x]) => NAME_MEMBER.test(k) && typeof x === "string" && namesSecretHeader(x, headerNames, inHeaders));
+    /** @type {Record<string, unknown>} */
+    const out = {};
+    for (const [k, x] of entries) {
+      let key = scrubText(k, knownSecrets, headerNames);
+      for (let n = 2; Object.hasOwn(out, key); n++) key = `${REDACTED}-${n}`;
+      const isValue = namesSecretHeader(k, headerNames, inHeaders) || (isNamed && VALUE_MEMBER.test(k));
+      out[key] = isValue ? hide(x) : scrub(x, inHeaders || HEADER_LIST_KEY.test(k));
+    }
+    return out;
+  };
+  return scrub(value, false);
 }
 
 // `text` with the query string and fragment cut from every http(s) URL in it, since either can carry
@@ -227,7 +631,9 @@ export const stripUrls = (text) => text.replace(URL_TAIL, "$1");
 
 // A URL of another scheme (`stripUrls` cuts http and https): committed Evidence refuses any with a
 // query or fragment, so it cuts those too.
-const OTHER_URL_TAIL = /([a-z][a-z0-9+.-]*:\/\/[^\s<>"'`?#]*)[?#][^\s<>"'`]*/gi;
+// It finds `://` first and looks back for the scheme: from the scheme on, one long unbroken word (a
+// dumped image) takes hours.
+const OTHER_URL_TAIL = /(:\/\/(?<=[a-z][a-z0-9+.-]*:\/\/)[^\s<>"'`?#]*)[?#][^\s<>"'`]*/gi;
 
 /**
  * Every URL's query and fragment cut, http(s) and other schemes alike: the shared first step of the
@@ -372,8 +778,8 @@ export function credentialMessage(line, found, entry, key) {
 
 /**
  * Replace overridden local origins and bare hosts with `<target:SLUG>` using longest-first
- * ordering and alphanumeric/dot/hyphen/colon boundary guards. Call after `scrubText` and
- * `stripUrlQueries`.
+ * ordering and alphanumeric/dot/hyphen/colon boundary guards; a dot or colon that only ends the
+ * host's sentence is no part of it. Call after `scrubText` and `stripUrlQueries`.
  * @param {string} text
  * @param {readonly OriginAlias[]} [aliases]
  * @returns {string}
@@ -390,7 +796,7 @@ export function aliasOrigins(text, aliases = []) {
   }
   if (tokenToReplacement.size === 0) return text;
   const tokens = [...tokenToReplacement.keys()].sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
-  const pattern = new RegExp(`(?<![A-Za-z0-9._-])(?:${tokens.map(escapeRegex).join("|")})(?![A-Za-z0-9.:_-])`, "g");
+  const pattern = new RegExp(`(?<![A-Za-z0-9._-])(?:${tokens.map(escapeRegex).join("|")})(?![A-Za-z0-9_-]|[.:][A-Za-z0-9])`, "g");
   return text.replace(pattern, (match) => tokenToReplacement.get(match) ?? match);
 }
 

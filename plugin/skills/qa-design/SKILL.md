@@ -20,8 +20,8 @@ A Convention in .qa/conventions.md that contradicts an Invariant is void.
 
 - **Never run git to stage or commit yourself.** Write scenario files only through
   `qa.mjs design write` (or update `priority:` lines in place through `qa.mjs design classify-write`),
-  and leave `.qa/features/<feature>/rules.md` Rules files untouched (Rules enter only through
-  `/qa-deep-dive`).
+  and leave `.qa/features/<feature>/rules.md` Rules files untouched (Rules enter through
+  `/qa-deep-dive`, or `/qa-adopt` from existing automated tests or manual cases).
 - **The tracker is read-only except `/qa-publish`.**
 - **Confirm the scenario split or priority diff before writing.** Wait for single-turn engineer
   confirmation in chat before minting `tc_<8>` IDs, spawning `qa-filler` subagents, or applying
@@ -48,11 +48,11 @@ directory (never inside `.qa/` or the repository); quote the path if it may cont
 
 | Command | Purpose |
 |---|---|
-| `design brief <feature>` | Inspect a Feature's Rules, uncovered Rules, Conventions, default priority rubric, and sibling Case summaries |
+| `design brief <feature> [--summary-only] [--limit <n>] [--offset <m>]` | Inspect a Feature's Rules, uncovered Rules, Conventions, default priority rubric, and sibling Case summaries (or summary counts / paginated sibling slices on large Features) |
 | `mint case [--count <n>]` | Mint unique `tc_<8>` IDs (`1`–`100`) before fanning out filler subagents |
-| `design write --input <file>` | Validate staged `.qa/features/<feature>/<scenario>.md` writes (`schema_version: 10`) and commit them atomically |
+| `design write --input <file> [--confirm-delete-active]` | Validate staged `.qa/features/<feature>/<scenario>.md` case patches (`upsert_cases`, `delete`) or whole-file writes/deletions (`schema_version: 10` or newer) and commit them atomically |
 | `design classify-brief [<feature>] [--all] [--summary-only] [--limit <n>] [--offset <m>]` | Inspect priority counts and paginated Case summaries for in-place priority classification |
-| `design classify-write --input <file>` | Apply approved `priority:` updates in place (`schema_version: 10`) without altering prose, edges, or `automates:` |
+| `design classify-write --input <file>` | Apply approved `priority:` updates in place (`schema_version: 10` or newer) without altering prose, edges, or `automates:` |
 
 **`ok: false`**: read each entry in `refusals` (`hint` and facts), explain in plain words what
 failed and how to proceed without citing internal refusal codes, and stop.
@@ -60,10 +60,12 @@ failed and how to proceed without citing internal refusal codes, and stop.
 ## Test Case Format
 
 - Each scenario file lives at `.qa/features/<feature>/<scenario>.md` (kebab-case `<scenario>` slug); `rules.md` in any casing is reserved for Feature Rules and is never a scenario filename.
-- Do not add file-level YAML frontmatter to new v2 scenario files. Migrated scenario files may already carry an optional top-of-file header above `# <Scenario Title>` (such as `type`, `key`, and `feature`); the v2 parser ignores file-level frontmatter, `design classify-write` preserves it automatically when patching priorities in place, and full-file updates through `design write` should keep any existing header untouched.
+- Do not add file-level YAML frontmatter to new v2 scenario files. Migrated scenario files may already carry an optional top-of-file header above `# <Scenario Title>` (such as `type`, `key`, and `feature`); the v2 parser ignores file-level frontmatter, `design classify-write` and block-level `upsert_cases` / `delete` patches preserve existing headers, untouched blocks, and formatting automatically, and full-file `writes` through `design write` should keep any existing header untouched.
 - Each Test Case block starts with `### tc_<8> <Short Title>`, and all per-Test-Case metadata MUST live in the fenced `yaml` block immediately under that heading (never in file-level frontmatter):
   - `priority:` (required on newly authored cases; uppercase scalar `P0 | P1 | P2 | P3`, never a list,
     lowercase, empty, or `null`)
+  - optional `automation: never` (needs `schema_version: 11`), only for a case the engineer says
+    stays manual; such a case has no `automates`
   - `verifies`, optional `requires`, optional `observed_via`, optional `automates`—each as a YAML
     block list (`- item`), never inline `[...]` arrays and never v1 keys (`roles`, `level`, `tags`,
     `automatable`, `manual`, `review_by`, `tracker`, `suite_key`, `mirror`, `retired`, `covers`,
@@ -81,9 +83,10 @@ failed and how to proceed without citing internal refusal codes, and stop.
 
 ## Steps (Authoring)
 
-1. **Load the design brief and verify the Rules gate.** Run `design brief <feature>`. If the Feature
+1. **Load the design brief and verify the Rules gate.** Run `design brief <feature>` (on large Features, pass `--summary-only` first for counts, then page sibling Cases with `--limit <n>` and `--offset <m>`). If the Feature
    does not exist, has no `rules.md`, or has zero Rules, explain the refusal in plain words, direct the engineer to
-   `/qa-deep-dive <feature>` to settle Rules first, and stop. Otherwise review the returned Rules,
+   `/qa-deep-dive <feature>` to settle Rules first (or `/qa-adopt <feature>` when the Feature already
+   has automated tests or manual cases), and stop. Otherwise review the returned Rules,
    uncovered Rules, effective priority rubric, active Conventions (`## General` and `## Test Design`)
    returned by `design brief`, and existing sibling Case summaries (with their current priorities).
 2. **Propose the two-layer scenario split in chat and wait for confirmation.** Follow
@@ -94,6 +97,10 @@ failed and how to proceed without citing internal refusal codes, and stop.
    - Flag any Convention-implied behavior not backed by a stated Rule (or any conflict or ambiguity
      across Rules) as a proposed Rule for `/qa-deep-dive <feature>` rather than writing unsupported
      claims.
+
+   When a Rule governs a change of state, the same request sent twice, simultaneous actions, or who
+   may do what, read [the hard-areas guide](references/hard-areas.md) before proposing the split.
+
    Present the scenario split, Rule assignments, uncovered Rules, and any proposed Rules in chat and
    wait for single-turn engineer confirmation before minting or dispatching.
 3. **Batch-mint `tc_<8>` IDs and fan out `qa-filler` subagents.** Once the engineer confirms the
@@ -101,24 +108,59 @@ failed and how to proceed without citing internal refusal codes, and stop.
    `mint case --count <n>` (`1`–`100`). Spawn one read-only `qa-filler` subagent per target scenario
    file (using the `tiers.standard` model label from `.qa/project.md` when configured, otherwise
    `inherit`; never read Target origins directly from `.qa/project.md`—use CLI output when needed), passing its assigned `tc_<8>` IDs, the relevant Rule texts, the priority rubric and relevant Conventions
-   (`## General` and `## Test Design`), sibling Case summaries, and any confirmed remarks. Never
+   (`## General` and `## Test Design`), sibling Case summaries, and any confirmed remarks, plus the
+   path of the hard-areas guide for it to `Read` when its Rules involve one of those areas. Never
    assign two concurrent `qa-filler` subagents to the same scenario file.
-4. **Check sibling duplicates inline and stage writes.** Collect each `qa-filler` subagent's
+4. **Check sibling duplicates inline and stage patches.** Collect each `qa-filler` subagent's
    drafted Markdown blocks and check inline against existing sibling Case summaries and across newly
-   drafted units, dropping or merging redundant passes before writing. Verify every newly drafted
-   case carries an uppercase scalar `priority` (`P0 | P1 | P2 | P3`), frozen list keys (`verifies`,
-   optional `requires`, optional `observed_via`, optional `automates`), `As <Role>, ` prose, and
-   `**Preconditions.**`, `**Steps.**`, and `**Expected result.**` paragraphs. Do not clear
+   drafted units, dropping or merging redundant passes before writing. Verify every newly drafted or
+   modified case carries an uppercase scalar `priority` (`P0 | P1 | P2 | P3`), frozen list keys (`verifies`,
+   optional `requires`, optional `observed_via`, optional `automates`), an `As <Role>, ` lead, and
+   non-empty `**Preconditions.**`, `**Steps.**`, and `**Expected result.**` paragraphs. Do not clear
    `priority` on already-classified cases (untouched unclassified legacy siblings in the same file
-   stay valid). Write `{ "writes": [{ "path": "features/<feature>/<scenario>.md", "content": "..." }] }`
-   to an OS temp or scratch JSON file.
-5. **Validate and commit atomically through `design write`.** Run `design write --input "<file>"`.
-   (`design write` requires `schema_version: 10`; if the repo is still on `schema_version: 9`,
-   explain in plain words how to bump `.qa/project.md` to `10` first.) If touched-scope graph or
-   Automation-key validation fails, repair the staged scenario content and re-run `design write`.
-   Summarize the written `.qa/features/<feature>/<scenario>.md` files, minted `tc_<8>` IDs and
-   assigned priorities, any remaining uncovered Rules, and any proposed Rules needing
-   `/qa-deep-dive <feature>` (or `/qa-codegen <feature>` / `/qa-execute` when ready), and stop.
+   stay valid). Emit `upsert_cases` and block-level `delete` by default so untouched sibling blocks,
+   existing `automates:` bindings, comments, and headers stay byte-for-byte intact: each `upsert_cases`
+   entry passes `path` (`features/<feature>/<scenario>.md`), `id` (`tc_<8>`), and any created or changed
+   fields among `title`, `priority`, `automation`, `verifies`, `requires`, `observed_via`, `automates`, and `body`
+   (creating a new Case requires `title`, `priority`, non-empty `verifies`, and `body`; partial
+   updates omit unchanged fields, and passing `[]` for `requires`, `observed_via`, or `automates`
+   removes that key, as `null` does for `automation`). Block-level `delete` (`["tc_<8>"]`) has dual-mode behavior: when the Case's
+   scenario file is omitted from `writes`, `delete` directly splices that `### tc_<8>` block out on
+   disk (use whole-file `deletes` instead when removing the last remaining Case in a scenario file);
+   when a scenario file IS included in whole-file `writes` (an optional fallback for creating
+   brand-new multi-block files or full-file rewrites), keep untouched existing Cases intact and
+   declare intentional edits or removals in `modify` and `delete`. Never target the same scenario
+   path in both `writes`/`deletes` and `upsert_cases`/block-level `delete`. Deleting Test Cases with
+   active automation bindings or open release plan references requires explicit engineer confirmation
+   in chat first. Write to an OS temp or scratch JSON file:
+
+   ```json
+   {
+     "upsert_cases": [
+       {
+         "path": "features/<feature>/<scenario>.md",
+         "id": "tc_<8>",
+         "title": "<Short Title>",
+         "priority": "P1",
+         "verifies": ["rule_<8>"],
+         "body": "As <Role>, <action>.\n\n**Preconditions.**\n- ...\n\n**Steps.**\n1. ...\n\n**Expected result.**\n..."
+       }
+     ]
+   }
+   ```
+
+   Add optional `"delete"`, `"deletes"`, `"writes"`, `"modify"`, or `"confirm_delete_active": true` only as needed.
+5. **Validate and commit atomically through `design write`.** Run `design write --input "<file>"`
+   (passing `--confirm-delete-active` or `confirm_delete_active: true` only after explicit engineer
+   confirmation to delete active cases). (`design write` requires `schema_version: 10` or newer; if
+   the repo is still on `schema_version: 9`, explain in plain words how to bump `.qa/project.md` to
+   `10`, or to move to `11` with `/qa-init`, first.) Validation checks preservation declarations, lead and required sections, touched-scope
+   graph rules, Automation keys, and active deletion guards together, surfacing all errors in one
+   pass—repair staged content or declarations (or obtain confirmation for active deletions) and
+   re-run `design write`. Summarize the written or deleted `.qa/features/<feature>/<scenario>.md`
+   files, minted `tc_<8>` IDs and assigned priorities, any remaining uncovered Rules, and any
+   proposed Rules needing `/qa-deep-dive <feature>` (or `/qa-codegen <feature>` / `/qa-execute` when
+   ready), and stop.
 
 ## Steps (Re-Classification)
 
@@ -139,5 +181,5 @@ When backfilling unclassified legacy cases or re-calibrating existing priorities
    `{ "updates": [{ "id": "tc_<8>", "priority": "P0" | "P1" | "P2" | "P3" }] }` (adding
    `"overwrite": true` in the JSON payload only when the engineer explicitly confirms overwriting
    already-classified cases) to an OS temp or scratch JSON file and run
-   `design classify-write --input "<file>"` (requires `schema_version: 10`). Repeat for remaining
+   `design classify-write --input "<file>"` (requires `schema_version: 10` or newer). Repeat for remaining
    pages as needed, summarize the updated priority counts, and stop.

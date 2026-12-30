@@ -3,12 +3,15 @@
 // diagnostics out. No I/O, and no project input, so a later per-file cache can wrap it. The block
 // grammar is Technical Plan §1 of docs/designs/v2-wave1-schema-index-impact.md.
 import { parseYaml } from "../dialect.mjs";
-import { normalizeText, splitFile } from "../markdown.mjs";
+import { normalizeText } from "../markdown.mjs";
+import { scanBlocks } from "./block-scan.mjs";
 import { CASE_KEYS, LINT_CODES, RULE_KEYS, V1_KEYS, fileKind, toPosix } from "./schema.mjs";
-import { CASE_ID, RULE_ID } from "./keys.mjs";
+import { RULE_ID } from "./keys.mjs";
+import { parseRepeatSection } from "./repeat-table.mjs";
 
 export { normalizeText };
 
+/** @import { ScannedBlock } from "./block-scan.mjs" */
 /** @import { CasePriority } from "./schema.mjs" */
 
 /**
@@ -19,7 +22,7 @@ export { normalizeText };
 
 /**
  * @typedef {{ id: string, kind: "rule", feature: string, path: string, line: number, title: string, statement: string, elaboration: string }} RuleNode
- * @typedef {{ id: string, kind: "case", feature: string, path: string, line: number, title: string, priority: CasePriority | null, automates: string[] }} CaseNode
+ * @typedef {{ id: string, kind: "case", feature: string, path: string, line: number, title: string, priority: CasePriority | null, automates: string[], automation?: "never", repeat?: unknown, text: string }} CaseNode
  * @typedef {RuleNode | CaseNode} GraphNode
  * @typedef {{ type: "dependency" | "verifies" | "requires" | "observed_via", from: string, to: string }} GraphEdge
  * @typedef {{ nodes: GraphNode[], edges: GraphEdge[], diagnostics: Diagnostic[], source?: { path: string, feature: string, kind: "rule" | "case" } }} Fragment
@@ -33,6 +36,18 @@ export { normalizeText };
  */
 export function canonicalText(text) {
   return normalizeText(text).normalize("NFC").replace(/\s+/g, " ").trim();
+}
+
+/**
+ * The statement paragraphs in a Rule's text: runs of lines separated by lines that hold only spaces
+ * or tabs, or nothing. A Rule has exactly one. The parser and the block-level writes both ask here,
+ * so a statement one accepts is never cut short or refused by the other.
+ * @param {string} normalized
+ * @returns {string[]}
+ */
+export function statementParagraphs(normalized) {
+  const text = normalized.trim();
+  return text === "" ? [] : text.split(/\n(?:[ \t]*\n)+/);
 }
 
 /**
@@ -50,8 +65,6 @@ export function diagnostic(code, path, line, ids = [], related = []) {
 
 const FENCE_OPEN = /^```yaml\s*$/;
 const FENCE_CLOSE = /^```\s*$/;
-const HEADING = /^### (.*)$/;
-const SECTION_BOUNDARY = /^#{1,2}(?:\s|$)/;
 const ELABORATION = /^#### Elaboration\s*$/;
 
 /**
@@ -68,49 +81,28 @@ export function parseFile(relPath, text) {
   const file = fileKind(path);
   if (!file) return out;
   out.source = { path, feature: file.feature, kind: file.kind };
-  const normalized = normalizeText(text);
-  const lines = normalized.split("\n");
-  const split = splitFile(normalized);
-  const fences = split.elements.filter((el) => el.kind === "fence");
-  const bodyFrom = split.frontmatter ? split.frontmatter.endLine : 0;
-  const isFenced = (/** @type {number} */ idx) => fences.some((f) => idx >= f.line - 1 && idx <= f.endLine - 1);
-  const starts = split.elements
-    .filter((el) => el.kind === "heading" && el.level === 3 && HEADING.test(lines[el.line - 1]))
-    .map((el) => el.line - 1);
-  /** @type {number[]} */
-  const stops = [];
-  if (!(lines[0] === "---" && split.frontmatter === null)) {
-    for (let i = bodyFrom; i < lines.length; i++) {
-      if (!isFenced(i) && SECTION_BOUNDARY.test(lines[i])) stops.push(i);
-    }
-  }
+  const { lines, blocks } = scanBlocks(text);
   /** @type {Set<string>} */
   const seen = new Set();
-  starts.forEach((start, n) => {
-    const nextStart = n + 1 < starts.length ? starts[n + 1] : lines.length;
-    const nextStop = stops.find((s) => s > start) ?? lines.length;
-    const end = Math.min(nextStart, nextStop);
-    parseBlock(lines, start, end, path, file, seen, out);
-  });
+  for (const block of blocks) {
+    parseBlock(lines, block, path, file, seen, out);
+  }
   return out;
 }
 
 /**
  * @param {string[]} lines
- * @param {number} start
- * @param {number} end
+ * @param {ScannedBlock} block
  * @param {string} path
  * @param {{ kind: "rule" | "case", feature: string }} file
  * @param {Set<string>} seen
  * @param {Fragment} out
  */
-function parseBlock(lines, start, end, path, file, seen, out) {
-  const line = start + 1;
-  const heading = (/** @type {RegExpMatchArray} */ (lines[start].match(HEADING)))[1].trim();
-  const id = heading.split(/\s+/)[0] ?? "";
-  const title = canonicalText(heading.slice(id.length));
-  const kind = id.startsWith("rule_") ? "rule" : id.startsWith("tc_") ? "case" : null;
-  if (!kind || !(kind === "rule" ? RULE_ID : CASE_ID).test(id)) {
+function parseBlock(lines, block, path, file, seen, out) {
+  const line = block.start + 1;
+  const { id, kind, isValidId } = block;
+  const title = canonicalText(block.title);
+  if (!kind || !isValidId) {
     out.diagnostics.push(diagnostic("id_malformed", path, line, id ? [id] : []));
     return;
   }
@@ -124,33 +116,39 @@ function parseBlock(lines, start, end, path, file, seen, out) {
   }
   seen.add(id);
 
-  const meta = readMetadata(lines, start + 1, end, path, id, kind, out);
+  const meta = readMetadata(lines, block.start + 1, block.end, path, id, kind, out);
   if (kind === "case") {
-    out.nodes.push({ id, kind, feature: file.feature, path, line, title, priority: meta.priority, automates: meta.automates });
+    const bodyLines = meta.bodyStart === null ? [] : lines.slice(meta.bodyStart, block.end);
+    const repeat = meta.bodyStart === null ? null : parseRepeatSection(bodyLines, meta.bodyStart, meta.edges.verifies ?? []);
+    out.nodes.push({
+      id,
+      kind,
+      feature: file.feature,
+      path,
+      line,
+      title,
+      priority: meta.priority,
+      automates: meta.automates,
+      ...(meta.automation === "never" && { automation: meta.automation }),
+      ...(repeat && { repeat }),
+      text: bodyLines.join("\n").trim(),
+    });
+    if (meta.automation === "never" && meta.automates.length > 0) out.diagnostics.push(diagnostic("case_automation_conflict", path, line, [id]));
     for (const [key, targets] of Object.entries(meta.edges)) {
       for (const to of targets) out.edges.push({ type: /** @type {GraphEdge["type"]} */ (key), from: id, to });
     }
     return;
   }
-  const body = meta.bodyStart === null ? [] : lines.slice(meta.bodyStart, end);
+  const body = meta.bodyStart === null ? [] : lines.slice(meta.bodyStart, block.end);
   const elaborationAt = body.findIndex((l) => ELABORATION.test(l));
   const statementLines = elaborationAt < 0 ? body : body.slice(0, elaborationAt);
-  const statement = canonicalText(firstParagraph(statementLines));
+  const paragraphs = statementParagraphs(statementLines.join("\n"));
+  const statement = canonicalText(paragraphs[0] ?? "");
   const elaboration = elaborationAt < 0 ? "" : canonicalText(body.slice(elaborationAt + 1).join("\n"));
   if (meta.bodyStart !== null && !statement) out.diagnostics.push(diagnostic("statement_missing", path, line, [id]));
+  if (paragraphs.length > 1) out.diagnostics.push(diagnostic("statement_multiple", path, line, [id]));
   out.nodes.push({ id, kind, feature: file.feature, path, line, title, statement, elaboration });
   for (const from of meta.edges.depends_on ?? []) out.edges.push({ type: "dependency", from, to: id });
-}
-
-/**
- * @param {string[]} lines
- * @returns {string}
- */
-function firstParagraph(lines) {
-  const from = lines.findIndex((l) => l.trim() !== "");
-  if (from < 0) return "";
-  const to = lines.findIndex((l, i) => i > from && l.trim() === "");
-  return lines.slice(from, to < 0 ? lines.length : to).join("\n");
 }
 
 /**
@@ -163,11 +161,11 @@ function firstParagraph(lines) {
  * @param {string} id
  * @param {"rule" | "case"} kind
  * @param {Fragment} out
- * @returns {{ edges: Record<string, string[]>, priority: CasePriority | null, automates: string[], bodyStart: number | null }}
+ * @returns {{ edges: Record<string, string[]>, priority: CasePriority | null, automation: "never" | null, automates: string[], bodyStart: number | null }}
  */
 function readMetadata(lines, from, end, path, id, kind, out) {
-  /** @type {{ edges: Record<string, string[]>, priority: CasePriority | null, automates: string[], bodyStart: number | null }} */
-  const result = { edges: {}, priority: null, automates: [], bodyStart: null };
+  /** @type {{ edges: Record<string, string[]>, priority: CasePriority | null, automation: "never" | null, automates: string[], bodyStart: number | null }} */
+  const result = { edges: {}, priority: null, automation: null, automates: [], bodyStart: null };
   let open = from;
   while (open < end && lines[open].trim() === "") open++;
   if (open >= end || !FENCE_OPEN.test(lines[open])) {
@@ -205,11 +203,12 @@ function readMetadata(lines, from, end, path, id, kind, out) {
     }
     if (spec.kind === "scalar") {
       if (typeof value !== "string" || !(spec.values ?? []).includes(value)) {
-        out.diagnostics.push(diagnostic("case_priority_invalid", path, at, [id]));
+        out.diagnostics.push(diagnostic(`case_${key}_invalid`, path, at, [id]));
         reported.add(key);
         continue;
       }
-      result.priority = /** @type {CasePriority} */ (value);
+      if (key === "priority") result.priority = /** @type {CasePriority} */ (value);
+      else result.automation = /** @type {"never"} */ (value);
       continue;
     }
     const raw = lines[at - 1] ?? "";

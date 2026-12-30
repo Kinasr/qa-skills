@@ -1,9 +1,11 @@
 // @ts-check
 // The built-in test runners, by `test_runner.tool`. Each adapter takes the same options and
 // returns `{parsed, selector}`, where `parsed` is one ordered-attempt list per instance. Adding a
-// tool is one entry here plus its module: `gradle` and `maven` join it without reshaping the
+// tool is one entry here plus its module: `gradle`, `maven` and `command` join it without reshaping the
 // seam execute, `codefix verify` and `codegen verify` share.
 import { resolveAuthHeaderEnv } from "../header-credential.mjs";
+import { runCommand } from "./command.mjs";
+import { timeoutProblem } from "./descriptors.mjs";
 import { runGradle } from "./gradle.mjs";
 import { runMaven } from "./maven.mjs";
 import { runPlaywright } from "./playwright.mjs";
@@ -23,6 +25,7 @@ import { runPlaywright } from "./playwright.mjs";
  *   env: Record<string, string | undefined>,
  *   retries: number,
  *   repeats?: number,
+ *   namesRows?: boolean,
  *   platform?: NodeJS.Platform,
  *   context?: PlatformContext,
  * }} RunnerOptions
@@ -40,6 +43,7 @@ export const RUNNERS = {
   playwright: { run: runPlaywright },
   gradle: { run: runGradle },
   maven: { run: runMaven },
+  command: { run: runCommand },
 };
 
 /**
@@ -66,6 +70,10 @@ export function runSelection(options) {
       parsed: { instances: {}, reason: "runner-error", diagnostics: [`No built-in test runner for \`${options.runner.tool}\``] },
       selector: displaySelector(options.selection),
     };
+  }
+  const problem = timeoutProblem(options.runner);
+  if (problem !== null) {
+    return { parsed: { instances: {}, reason: "runner-error", diagnostics: [problem] }, selector: displaySelector(options.selection) };
   }
   const auth = resolveAuthHeaderEnv(options.root, options.origin, options.env);
   if (auth.refusal) {

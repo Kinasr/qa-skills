@@ -4,8 +4,8 @@
 // or a `graph` command; only `impact` refuses on some of its codes (R1). Pure.
 import { byCodeUnit, byDiagnostic, findCycles, inbound, lookup } from "./graph.mjs";
 import { diagnostic } from "./parse.mjs";
-import { LINT_CODES, P0_INFLATION_MAX_COUNT, P0_INFLATION_MAX_RATIO, P0_INFLATION_MIN_SUITE, featureRulesPath } from "./schema.mjs";
-import { checkAutomationKeys } from "./schema-guard.mjs";
+import { LINT_CODES, P0_INFLATION_MAX_RATIO, P0_INFLATION_MIN_SUITE, effectiveP0MaxCount, featureRulesPath } from "./schema.mjs";
+import { checkAutomationKeys, checkCaseFields } from "./schema-guard.mjs";
 
 /** @import { Graph } from "./graph.mjs" */
 /** @import { Diagnostic } from "./parse.mjs" */
@@ -13,7 +13,8 @@ import { checkAutomationKeys } from "./schema-guard.mjs";
 
 /**
  * Every diagnostic for the graph, sorted: the graph's own (parser and `id_duplicate`), the
- * project's, `automation_key_malformed` (only when the pattern compiled), `ref_unresolved`,
+ * project's, `automation_key_malformed` (only when the pattern compiled), the versioned case
+ * fields and tables, `ref_unresolved`,
  * `depends_cycle` and `rule_uncovered`.
  * @param {Graph} g
  * @param {Project} project
@@ -24,11 +25,12 @@ export function lintGraph(g, project) {
     ...g.diagnostics,
     ...project.diagnostics,
     ...checkAutomationKeys(g.nodes, project),
+    ...checkCaseFields(g.nodes, project),
     ...unresolved(g),
     ...cycles(g),
     ...uncovered(g),
     ...missingFeatureRules(g),
-    ...checkP0Inflation(g),
+    ...checkP0Inflation(g, project),
   ];
   const seen = new Set();
   return diagnostics.sort(byDiagnostic).filter((d) => {
@@ -99,11 +101,12 @@ function missingFeatureRules(g) {
 
 /**
  * Emits a soft `p0_baseline_inflated` warning anchored on `project.md:1` when `P0` Test Cases
- * exceed the count threshold or exceed the ratio threshold in suites of at least `P0_INFLATION_MIN_SUITE`.
+ * exceed the effective count threshold or exceed the ratio threshold in suites of at least `P0_INFLATION_MIN_SUITE`.
  * @param {Graph} g
+ * @param {Project | { p0InflationMaxCount?: number | null } | null} [project]
  * @returns {Diagnostic[]}
  */
-export function checkP0Inflation(g) {
+export function checkP0Inflation(g, project = null) {
   /** @type {string[]} */
   const p0Ids = [];
   let totalCases = 0;
@@ -113,8 +116,9 @@ export function checkP0Inflation(g) {
     if (n.priority === "P0") p0Ids.push(n.id);
   }
   p0Ids.sort(byCodeUnit);
+  const maxCount = effectiveP0MaxCount(totalCases, project?.p0InflationMaxCount ?? null);
   if (
-    p0Ids.length > P0_INFLATION_MAX_COUNT ||
+    p0Ids.length > maxCount ||
     (totalCases >= P0_INFLATION_MIN_SUITE && p0Ids.length / totalCases > P0_INFLATION_MAX_RATIO)
   ) {
     return [diagnostic("p0_baseline_inflated", "project.md", 1, p0Ids)];

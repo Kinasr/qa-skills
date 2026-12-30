@@ -26,6 +26,7 @@ import { checkComplete, loadRefGraph } from "./impact.mjs";
 import { IMPACT_VERDICTS_PATH, parseImpactVerdicts } from "./impact-verdicts.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { normalizeText, parseFile } from "./parse.mjs";
+import { createParseCache } from "./parse-cache.mjs";
 import {
   aggregateRepoStaleness,
   collectPlanAuditFindings,
@@ -51,7 +52,7 @@ import {
   normalizePriorityFilter,
   validateProofPayload,
 } from "./plan-schema.mjs";
-import { extractRawCaseBlocks, verifyPlanProof } from "./proof-verify.mjs";
+import { MANUAL_PASS_PROBLEMS, extractRawCaseBlocks, verifyPlanProof } from "./proof-verify.mjs";
 import { fileKind, inGraph, toPosix } from "./schema.mjs";
 import { readProject } from "./schema-guard.mjs";
 import { makeScrubber, readProvenanceMeta } from "./show.mjs";
@@ -65,6 +66,7 @@ import {
   scrubSourceRepoRefusal,
 } from "./source-repo.mjs";
 import { renderArchivedPlanHtml, renderPlanHtml } from "./view-html.mjs";
+import { unknownProofRows } from "./row-results.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 export { PLAN_REFUSAL_CODES };
@@ -74,6 +76,7 @@ export { PLAN_REFUSAL_CODES };
 /** @import { Graph } from "./graph.mjs" */
 /** @import { ImpactVerdictEntry } from "./impact-verdicts.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { ParseCache } from "./parse-cache.mjs" */
 /** @import { BaseGraphStatus, CaseProofVerdict, PlanSynthesisWarning, RepoStalenessEntry, SynthesizedPlan, TaskStalenessEntry } from "./plan-engine.mjs" */
 /** @import { ArchivedPlanSections } from "./plan-parse.mjs" */
 /** @import { ArchivedPlanDoc, BaselineMode, Disposition, OpenPlanDoc, PlanRefusal, PriorityFilterValue, ProofPayload, RiskTier } from "./plan-schema.mjs" */
@@ -100,7 +103,7 @@ export { PLAN_REFUSAL_CODES };
  *   resolveCommit: (repoDir: string, ref: string) => string | null,
  *   resolveCommits: (dir: string, ids: readonly string[]) => { ok: boolean | null, resolved: Map<string, string | null> },
  *   resolveRef: (dir: string | undefined, ref: unknown) => string | null,
- *   readQaAtResult: (repo: { top: string, prefix: string } | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
+ *   readQaAtResult: (repo: { top: string, prefix: string } | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, blobShas?: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
  *   runGit: (dir: string, args: readonly string[]) => { status: number | null, stdout: string, stderr: string },
  *   runGitBuffer: (dir: string, args: readonly string[]) => { status: number | null, stdout: Buffer, stderr: Buffer },
  * }} PlanGitDeps
@@ -127,6 +130,7 @@ export { PLAN_REFUSAL_CODES };
  *   now: () => Date,
  *   scrub: PlanScrubDeps,
  *   snapshot: PlanSnapshotFn,
+ *   parseCache?: ParseCache | null,
  * }} PlanDeps
  */
 
@@ -254,7 +258,7 @@ function readStringValuesOption(ctx, name, action) {
  * @param {readonly string[]} rawEntries
  * @returns {{ ok: true, bySlug: Map<string, string> } | { ok: false, refusal: PlanRefusal }}
  */
-function parseSourceBaseOptions(rawEntries) {
+export function parseSourceBaseOptions(rawEntries) {
   /** @type {Map<string, string>} */
   const bySlug = new Map();
   for (const raw of rawEntries) {
@@ -316,7 +320,7 @@ function parseSourceBaseOptions(rawEntries) {
  * @param {string | null} sameRepoSlugValue
  * @returns {Set<string>}
  */
-function collectKnownAuditSlugs(resolvedRepos, audits, sameRepoSlugValue) {
+export function collectKnownAuditSlugs(resolvedRepos, audits, sameRepoSlugValue) {
   /** @type {Set<string>} */
   const slugs = new Set();
   for (const r of resolvedRepos) slugs.add(r.slug);
@@ -671,6 +675,144 @@ function requireGitHead(deps, root) {
 }
 
 /**
+ * Every source path that audits list in `code_touched`, by source repository.
+ * @param {readonly AuditDoc[]} audits
+ * @param {ReadonlySet<string>} knownSlugs
+ * @param {string | null} sameRepoSlugValue
+ * @returns {Map<string, Set<string>>}
+ */
+export function auditedPathsBySlug(audits, knownSlugs, sameRepoSlugValue) {
+  /** @type {Map<string, Set<string>>} */
+  const auditedBySlug = new Map();
+  for (const audit of audits) {
+    const { bySlug } = partitionAuditCodeTouched(audit.code_touched, knownSlugs, sameRepoSlugValue);
+    for (const [slug, entries] of bySlug) {
+      let set = auditedBySlug.get(slug);
+      if (!set) {
+        set = new Set();
+        auditedBySlug.set(slug, set);
+      }
+      for (const e of entries) set.add(e.barePath);
+    }
+  }
+  return auditedBySlug;
+}
+
+/**
+ * The files one resolved source repository changed since its merge base with `baseRef`: committed,
+ * uncommitted and untracked, without `.qa/`, sorted. A rename lists both its old and its new path.
+ * @param {{ git: Pick<PlanGitDeps, "resolveCommit" | "runGit" | "runGitBuffer"> }} deps
+ * @param {string} qaRoot
+ * @param {ResolvedSourceRepo} repo
+ * @param {string} baseRef
+ * @returns {{ ok: true, baseCommit: string, mergeBase: string, changed: string[] } | { ok: false, refusal: PlanRefusal }}
+ */
+export function diffSourceRepo(deps, qaRoot, repo, baseRef) {
+  const repoTop = /** @type {string} */ (repo.top);
+  const headCommit = /** @type {string} */ (repo.headSha);
+
+  const baseCommit = deps.git.resolveCommit(repoTop, baseRef);
+  if (!baseCommit) {
+    return {
+      ok: false,
+      refusal: {
+        code: "base_ref_unavailable",
+        slug: repo.slug,
+        ref: baseRef,
+        hint: `\`${baseRef}\` does not name a commit in source repository \`${repo.slug}\`. Check the ref name, or fetch it (\`git fetch origin <ref>\`). ${SHALLOW_HINT}`,
+      },
+    };
+  }
+
+  const mb = deps.git.runGit(repoTop, ["merge-base", baseCommit, headCommit]);
+  if (mb.status !== 0 || !mb.stdout.trim()) {
+    return {
+      ok: false,
+      refusal: {
+        code: "base_ref_unavailable",
+        slug: repo.slug,
+        ref: baseRef,
+        hint: `Cannot find merge-base between \`${baseRef}\` and \`HEAD\` in source repository \`${repo.slug}\` (unrelated histories or shallow clone). ${SHALLOW_HINT}`,
+      },
+    };
+  }
+  const mergeBase = mb.stdout.trim();
+
+  const isSharedWithQa = repo.same_repo || repo.shares_qa_git_common_dir;
+  if (isSharedWithQa && isQaAtRepoRoot(repoTop, qaRoot)) {
+    return { ok: true, baseCommit, mergeBase, changed: [] };
+  }
+
+  const excludeArgs = isSharedWithQa ? qaRepoExcludeArgs(repoTop, qaRoot) : ["--", "."];
+  const committedDiff = deps.git.runGitBuffer(repoTop, [
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    mergeBase,
+    headCommit,
+    ...excludeArgs,
+  ]);
+  if (committedDiff.status !== 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "base_ref_unavailable",
+        slug: repo.slug,
+        ref: baseRef,
+        hint: `Failed to diff \`${baseRef}\`..HEAD in \`${repo.slug}\`: ${committedDiff.stderr.toString("utf8").trim() || "git diff failed"}.`,
+      },
+    };
+  }
+
+  const worktreeDiff = deps.git.runGitBuffer(repoTop, [
+    "diff",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    headCommit,
+    ...excludeArgs,
+  ]);
+  if (worktreeDiff.status !== 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "base_ref_unavailable",
+        slug: repo.slug,
+        ref: baseRef,
+        hint: `Failed to diff HEAD..working-tree in \`${repo.slug}\`: ${worktreeDiff.stderr.toString("utf8").trim() || "git diff failed"}.`,
+      },
+    };
+  }
+
+  const untracked = deps.git.runGitBuffer(repoTop, [
+    "ls-files",
+    "--others",
+    "--exclude-standard",
+    "-z",
+    ...excludeArgs,
+  ]);
+  if (untracked.status !== 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "base_ref_unavailable",
+        slug: repo.slug,
+        ref: baseRef,
+        hint: `Failed to list untracked files in \`${repo.slug}\`: ${untracked.stderr.toString("utf8").trim() || "git ls-files failed"}.`,
+      },
+    };
+  }
+
+  const changed = new Set([
+    ...parseNullPaths(committedDiff.stdout),
+    ...parseNullPaths(worktreeDiff.stdout),
+    ...parseNullPaths(untracked.stdout),
+  ]);
+  return { ok: true, baseCommit, mergeBase, changed: [...changed].sort(byCodeUnit) };
+}
+
+/**
  * Collects unaudited source files across resolved SUT source repositories.
  * Diffs a resolved source repo ONLY when (a) `--source-base <slug>=<ref>` is passed for `<slug>`,
  * OR (b) `repo.same_repo === true` AND `effectiveBaseRef !== null`.
@@ -724,20 +866,7 @@ export function collectUnauditedSourceDiff(
     return { ok: true, unauditedFiles: [], warnings, checkedSlugs: [] };
   }
 
-  /** @type {Map<string, Set<string>>} */
-  const auditedBySlug = new Map();
-  for (const audit of audits) {
-    const { bySlug } = partitionAuditCodeTouched(audit.code_touched, knownSlugs, sameRepoSlugValue);
-    for (const [slug, entries] of bySlug) {
-      let set = auditedBySlug.get(slug);
-      if (!set) {
-        set = new Set();
-        auditedBySlug.set(slug, set);
-      }
-      for (const e of entries) set.add(e.barePath);
-    }
-  }
-
+  const auditedBySlug = auditedPathsBySlug(audits, knownSlugs, sameRepoSlugValue);
   const qualifyPaths = resolvedRepos.some((r) => !r.same_repo) || reposToCheck.length > 1;
   /** @type {Set<string>} */
   const unaudited = new Set();
@@ -745,111 +874,11 @@ export function collectUnauditedSourceDiff(
   const checkedSlugs = [];
 
   for (const { repo, baseRef } of reposToCheck) {
-    const repoTop = /** @type {string} */ (repo.top);
-    const headCommit = /** @type {string} */ (repo.headSha);
-
-    const baseCommit = deps.git.resolveCommit(repoTop, baseRef);
-    if (!baseCommit) {
-      return {
-        ok: false,
-        refusal: {
-          code: "base_ref_unavailable",
-          slug: repo.slug,
-          ref: baseRef,
-          hint: `\`${baseRef}\` does not name a commit in source repository \`${repo.slug}\`. Check the ref name, or fetch it (\`git fetch origin <ref>\`). ${SHALLOW_HINT}`,
-        },
-      };
-    }
-
-    const mb = deps.git.runGit(repoTop, ["merge-base", baseCommit, headCommit]);
-    if (mb.status !== 0 || !mb.stdout.trim()) {
-      return {
-        ok: false,
-        refusal: {
-          code: "base_ref_unavailable",
-          slug: repo.slug,
-          ref: baseRef,
-          hint: `Cannot find merge-base between \`${baseRef}\` and \`HEAD\` in source repository \`${repo.slug}\` (unrelated histories or shallow clone). ${SHALLOW_HINT}`,
-        },
-      };
-    }
-    const mergeBase = mb.stdout.trim();
+    const diff = diffSourceRepo(deps, qaRoot, repo, baseRef);
+    if (!diff.ok) return diff;
     checkedSlugs.push(repo.slug);
-
-    const isSharedWithQa = repo.same_repo || repo.shares_qa_git_common_dir;
-    if (isSharedWithQa && isQaAtRepoRoot(repoTop, qaRoot)) {
-      continue;
-    }
-
-    const excludeArgs = isSharedWithQa ? qaRepoExcludeArgs(repoTop, qaRoot) : ["--", "."];
-    const committedDiff = deps.git.runGitBuffer(repoTop, [
-      "diff",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      mergeBase,
-      headCommit,
-      ...excludeArgs,
-    ]);
-    if (committedDiff.status !== 0) {
-      return {
-        ok: false,
-        refusal: {
-          code: "base_ref_unavailable",
-          slug: repo.slug,
-          ref: baseRef,
-          hint: `Failed to diff \`${baseRef}\`..HEAD in \`${repo.slug}\`: ${committedDiff.stderr.toString("utf8").trim() || "git diff failed"}.`,
-        },
-      };
-    }
-
-    const worktreeDiff = deps.git.runGitBuffer(repoTop, [
-      "diff",
-      "--name-only",
-      "--no-renames",
-      "-z",
-      headCommit,
-      ...excludeArgs,
-    ]);
-    if (worktreeDiff.status !== 0) {
-      return {
-        ok: false,
-        refusal: {
-          code: "base_ref_unavailable",
-          slug: repo.slug,
-          ref: baseRef,
-          hint: `Failed to diff HEAD..working-tree in \`${repo.slug}\`: ${worktreeDiff.stderr.toString("utf8").trim() || "git diff failed"}.`,
-        },
-      };
-    }
-
-    const untracked = deps.git.runGitBuffer(repoTop, [
-      "ls-files",
-      "--others",
-      "--exclude-standard",
-      "-z",
-      ...excludeArgs,
-    ]);
-    if (untracked.status !== 0) {
-      return {
-        ok: false,
-        refusal: {
-          code: "base_ref_unavailable",
-          slug: repo.slug,
-          ref: baseRef,
-          hint: `Failed to list untracked files in \`${repo.slug}\`: ${untracked.stderr.toString("utf8").trim() || "git ls-files failed"}.`,
-        },
-      };
-    }
-
     const auditedPaths = auditedBySlug.get(repo.slug) ?? new Set();
-    /** @type {Set<string>} */
-    const changed = new Set([
-      ...parseNullPaths(committedDiff.stdout),
-      ...parseNullPaths(worktreeDiff.stdout),
-      ...parseNullPaths(untracked.stdout),
-    ]);
-    for (const p of changed) {
+    for (const p of diff.changed) {
       if (!auditedPaths.has(p)) {
         unaudited.add(qualifyPaths ? `${repo.slug}:${p}` : p);
       }
@@ -1220,9 +1249,10 @@ function extractWorkingRawCaseBlocks(deps, qaRoot) {
  * @param {V2Context} ctx
  * @param {{ top: string, prefix: string } | null} repo QA/automation git repository
  * @param {string | undefined} proofPath
+ * @param {ParseCache | null} [parseCache]
  * @returns {{ ok: true, context: ProofContextResult } | { ok: false, refusal: PlanRefusal }}
  */
-export function loadProofContext(deps, ctx, repo, proofPath) {
+export function loadProofContext(deps, ctx, repo, proofPath, parseCache = null) {
   if (proofPath === undefined) {
     return {
       ok: true,
@@ -1362,9 +1392,10 @@ export function loadProofContext(deps, ctx, repo, proofPath) {
     } else if (!scanRefFeatureFiles(readAt.files, readAt.symlinks ?? new Set(), { side: "proof", ref: resolvedCommit, commit: resolvedCommit }).ok) {
       pinReasons.add("proof_graph_incomplete");
     } else {
+      const cache = parseCache ?? deps.parseCache ?? null;
       const fragments = [...readAt.files]
         .filter(([relPath]) => inGraph(relPath))
-        .map(([relPath, text]) => parseFile(relPath, text));
+        .map(([relPath, text]) => (cache ? cache.parse(relPath, text, readAt.blobShas?.get(relPath)) : parseFile(relPath, text)));
       const candidateGraph = buildProofGraph(fragments);
       const incomplete = checkComplete("base", {
         graph: candidateGraph,
@@ -1761,15 +1792,16 @@ function validateGraphInclusions(deps, root, includeCases, includeFeatures) {
 
 // Base failures that only mean "this ref predates the current schema". Every other base failure
 // (a newer or malformed schema, a legacy layout, a mis-cased `Rules.md`, a symlink) fails closed.
-const PRE_CUTOVER_BASE_CAUSES = ["qa_missing", "schema_v1_unsupported", "schema_upgrade_required"];
+/** @type {readonly string[]} */
+export const PRE_CUTOVER_BASE_CAUSES = ["qa_missing", "schema_v1_unsupported", "schema_upgrade_required"];
 
 /**
  * Loads optional `.qa/impact/verdicts.json` safely with symlink and containment checks.
- * @param {PlanDeps} deps
+ * @param {{ fs: Pick<PlanFsDeps, "readFile" | "lstat"> }} deps
  * @param {string} qaRoot
  * @returns {{ ok: true, verdicts: ImpactVerdictEntry[] } | { ok: false, refusal: PlanRefusal }}
  */
-function loadPersistedImpactVerdicts(deps, qaRoot) {
+export function loadPersistedImpactVerdicts(deps, qaRoot) {
   const lstatFn = deps.fs.lstat ?? lstatSync;
   for (const seg of ["impact", IMPACT_VERDICTS_PATH]) {
     try {
@@ -1860,7 +1892,8 @@ function evaluateLivePlan(
   sourceBases = new Map(),
   { requireGit = false } = {},
 ) {
-  const working = loadWorkingGraph(ctx.root, deps.fs);
+  const runCache = deps.parseCache === undefined ? createParseCache() : deps.parseCache;
+  const working = loadWorkingGraph(ctx.root, deps.fs, { parseCache: runCache });
   if ("refusal" in working) return { ok: false, refusal: working.refusal };
   const incomplete = checkComplete("target", working);
   if (incomplete) return { ok: false, refusal: incomplete };
@@ -1967,6 +2000,7 @@ function evaluateLivePlan(
     const baseSide = loadRefGraph(qaRepo, effectiveBaseRef, "base", {
       resolveRef: deps.git.resolveRef,
       readQaAtResult: deps.git.readQaAtResult,
+      parseCache: runCache,
     });
     if ("refusal" in baseSide) {
       const cause = baseSide.refusal.cause;
@@ -2015,7 +2049,7 @@ function evaluateLivePlan(
     knownSlugs,
     sameRepoSlugValue,
   );
-  const proofRes = loadProofContext(deps, ctx, qaRepo, proofPath);
+  const proofRes = loadProofContext(deps, ctx, qaRepo, proofPath, runCache);
   if (!proofRes.ok) return proofRes;
   const proofCtx = proofRes.context;
 
@@ -2037,6 +2071,7 @@ function evaluateLivePlan(
       const headSide = loadRefGraph(qaRepo, qaHeadCommit, "base", {
         resolveRef: deps.git.resolveRef,
         readQaAtResult: deps.git.readQaAtResult,
+        parseCache: runCache,
       });
       if (!("refusal" in headSide) && checkComplete("base", headSide) === null) {
         verdictBaseGraph = headSide.graph;
@@ -2055,6 +2090,7 @@ function evaluateLivePlan(
       baseGraph,
       baseStatus,
       audits,
+      project: ctx.project,
       baselineMode: effectiveBaseline,
       includeCases: planDoc.include_cases,
       includeFeatures: planDoc.include_features,
@@ -2074,6 +2110,7 @@ function evaluateLivePlan(
       targetRawBlocks: proofCtx.targetRawBlocks ?? new Map(),
       audits,
       planCases: pre.cases,
+      version: ctx.project.version,
     });
   }
 
@@ -2082,6 +2119,7 @@ function evaluateLivePlan(
     baseGraph,
     baseStatus,
     audits,
+    project: ctx.project,
     baselineMode: effectiveBaseline,
     includeCases: planDoc.include_cases,
     includeFeatures: planDoc.include_features,
@@ -2115,6 +2153,17 @@ function evaluateLivePlan(
         ),
       });
     }
+  }
+  for (const [code, hint] of Object.entries(MANUAL_PASS_PROBLEMS)) {
+    const caseIds = synthesizedRaw.cases.filter((c) => c.proof_rejection_reasons.includes(code)).map((c) => c.id).sort(byCodeUnit);
+    if (caseIds.length > 0) extraWarnings.push({ code, case_ids: caseIds, hint });
+  }
+  const unknownRows = proofCtx.proof ? unknownProofRows(working.graph, ctx.project.version, proofCtx.proof) : [];
+  for (const { subject, names } of unknownRows) {
+    extraWarnings.push({
+      code: "proof_unknown_rows",
+      hint: scrub(`The proof names rows of ${subject} that its "Repeat for" table doesn't have, so they count for nothing: ${names.join(", ")}.`),
+    });
   }
   for (const w of resolvedSource.warnings) {
     extraWarnings.push({

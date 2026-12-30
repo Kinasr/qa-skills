@@ -8,7 +8,8 @@ import { authKeysNeeded } from "../auth-template.mjs";
 import { checkoutRoots, fileStanding } from "../credential-source.mjs";
 import { repositoryOf } from "../git.mjs";
 import { isContained } from "../paths.mjs";
-import { overlaySourceRepos, overlayTargets, parseLocalProject } from "./schema-guard.mjs";
+import { overlayLocalProject, parseLocalProject } from "./schema-guard.mjs";
+import { declaredPortAliases } from "./target-instance.mjs";
 
 /** @import { AccessSetResult } from "../access-read.mjs" */
 /** @import { OriginAlias } from "../credentials.mjs" */
@@ -98,7 +99,7 @@ export function gateAccessOverlay(root) {
 }
 
 /**
- * Loads and validates `.qa/project.local.md` (when present) and merges its `targets` on top of
+ * Loads and validates `.qa/project.local.md` (when present) and merges it on top of
  * `sharedProject`. Enforces symlink containment and Git standing (`skipOutsideRepo: true`).
  * @param {string | null} root
  * @param {Project | null} sharedProject
@@ -276,34 +277,24 @@ export function loadProjectOverlay(root, sharedProject) {
     };
   }
 
-  const mergedTargets = overlayTargets(sharedProject, parsed.targets);
-  if ("refusal" in mergedTargets) {
+  const merged = overlayLocalProject(sharedProject, parsed);
+  if ("refusal" in merged) {
     return {
       project: sharedProject,
       sharedProject,
-      overlay: { ...baseOverlay, project_local: true, project_local_refusal: mergedTargets.refusal },
-      refusal: mergedTargets.refusal,
-    };
-  }
-
-  const mergedRepos = overlaySourceRepos(mergedTargets.project, parsed.source_repos);
-  if ("refusal" in mergedRepos) {
-    return {
-      project: sharedProject,
-      sharedProject,
-      overlay: { ...baseOverlay, project_local: true, project_local_refusal: mergedRepos.refusal },
-      refusal: mergedRepos.refusal,
+      overlay: { ...baseOverlay, project_local: true, project_local_refusal: merged.refusal },
+      refusal: merged.refusal,
     };
   }
 
   return {
-    project: mergedRepos.project,
+    project: merged.project,
     sharedProject,
     overlay: {
       ...baseOverlay,
       project_local: true,
-      target_sources: mergedTargets.sources,
-      source_repo_sources: mergedRepos.sources,
+      target_sources: merged.targetSources,
+      source_repo_sources: merged.sourceRepoSources,
     },
     refusal: null,
   };
@@ -330,7 +321,7 @@ export function worktreeLocalNotice(root) {
 
 /**
  * Pure helper building origin/host alias descriptors for Targets whose in-use origin differs from
- * their shared origin.
+ * their shared origin, and for every port a Target declares, whichever instance a run used.
  * @param {Project | null | undefined} sharedProject
  * @param {Project | null | undefined} project
  * @returns {OriginAlias[]}
@@ -356,7 +347,8 @@ export function localOriginAliases(sharedProject, project) {
       // Ignore unparseable URLs.
     }
   }
-  return aliases;
+  const known = new Set(aliases.map((alias) => `${alias.slug} ${alias.origin}`));
+  return [...aliases, ...declaredPortAliases(project).filter((alias) => !known.has(`${alias.slug} ${alias.origin}`))];
 }
 
 /**

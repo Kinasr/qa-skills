@@ -6,6 +6,7 @@
 // into the readers of the working tree.
 import { posix } from "node:path";
 import { isMap } from "./dialect.mjs";
+import { parsePortRange } from "./port-range.mjs";
 
 /** @type {string} */
 export const ACCESS_TRAIN_KEY = "access";
@@ -78,6 +79,14 @@ export const credentialSource = (via) => via.startsWith("auth:") ? { name: via.s
 export const isHeaderOnly = (note) => note?.header_via !== undefined && note.via === undefined;
 
 /**
+ * Whether a note has a login that only a browser can use: a password or a saved login state, with no
+ * Header credential for a request sent without one.
+ * @param {AccessNote | null | undefined} note
+ * @returns {boolean}
+ */
+export const needsBrowserLogin = (note) => note != null && !isNoLogin(note) && note.header_via === undefined;
+
+/**
  * An Access note shape.
  * @typedef {{
  *   identifiers?: { user?: unknown, [key: string]: unknown } | unknown,
@@ -108,6 +117,50 @@ const MATCH_PREFIX = /^(tracker:\S*|url:https?:\/\/[^\s/]\S*)$/;
  * @returns {boolean}
  */
 export const isMatchPrefix = (m) => typeof m === "string" && MATCH_PREFIX.test(m);
+
+// The parts of a `url:` prefix around its port: `[1]` up to the colon, `[2]` the port, `[3]` the rest.
+const PORT_IN_PREFIX = /^(url:https?:\/\/(?:[^\s/?#@]*@)?(?:\[[^\]]*\]|[^\s/?#:[\]]+)):([^/?#]*)(.*)$/;
+
+/**
+ * Reads the port range a `match` prefix holds (`url:http://localhost:4200-4210/`) into one prefix
+ * for each port, so every reader matches plain prefixes; null for a prefix with no range.
+ * @param {unknown} m
+ * @returns {{ ok: true, prefixes: string[] } | { ok: false, reason: string } | null}
+ */
+export function expandPortRange(m) {
+  const found = typeof m === "string" ? PORT_IN_PREFIX.exec(m) : null;
+  if (!found || !found[2].includes("-")) return null;
+  const range = parsePortRange(found[2]);
+  if (!range.ok) return range;
+  const [, host, , rest] = found;
+  const schemePort = host.startsWith("url:https:") ? 443 : 80;
+  // An origin never spells out its scheme's own port, so neither may the prefix that covers it. It
+  // then ends with a slash, because a bare host covers every port on it.
+  return { ok: true, prefixes: range.ports.map((port) => (port === schemePort ? `${host}${rest || "/"}` : `${host}:${port}${rest}`)) };
+}
+
+/**
+ * A note's `match` with every port range read into plain prefixes, or the first range that is
+ * malformed.
+ * @param {unknown} match
+ * @returns {{ ok: true, match: unknown, ranged: boolean } | { ok: false, prefix: string, reason: string }}
+ */
+export function expandMatch(match) {
+  if (!Array.isArray(match)) return { ok: true, match, ranged: false };
+  /** @type {unknown[]} */
+  const out = [];
+  let ranged = false;
+  for (const m of match) {
+    const expanded = expandPortRange(m);
+    if (expanded === null) out.push(m);
+    else if (!expanded.ok) return { ok: false, prefix: String(m), reason: expanded.reason };
+    else {
+      out.push(...expanded.prefixes);
+      ranged = true;
+    }
+  }
+  return { ok: true, match: ranged ? out : match, ranged };
+}
 
 /**
  * A sign-in URL as `origin + path`, the form a route's login check compares: an absolute http(s)

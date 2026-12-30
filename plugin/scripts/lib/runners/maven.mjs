@@ -3,13 +3,15 @@
 // `-Dtest=<pkg>.<Class>#<method>` in its module with `-pl`, always ignore test failures so the
 // report survives, and ask Surefire for the configured reruns. It is one registry entry
 // (`runners/index.mjs`), using the same options and result shape as Playwright and Gradle.
-import { spawnSync } from "node:child_process";
 import { join } from "node:path";
 import { defaultBatchLauncher, spawnBatchWrapper } from "../platform.mjs";
+import { runnerTimeout } from "./descriptors.mjs";
 import {
-  copyFreshReport, jvmModule, jvmTarget, mavenSelector, movePriorReport,
-  readFreshReport, reportDirectory, runnerEnvironment, runnerOutput,
+  classReports, jvmModule, mavenSelector, movePriorReport, readFreshReports, reportDirectory,
+  runnerEnvironment,
 } from "./junit.mjs";
+import { RUNNER_MAX_BUFFER, blockStopped, runnerOutput, runnerStopped } from "./output.mjs";
+import { runProcess } from "./process.mjs";
 /** @import { PlatformContext } from "../platform.mjs" */
 /** @import { AutomationSelection, RunnerResult } from "../test-runner.mjs" */
 /** @import { TestRunner } from "./descriptors.mjs" */
@@ -24,6 +26,7 @@ import {
  *   origin: string,
  *   env: Record<string, string | undefined>,
  *   retries: number,
+ *   namesRows?: boolean,
  *   context?: PlatformContext,
  * }} RunOptions
  */
@@ -33,14 +36,13 @@ import {
  * @param {RunOptions} options
  * @returns {{ parsed: RunnerResult, selector: string }}
  */
-export function runMaven({ selection, runner, repo, dir, origin, env, retries, context }) {
+export function runMaven({ selection, runner, repo, dir, origin, env, retries, namesRows, context }) {
   const runnerDir = runner.dir ?? ".";
   const cwd = join(repo, runnerDir);
   const launcher = runner.launcher ?? [defaultBatchLauncher("maven", cwd, context)];
   const module = jvmModule(repo, runnerDir, selection.file, ["pom.xml"]);
   const selected = mavenSelector(selection);
-  // Surefire writes a nested class's testcases into its top-level class's report.
-  const report = join(reportDirectory(cwd, module, ["target", "surefire-reports"]), `TEST-${jvmTarget(selection).outer}.xml`);
+  const reports = classReports(reportDirectory(cwd, module, ["target", "surefire-reports"]), selection);
   const inherited = runnerEnvironment(env, origin, runner.target_env);
   // A bare `mvn` has no goal and exits 1, but an engineer may already name the phase.
   const phase = [...launcher.slice(1), ...(runner.args ?? [])].includes("test") ? [] : ["test"];
@@ -58,7 +60,7 @@ export function runMaven({ selection, runner, repo, dir, origin, env, retries, c
       `-Dsurefire.rerunFailingTestsCount=${retries}`,
       ...(runner.args ?? []),
     ],
-    options: { cwd, env: inherited, encoding: /** @type {const} */ ("utf8"), shell: false },
+    options: { cwd, env: inherited, encoding: /** @type {const} */ ("utf8"), maxBuffer: RUNNER_MAX_BUFFER, timeout: runnerTimeout(runner), shell: false },
     cwd,
     ...(runner.launcher ? { source: "test_runner.launcher" } : {}),
     tokens: [
@@ -75,24 +77,16 @@ export function runMaven({ selection, runner, repo, dir, origin, env, retries, c
   if (spawn.refusal) {
     return { parsed: { instances: {}, reason: "runner-error", diagnostics: [spawn.refusal.message] }, selector: `-Dtest=${selected}` };
   }
-  movePriorReport(report, join(dir, "prior", module === "." ? "" : module));
-  const child = spawnSync(spawn.file, spawn.args, spawn.options);
-  /** @type {RunnerResult} */
-  let parsed;
-  if (!copyFreshReport(report, join(dir, module === "." ? "" : module))) {
-    parsed = {
-      instances: {},
-      reason: "runner-error",
-      diagnostics: [`No fresh JUnit XML report for ${selection.id}: the prior report, if any, was moved aside.`, ...runnerOutput(child.stdout, child.stderr)],
-    };
-  } else {
-    parsed = readFreshReport(report, module);
-    parsed.diagnostics.push(...runnerOutput(child.stdout, child.stderr));
-  }
-  if (child.signal || child.error) {
-    parsed.reason = "runner-error";
-    if (child.error?.message) parsed.diagnostics.push(child.error.message);
-  }
+  for (const report of reports) movePriorReport(report, join(dir, "prior", module === "." ? "" : module));
+  const child = runProcess(spawn.file, spawn.args, spawn.options);
+  const parsed = readFreshReports(reports, join(dir, module === "." ? "" : module), module, namesRows, selection.titles.at(-1)) ?? {
+    instances: {},
+    reason: /** @type {const} */ ("runner-error"),
+    diagnostics: [`No fresh JUnit XML report for ${selection.id}: the prior report, if any, was moved aside.`],
+  };
+  parsed.diagnostics.push(...runnerOutput(child.stdout, child.stderr));
+  const stopped = runnerStopped(child);
+  if (stopped) blockStopped(parsed, stopped);
   if (!Object.keys(parsed.instances).length && !parsed.reason) parsed.reason = "no-result";
   return { parsed, selector: `-Dtest=${selected}` };
 }

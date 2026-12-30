@@ -140,6 +140,7 @@ export const PUBLISHED_LEDGER_SCHEMA_VERSION = 1;
  *   skipped: number,
  *   flaky: number,
  *   blocked: number,
+ *   incomplete: number,
  * }} ExecutionAutomationCounts
  */
 
@@ -155,6 +156,8 @@ export const PUBLISHED_LEDGER_SCHEMA_VERSION = 1;
  *   dirty: boolean,
  *   cases?: readonly { status: string }[] | Partial<ExecutionCaseCounts>,
  *   automations?: readonly { status: string }[] | Partial<ExecutionAutomationCounts>,
+ *   results?: readonly string[],
+ *   tested_build?: string,
  * }} ExecutionSummaryInput
  */
 
@@ -731,7 +734,7 @@ export function renderPublishedLedger(input) {
 
 /**
  * Computes a deterministic SHA-256 hex digest for an audit finding/question hashing only the fields
- * rendered in the outbound comment line (`id`, `prefix`, `priority`, `summary`, and sorted
+ * behind the outbound comment line (`id`, `prefix`, `priority`, `summary`, and sorted
  * `implicates` for non-question findings) and excluding volatile `status` and unrendered `body`.
  * @param {{
  *   id: string,
@@ -796,30 +799,40 @@ function resolveAuditItemPrefix(item) {
 }
 
 /**
- * Formats one question line (`- **Q-01** [P1] \`[open]\`: <summary>`).
+ * Labels a comment line's Finding Priority so it cannot be read as the ticket's or a Test Case's;
+ * empty when unprioritized. Item digests hash the `priority` field, not this text, so rewording it
+ * leaves recorded posts recognized.
+ * @param {AuditPublishItemInput["priority"]} priority
+ * @returns {string}
+ */
+function formatFindingPriority(priority) {
+  return priority ? ` (Finding Priority ${priority})` : "";
+}
+
+/**
+ * Formats one question line (`- **Q-01** (Finding Priority P1) \`[open]\`: <summary>`).
  * @param {AuditPublishItemInput} item
  * @returns {string}
  */
 function formatQuestionLine(item) {
-  const priorityTag = item.priority ? ` [${item.priority}]` : "";
   const summary = normalizeText(item.summary).trim();
-  return `- **${item.id}**${priorityTag} \`[${item.status}]\`: ${summary}`;
+  return `- **${item.id}**${formatFindingPriority(item.priority)} \`[${item.status}]\`: ${summary}`;
 }
 
 /**
- * Formats one finding line (`- **C-01** [P0] \`[open]\`: <summary> (Implicates: \`rule_aaaaaaaa\`)`).
+ * Formats one finding line
+ * (`- **C-01** (Finding Priority P0) \`[open]\`: <summary> (Implicates: \`rule_aaaaaaaa\`)`).
  * @param {AuditPublishItemInput} item
  * @returns {string}
  */
 function formatFindingLine(item) {
-  const priorityTag = item.priority ? ` [${item.priority}]` : "";
   const summary = normalizeText(item.summary).trim();
   const implicates = Array.isArray(item.implicates)
     ? [...new Set(item.implicates.map((s) => s.trim()).filter(Boolean))].sort(byCodeUnit)
     : [];
   const implicateSuffix =
     implicates.length > 0 ? ` (Implicates: ${implicates.map((t) => `\`${t}\``).join(", ")})` : "";
-  return `- **${item.id}**${priorityTag} \`[${item.status}]\`: ${summary}${implicateSuffix}`;
+  return `- **${item.id}**${formatFindingPriority(item.priority)} \`[${item.status}]\`: ${summary}${implicateSuffix}`;
 }
 
 /**
@@ -1051,15 +1064,20 @@ export function buildExecutionSummaryBatch({ run_id, exec_summary }) {
   const caseCounts = tallyExecutionStatuses(exec_summary.cases, CASE_EXECUTION_STATUSES);
   const autoCounts = tallyExecutionStatuses(exec_summary.automations, AUTOMATION_EXECUTION_STATUSES);
 
+  // On another Target instance the pinned commit is not the build that was tested, so it says whose it is.
+  const tested = exec_summary.tested_build === undefined ? null : normalizeText(exec_summary.tested_build).replace(/[\r\n]+/g, " ").trim();
+
   const lines = [
     `- Target: ${target}`,
     `- Mode: ${mode}`,
-    `- Commit: ${commitSha}`,
+    ...(tested === null ? [] : [`- Build: ${tested}`]),
+    `- ${tested === null ? "Commit" : "Commit of the tests"}: ${commitSha}`,
     `- Plan: ${planId ?? "none"}`,
     `- Task: ${taskId ?? "none"}`,
-    `- Tree Dirty: ${dirty ? "true" : "false"}`,
+    `- ${tested === null ? "Tree Dirty" : "Tree of the tests Dirty"}: ${dirty ? "true" : "false"}`,
     `- Cases: total=${caseCounts.total}, passed=${caseCounts.passed}, failed=${caseCounts.failed}, blocked=${caseCounts.blocked}, incomplete=${caseCounts.incomplete}, skipped=${caseCounts.skipped}`,
-    `- Automations: total=${autoCounts.total}, passed=${autoCounts.passed}, failed=${autoCounts.failed}, skipped=${autoCounts.skipped}, flaky=${autoCounts.flaky}, blocked=${autoCounts.blocked}`,
+    `- Automations: total=${autoCounts.total}, passed=${autoCounts.passed}, failed=${autoCounts.failed}, skipped=${autoCounts.skipped}, flaky=${autoCounts.flaky}, blocked=${autoCounts.blocked}${autoCounts.incomplete > 0 ? `, incomplete=${autoCounts.incomplete}` : ""}`,
+    ...(exec_summary.results ?? []).map((line) => `- Result: ${normalizeText(line).replace(/[\r\n]+/g, " ").trim()}`),
   ];
 
   const coreBody = [`[qa-skills] Verification summary: (${runId})`, "", ...lines].join("\n");

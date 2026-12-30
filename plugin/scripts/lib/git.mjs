@@ -189,6 +189,17 @@ export function inspectRepoWithFallback(dir, inspectFn, repoOfFn) {
   return repo ? { ok: true, repo } : { ok: false, reason: null };
 }
 
+/**
+ * The folder git keeps for the worktree `dir` is in, absolute: `.git`, or its own folder below the main
+ * checkout's `.git` for a linked worktree. Null outside a repository.
+ * @param {string} dir
+ * @returns {string | null}
+ */
+export function worktreeGitDir(dir) {
+  const r = runGit(dir, ["rev-parse", "--absolute-git-dir"]);
+  return r.status === 0 ? r.stdout.replace(/\r?\n$/, "") : null;
+}
+
 // Where `.qa/` sits in its repository: the top level and `.qa/`'s path prefix inside it (`.qa/`,
 // or `""` if it is the top level itself). Null when `root` is not inside a git repository.
 /**

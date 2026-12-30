@@ -106,7 +106,8 @@ include_features: []
   - `all` (default on `plan create`): includes every `priority: P0` Test Case in the repository;
     `unautomated_baseline_p0` counts unautomated `P0` cases.
   - `automated`: includes `priority: P0` Test Cases with non-empty `automates` only;
-    `unautomated_baseline_p0` counts excluded unautomated `P0` cases and emits a gap warning.
+    `unautomated_baseline_p0` counts excluded unautomated `P0` cases and emits a gap warning, which
+    names the ones marked `automation: never` and leaves automating them out of its advice.
   - `impacted`: includes `priority: P0` Test Cases whose Feature is touched directly by included
     tasks (`features_touched` or owning Feature of resolved `rules_touched`), excluding transitive
     `depends_on` hops, explicit includes, and unaudited Rule changes; `unautomated_baseline_p0`
@@ -135,7 +136,8 @@ include_features: []
   - `verified_skip`: valid passing `--proof`, zero collisions, and zero open regressions.
   - `automated_conditional`: non-empty `automates`, zero collisions, zero open regressions, and no
     valid `--proof`.
-  - `manual_required`: missing `automates`, collision, or open regression (always preserves
+  - `manual_required`: missing `automates` (every `automation: never` case), collision, or open
+    regression (always preserves
     `risk_tier`).
   - Static `priority` (`P0 | P1 | P2 | P3 | null`): durable Test Case criticality authored on each
     `### tc_<8>` YAML block (`null` / `"unclassified"` when unclassified). Release planning never
@@ -172,7 +174,11 @@ Pass `--proof <file>` (stored outside `.qa/`) to evaluate `verified_skip` eligib
     { "key": "auth.login.ok", "status": "passed" }
   ],
   "cases": [
-    { "id": "tc_1a2b3c4d", "status": "passed" }
+    {
+      "id": "tc_1a2b3c4d",
+      "status": "passed",
+      "case_digest": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+    }
   ]
 }
 ```
@@ -186,14 +192,20 @@ Pass `--proof <file>` (stored outside `.qa/`) to evaluate `verified_skip` eligib
      zero tracked non-`.qa/` diffs against `commit_sha`, and zero untracked non-`.qa/` files
      (excluding only the exact resolved `--proof` file path when it is untracked and repo-local).
   2. **Raw case block stability:** The raw `### tc_<8>` block and owning Feature at `commit_sha`
-     match the working tree byte-for-byte after line-ending normalization (ignoring `priority:`-only
-     edits).
+     match the working tree byte-for-byte after line-ending normalization (ignoring `priority:`- and
+     `automation:`-only edits).
   3. **Transitive `depends_on` Rule neighborhood stability:** Every `verifies`/`requires`/
      `observed_via` Rule and its transitive `depends_on` prerequisites are unchanged since
      `commit_sha`.
   4. **Pass qualification:** If `automates` is non-empty, every bound key must appear in
      `automations` as `passed` (and any `cases` entry must not be non-`passed`); if `automates` is
-     empty, `cases` must contain `{ "id": "<tc_8>", "status": "passed" }`.
+     empty, `cases` must contain `{ "id": "<tc_8>", "status": "passed" }` with a `case_digest` equal to
+     the digest of the case block at `commit_sha`. `execute proof` writes it, on each of the `rows` for a
+     "Repeat for" case, and each row of the table must match. A pass without it is rejected with
+     `case_digest_missing`, one of another text with `case_digest_differs`. `unnamed_mocks`, beside
+     `case_digest`, lists the endpoints its Tester mocked that neither the case nor the Conventions named:
+     any entry in it rejects the pass with `mock_not_named`. A rejected pass also leaves
+     standing the failed or blocked result it replaced (`replaced_status`).
   5. **Regression & sibling checks:** Zero self-failures, zero blocking audit regressions (including
      requiring `[resolved:defect]` findings to advance to `[resolved:defect-fixed]`), and zero
      `failed`/`blocked` sibling cases or sibling automations verifying any shared Rule.

@@ -175,7 +175,9 @@ export const AUDIT_REFUSAL_CODES = Object.freeze([
   "archive_immutable",
   "audit_pending_code_cannot_settle",
   "rules_drift_unreviewed",
+  "unsettled_rule_edit",
   "ambiguous_repo_path",
+  "concurrent_modification",
   ...SOURCE_REPO_REFUSAL_CODES,
 ]);
 

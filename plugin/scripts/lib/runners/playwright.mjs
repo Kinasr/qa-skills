@@ -16,16 +16,19 @@
 // `spec.file` are relative to `config.rootDir`, which is the config's top-level `testDir` when one
 // is set. A list selection therefore asks Playwright for its root first, and the parser reads the
 // root from the report it is given.
-import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
-import { defaultPlatformRunner, spawnNodeCli } from "../platform.mjs";
+import { spawnNodeCli } from "../platform.mjs";
 import { PLAYWRIGHT_RUNNER_LAUNCHER } from "../platform-runner.mjs";
+import { runnerTimeout } from "./descriptors.mjs";
+import { RUNNER_MAX_BUFFER, blockStopped, runnerOutput, runnerStopped } from "./output.mjs";
+import { runProcess } from "./process.mjs";
 /**
  * @import { AutomationAttempt, AutomationBlockedReason, AutomationSelection, RunnerResult } from "../test-runner.mjs"
  * @import { TestRunner } from "./descriptors.mjs"
- * @import { PlatformContext, PlatformRefusal, PlatformRunner } from "../platform.mjs"
+ * @import { PlatformContext, PlatformRefusal, PlatformRunnerOptions } from "../platform.mjs"
+ * @import { RunnerProcessResult } from "./process.mjs"
  */
 
 /**
@@ -85,6 +88,7 @@ import { PLAYWRIGHT_RUNNER_LAUNCHER } from "../platform-runner.mjs";
  *   env: Record<string, string | undefined>,
  *   retries: number,
  *   repeats?: number,
+ *   namesRows?: boolean,
  *   platform?: NodeJS.Platform,
  *   context?: PlatformContext,
  * }} RunOptions
@@ -130,13 +134,27 @@ const atLeast = (version, minor) => {
 };
 
 /**
+ * What runs a process of the project's Playwright.
+ * @typedef {(file: string, args: readonly string[], options: PlatformRunnerOptions & { timeout: number }) => RunnerProcessResult} ProcessRunner
+ */
+
+/**
+ * A probe that ran into the time limit, and why it was stopped. The run is not started then: it
+ * would hang the same way.
+ * @typedef {{ stopped: string }} ProbeStopped
+ */
+
+/** @param {PlatformContext} context @returns {ProcessRunner} */
+const runnerOf = (context) => context.run ?? runProcess;
+
+/**
  * Per-runner partitioned cache so `versions` / `roots` never share probe results across distinct
  * `context.run` seams, platforms, or environments while avoiding duplicate probes in one Run.
  * @template T
- * @returns {{ get: (runner: PlatformRunner, key: string) => T | undefined, set: (runner: PlatformRunner, key: string, value: T) => void }}
+ * @returns {{ get: (runner: ProcessRunner, key: string) => T | undefined, set: (runner: ProcessRunner, key: string, value: T) => void }}
  */
 function partitionedCache() {
-  /** @type {WeakMap<PlatformRunner, Map<string, T>>} */
+  /** @type {WeakMap<ProcessRunner, Map<string, T>>} */
   const byRunner = new WeakMap();
   return {
     get(runner, key) {
@@ -196,17 +214,19 @@ const selectorOf = (rendered, selection) => (rendered.kind === "grep" ? `@${sele
  * @param {Launch} launch
  * @param {string} cwd
  * @param {Record<string, string | undefined>} env
+ * @param {number} timeout
  * @param {NodeJS.Platform} platform
  * @param {PlatformContext} [context]
- * @returns {string}
+ * @returns {string | ProbeStopped}
  */
-function playwrightVersion(launch, cwd, env, platform, context = {}) {
-  const runner = context.run ?? defaultPlatformRunner;
+function playwrightVersion(launch, cwd, env, timeout, platform, context = {}) {
+  const runner = runnerOf(context);
   const effectivePlatform = context.platform ?? platform;
   const key = `${effectivePlatform}\0${envCacheKey(env)}\0${[launch.file, ...launch.args].join("\0")}\0${cwd}`;
   const known = versions.get(runner, key);
   if (known) return known;
-  const probe = runner(launch.file, [...launch.args, "--version"], { cwd, env, encoding: "utf8", shell: false });
+  const probe = runner(launch.file, [...launch.args, "--version"], { cwd, env, encoding: "utf8", maxBuffer: RUNNER_MAX_BUFFER, timeout, shell: false });
+  if (probe.timedOutAfter !== undefined) return { stopped: String(runnerStopped(probe)) };
   const version = probe.status === 0 ? /\b(\d+\.\d+\.\d+)\b/.exec(probe.stdout ?? "")?.[1] ?? "0.0.0" : "0.0.0";
   versions.set(runner, key, version);
   return version;
@@ -219,12 +239,13 @@ function playwrightVersion(launch, cwd, env, platform, context = {}) {
  * @param {string[]} args The runner's own extra arguments, so a `--config` override is honoured.
  * @param {string} cwd
  * @param {Record<string, string | undefined>} env
+ * @param {number} timeout
  * @param {NodeJS.Platform} platform
  * @param {PlatformContext} [context]
- * @returns {string | undefined} The root, or undefined when the probe cannot read one.
+ * @returns {string | undefined | ProbeStopped} The root, or undefined when the probe cannot read one.
  */
-function playwrightRoot(launch, args, cwd, env, platform, context = {}) {
-  const runner = context.run ?? defaultPlatformRunner;
+function playwrightRoot(launch, args, cwd, env, timeout, platform, context = {}) {
+  const runner = runnerOf(context);
   const effectivePlatform = context.platform ?? platform;
   const key = `${effectivePlatform}\0${envCacheKey(env)}\0${[launch.file, ...launch.args].join("\0")}\0${args.join("\0")}\0${cwd}`;
   const known = roots.get(runner, key);
@@ -235,8 +256,9 @@ function playwrightRoot(launch, args, cwd, env, platform, context = {}) {
     writeFileSync(list, `${ROOT_PROBE_LINE}\n`);
     const report = join(dir, "report.json");
     const probe = runner(launch.file, [...launch.args, ...args, "--list", "--test-list", list, "--reporter=json"], {
-      cwd, env: { ...env, PLAYWRIGHT_JSON_OUTPUT_FILE: report }, encoding: "utf8", shell: false,
+      cwd, env: { ...env, PLAYWRIGHT_JSON_OUTPUT_FILE: report }, encoding: "utf8", maxBuffer: RUNNER_MAX_BUFFER, timeout, shell: false,
     });
+    if (probe.timedOutAfter !== undefined) return { stopped: String(runnerStopped(probe)) };
     if (probe.error) return undefined;
     const root = /** @type {PwReport | undefined} */ (JSON.parse(readFileSync(report, "utf8")))?.config?.rootDir;
     if (typeof root === "string" && root.length) {
@@ -303,9 +325,10 @@ const noMatch = (errors) => errors.every((error) => /\bNo tests found\b/i.test(e
  * @param {AutomationSelection} selection
  * @param {string} cwd The working directory, the root only when the report names none.
  * @param {string} repo The repository the plan's `file` is relative to.
+ * @param {boolean} [namesRows] Whether to report each instance's test title, for a "Repeat for" table.
  * @returns {RunnerResult}
  */
-export function parseReport(report, selection, cwd, repo) {
+export function parseReport(report, selection, cwd, repo, namesRows = false) {
   /** @type {RunnerResult} */
   const parsed = { instances: {}, diagnostics: [] };
   if (!usable(report)) return { instances: {}, reason: "runner-error", diagnostics: ["The runner report is not a Playwright JSON report"] };
@@ -355,6 +378,8 @@ export function parseReport(report, selection, cwd, repo) {
           // An unstarted project of an interrupted run has no results: it never reported an attempt.
           if (!attempts.length) attempts.push({ result: "blocked", reason: "runner-error" });
           parsed.instances[id] = attempts;
+          // A tag written in the title is Playwright's decoration of the test's name.
+          if (namesRows) (parsed.names ??= {})[id] = [spec.title, spec.title.replace(/(?:\s+@\S+)+$/, "")];
         }
       }
       walk(suite.suites ?? []);
@@ -377,27 +402,29 @@ export function parseReport(report, selection, cwd, repo) {
  * @param {RunOptions} options
  * @returns {{ parsed: RunnerResult, selector: string }}
  */
-export function runPlaywright({ selection, runner, repo, dir, origin, env, retries, repeats, platform = process.platform, context = {} }) {
+export function runPlaywright({ selection, runner, repo, dir, origin, env, retries, repeats, namesRows, platform = process.platform, context = {} }) {
   const effectivePlatform = context.platform ?? platform;
   const cwd = join(repo, runner.dir ?? ".");
   const launcher = runner.launcher ?? PLAYWRIGHT_RUNNER_LAUNCHER;
   const baseEnv = context.env ? { ...env, ...context.env } : env;
   const launch = runnerLaunch(launcher, cwd, effectivePlatform, { ...context, env: baseEnv });
+  /** @param {string} why @returns {{ parsed: RunnerResult, selector: string }} */
+  const notStarted = (why) => ({
+    parsed: { instances: {}, reason: "runner-error", diagnostics: [why] },
+    selector: selectorOf(playwrightSelection(selection, "0.0.0", posixRelative(cwd, repo, selection.file)), selection),
+  });
   // A launcher the platform module refuses never starts a process: the Automation is Blocked
   // `runner-error` with the refusal as its diagnostic, as any other launcher problem is.
-  if ("refusal" in launch) {
-    const file = posixRelative(cwd, repo, selection.file);
-    return {
-      parsed: { instances: {}, reason: "runner-error", diagnostics: [launch.refusal.message] },
-      selector: selectorOf(playwrightSelection(selection, "0.0.0", file), selection),
-    };
-  }
+  if ("refusal" in launch) return notStarted(launch.refusal.message);
   const inherited = { ...baseEnv, ...Object.fromEntries(runner.target_env.map((name) => [name, origin])) };
-  const version = playwrightVersion(launch, cwd, inherited, effectivePlatform, context);
+  const timeout = runnerTimeout(runner);
+  const version = playwrightVersion(launch, cwd, inherited, timeout, effectivePlatform, context);
+  if (typeof version !== "string") return notStarted(version.stopped);
   const args = runner.args ?? [];
   // Only a `--test-list` line is rendered from Playwright's root; the location fallback stays
   // relative to the working directory, where Playwright matches it against absolute paths.
-  const probed = selectionsList(selection, version) ? playwrightRoot(launch, args, cwd, inherited, effectivePlatform, context) : undefined;
+  const probed = selectionsList(selection, version) ? playwrightRoot(launch, args, cwd, inherited, timeout, effectivePlatform, context) : undefined;
+  if (typeof probed === "object") return notStarted(probed.stopped);
   const rendered = playwrightSelection(selection, version, posixRelative(probed ?? cwd, repo, selection.file));
   /** @type {string[]} */
   let filter;
@@ -412,19 +439,20 @@ export function runPlaywright({ selection, runner, repo, dir, origin, env, retri
     ...launch.args, ...args, ...filter, reporter, "--output", join(dir, "artifacts"), `--retries=${retries}`, ...(repeats ? [`--repeat-each=${repeats}`, "--max-failures=1", "--workers=1"] : []),
   ];
   const reportPath = join(dir, "report.json");
-  const spawnOptions = { cwd, env: { ...inherited, PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath }, encoding: /** @type {const} */ ("utf8"), shell: false };
-  const child = context.run ? context.run(launch.file, argv, spawnOptions) : spawnSync(launch.file, argv, spawnOptions);
+  const spawnOptions = { cwd, env: { ...inherited, PLAYWRIGHT_JSON_OUTPUT_FILE: reportPath }, encoding: /** @type {const} */ ("utf8"), maxBuffer: RUNNER_MAX_BUFFER, timeout, shell: false };
+  const child = runnerOf(context)(launch.file, argv, spawnOptions);
   /** @type {RunnerResult} */
   let parsed;
   try {
-    parsed = parseReport(JSON.parse(readFileSync(reportPath, "utf8")), selection, cwd, repo);
+    parsed = parseReport(JSON.parse(readFileSync(reportPath, "utf8")), selection, cwd, repo, namesRows);
   } catch {
     parsed = { instances: {}, reason: "runner-error", diagnostics: ["Missing or unreadable runner report"] };
   }
   // A usable report survives exit 1 (test failures); a signal, a start error or an interruption blocks the run.
-  const signal = "signal" in child ? child.signal : undefined;
-  if (signal || child.error || child.status === 130) parsed.reason = "runner-error";
-  parsed.diagnostics.push(...[child.stdout ?? "", child.stderr ?? ""].map((text) => text.trim()).filter(Boolean));
+  const stopped = runnerStopped(child);
+  if (stopped) blockStopped(parsed, stopped);
+  else if (child.status === 130) parsed.reason = "runner-error";
+  parsed.diagnostics.push(...runnerOutput(child.stdout, child.stderr));
   // The record names the tag it ran. The end-bounded pattern is argv-only: the record keeps the
   // plain tag, and an ambiguous record selector would be worse than a narrower one.
   return { parsed, selector: selectorOf(rendered, selection) };

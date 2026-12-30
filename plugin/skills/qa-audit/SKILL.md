@@ -93,12 +93,24 @@ failed and how to proceed without citing internal refusal codes, and stop.
        settlement.
    - **Source status, warnings, and unconfigured setups:**
      - If `audit digest` reports an `unconfigured` `code_status` (no `source_repos` configured and no
-       `--source` or `external_diffs` given), tell the engineer that `.qa/` is decoupled from SUT code
-       by default and prompt them to run `/qa-init` to declare `source_repos` (and local paths in
-       `.qa/project.local.md`), or pass `--source <slug>=<path>`, `external_diffs`, or `--code-less`.
-       If the digest notes a prior single-repo audit without `source_repos`, explain that monorepo
-       setups must explicitly opt in with `same_repo: true` under `source_repos` in `.qa/project.md`
-       via `/qa-init`.
+       `--source` or `external_diffs` given), audit the specification only: rerun the same digest
+       with `--code-less`, and tell the engineer, then and in the step 6 summary, that this audit
+       covers the specification only, that code was not audited, and that `/qa-init` can add source
+       repositories.
+       Ask instead of rerunning when skipping code would hide a gap: the request mentions a code change,
+       pull request, diff, checkout, or git ref or range (including `--base`, `--head` or
+       `--committed-only`); the digest notes a prior single-repo audit without `source_repos`
+       (`legacy_same_repo_audit_detected`); or the existing audit expects or covers code
+       (`code_status` is `pending`, `partial` or `audited`, `tiers_audited` includes `code`, or a
+       `source_statuses` entry is other than `pending`). Tell the engineer that `.qa/` is decoupled
+       from SUT code by default and prompt them to run `/qa-init` to declare `source_repos` (and local
+       paths in `.qa/project.local.md`), or pass `--source <slug>=<path>`, `external_diffs`, or
+       `--code-less`. Offer `--code-less` only when nothing has audited code: no prior single-repo
+       notice, `code_status` neither `audited` nor `partial`, no `code` in `tiers_audited`, and every
+       `source_statuses` entry `pending`. When offering it for a `pending` audit, say that it marks
+       the work as non-code and lifts the pending-code gate. For a prior single-repo audit, explain
+       that monorepo setups must explicitly opt in with `same_repo: true` under `source_repos` in
+       `.qa/project.md` via `/qa-init`.
      - If a configured repository is unavailable locally, prompt the engineer to map its checkout in
        `.qa/project.local.md`, pass `--source <slug>=<path>`, or supply `external_diffs`. Surface any
        remote URL mismatch warnings returned by the digest.

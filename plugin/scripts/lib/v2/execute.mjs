@@ -1,7 +1,9 @@
 // @ts-check
 // Plan-driven execution `execute` mode engine for `qa.mjs` (Wave 4 PR 3):
-// implements `plan`, `next`, `record`, `ingest`, and `proof` using `plan.mjs` synthesis,
-// `role-resolve.mjs` 3-tier Role resolution, `../execute-state.mjs` per-Access-note locking,
+// implements `plan`, `run`, `next`, `record`, `release`, `status`, `ingest`, and `proof` using `plan.mjs` synthesis,
+// `role-resolve.mjs` Role resolution (one login per actor of a Case), `run-journal.mjs` for the
+// Run's whole state and its Access-note locks (a Case takes all its notes together). `plan` fixes what
+// will run and starts none of the project's processes; `run` runs the Automations (ADR-0095) with the
 // leaf `code-index.mjs` + `stack.mjs` + `runners/index.mjs` + `test-runner.mjs` automation
 // execution, scrubbed `W-xx [resolved:test-hint]` brief injection, write-once `.qa/executions/`
 // persistence via `writeQaV2`, and deterministic `proof-merge.mjs` proof export. Per ADR-0085,
@@ -23,32 +25,40 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
-import { cliLoginUser, isHeaderOnly, isNoLogin } from "../access-note.mjs";
+import { basename, dirname, join, resolve } from "node:path";
+import { cliLoginUser, isHeaderOnly, isNoLogin, needsBrowserLogin } from "../access-note.mjs";
 import { readAccessNotes, readAccessSet } from "../access-read.mjs";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
 import { aliasOrigins, scrubText, stripAnsi, stripUrlQueries } from "../credentials.mjs";
 import { isMap, parseYaml } from "../dialect.mjs";
-import { inFlight, launch, settle } from "../dispatch.mjs";
-import { isExecuteStateError, loadState, newRunState, saveState } from "../execute-state.mjs";
-import { closeBrowserSession, executionDir, loginUrlOf, readGuard, slugOf, withTrimmedSecrets, writeGuard } from "../execution-guard.mjs";
+import { REPORT_FILE, closeBrowserSession, closeGuard, executionDir, loginUrlOf, namedSessions, projectUploads, readGuard, sweepStaleRequestFiles, withExecutionLock, withTrimmedSecrets, writeGuard } from "../execution-guard.mjs";
+import { isLockBusyError } from "../file-lock.mjs";
 import { inspectRepository, inspectRepoWithFallback, repositoryOf, resolveCommit, runGitBuffer, scrubGitStderr } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
+import { searchKeys } from "../key-search.mjs";
 import { splitFile } from "../markdown.mjs";
 import { resolveRealPath, resolvesInside } from "../paths.mjs";
 import { MIN_PLAYWRIGHT_CLI, UPGRADE_PLAYWRIGHT_CLI, playwrightCliVersion } from "../playwright-version.mjs";
-import { newRunId, readRunFile, writeJsonAtomic } from "../run-dir.mjs";
-import { defaultRunnerConfig } from "../runners/descriptors.mjs";
+import { portOf } from "../port-range.mjs";
+import { newRunId } from "../run-dir.mjs";
+import { RUN_BUDGET_MINUTES, agentAssistedRunnerProblem, defaultRunnerConfig } from "../runners/descriptors.mjs";
+import { aloneInCheckout, isBuildInProgressError } from "../runners/build-lock.mjs";
 import { displaySelector, runSelection } from "../runners/index.mjs";
-import { resolveAdapter } from "../stack.mjs";
-import { automationResult } from "../test-runner.mjs";
+import { isAgentAssisted, resolveAdapter, testRunnerMatchesStack, unavailableText } from "../stack.mjs";
+import { automationResult, rowResults, selectionAt } from "../test-runner.mjs";
+import { TESTER_ALLOWED } from "../tester-command.mjs";
+import { unreadableTypedPassword } from "../typed-secret.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { loadActiveAuditDoc } from "./audit.mjs";
 import { parseAudit } from "./audit-parse.mjs";
 import { isAuditPath, isValidTaskId } from "./audit-schema.mjs";
+import { caseDigest } from "./case-digest.mjs";
 import { createConventionsScrubber, readConventionsTopics } from "./conventions.mjs";
+import { BRIEF_FILE, loginId, renderExecutionBrief } from "./execution-brief.mjs";
+import { runInstance, runNameProblem, scrubInstance, testedBuild } from "./execution-instance.mjs";
 import { parseExecution, renderExecution } from "./execution-parse.mjs";
-import { EXECUTION_MODES, EXECUTION_TEXT_MAX, isValidExecutionMode } from "./execution-schema.mjs";
+import { deriveResult } from "./execution-result.mjs";
+import { EXECUTION_MODES, isValidExecutionMode } from "./execution-schema.mjs";
 import { byCodeUnit, collectUpstreamRuleAncestors, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { writeTaskPlanTempFile } from "./html-snapshot.mjs";
@@ -65,25 +75,32 @@ import {
   normalizePriorityFilter,
   filterPlanCases,
 } from "./plan-schema.mjs";
-import { mergeExecutionProofs } from "./proof-merge.mjs";
+import { mergeExecutionProofs, newestResults } from "./proof-merge.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
+import { repeatTable } from "./repeat-table.mjs";
 import { filterNotesByOrigin, resolveCaseRole } from "./role-resolve.mjs";
+import { resultLines, worstStatus } from "./row-results.mjs";
+import { createRun, cutOffTooOften, finishAutomation, heldNotes, isFinished, isRunJournalError, isWorkedOn, markDirty, openRun, requeueExecution, settleExecution, startAutomation, takeExecution, workAlone } from "./run-journal.mjs";
 import { toPosix } from "./schema.mjs";
+import { DEFAULT_CONCURRENCY_CAP, validateExecutionSettings } from "./schema-guard.mjs";
+import { typedMask } from "./scrub.mjs";
+import { readTestedCheckouts } from "./source-repo.mjs";
+import { readPortOption, resolveTarget, samePortReminder } from "./target-instance.mjs";
 import { TASK_PLAN_DEPTHS, renderTaskPlanMarkdown, synthesizeTaskPlan } from "./task-plan.mjs";
-import { validateTesterReportContent } from "./tester.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ParsedAccessNote } from "../access-read.mjs" */
-/** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
+/** @import { ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput, OriginAlias } from "../credentials.mjs" */
-/** @import { ExecuteDispatchState } from "../execute-state.mjs" */
-/** @import { ExecutionGuard } from "../execution-guard.mjs" */
+/** @import { ExecutionGuard, ExecutionLogEntry, ExecutionSession } from "../execution-guard.mjs" */
 /** @import { PlatformContext } from "../platform.mjs" */
 /** @import { TestRunner } from "../runners/descriptors.mjs" */
 /** @import { AutomationSelection } from "../test-runner.mjs" */
 /** @import { AuditDoc } from "./audit-parse.mjs" */
 /** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc, ExecutionMode } from "./execution-schema.mjs" */
 /** @import { AutomationResult } from "../test-runner.mjs" */
+/** @import { ExecutionInstance } from "./execution-instance.mjs" */
+/** @import { TargetInstance } from "./target-instance.mjs" */
 /** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
 /** @import { WriteHtmlSnapshotResult } from "./html-snapshot.mjs" */
@@ -91,7 +108,9 @@ import { writeQaV2 } from "./write-qa.mjs";
 /** @import { CaseNode, RuleNode } from "./parse.mjs" */
 /** @import { PlanSynthesisWarning, PlanTestHint, UncoveredImpactItem } from "./plan-engine.mjs" */
 /** @import { Disposition, InclusionSource, PlanCaseRow, PriorityFilterValue, ProofPayload, RiskTier } from "./plan-schema.mjs" */
-/** @import { VerifiesRuleContext } from "./role-resolve.mjs" */
+/** @import { RepeatRow } from "./repeat-table.mjs" */
+/** @import { RoleActor, RoleResolution, VerifiesRuleContext } from "./role-resolve.mjs" */
+/** @import { ManualQueueItem, NotesOf, PinnedTest, RecordedCase, Run, RunLogin, RunPlan, RunResultStatus, RunRow, UnfinishedAutomation, Wait } from "./run-journal.mjs" */
 /** @import { CasePriority } from "./schema.mjs" */
 /** @import { ImpactContextEntry, SynthesizedTaskPlan, TaskPlanDepth } from "./task-plan.mjs" */
 
@@ -102,6 +121,7 @@ import { writeQaV2 } from "./write-qa.mjs";
 export const EXECUTE_REFUSAL_CODES = Object.freeze([
   "target_required",
   "target_unknown",
+  "target_port_undeclared",
   "target_origin_no_access_note",
   "project_local_key_forbidden",
   "project_local_target_unknown",
@@ -115,12 +135,27 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
   "role_unknown",
   "role_ambiguous",
   "run_dir_invalid",
+  "run_busy",
+  "run_in_progress",
+  "build_in_progress",
+  "run_commit_changed",
+  "case_text_unreadable",
+  "execution_not_in_flight",
+  "execution_busy",
+  "execution_acted",
+  "report_invalid",
   "execute_invalid_payload",
+  "password_unavailable",
   "playwright_unavailable",
   "not_a_git_repo",
   "unborn_head",
   "execution_dirty_tree",
   "proof_commit_mismatch",
+  "rerun_nothing",
+  "rerun_instance_mismatch",
+  "execution_other_instance",
+  "invalid_input",
+  "source_repo_unavailable",
   "proof_empty",
   "proof_out_in_qa",
   "proof_invalid",
@@ -205,70 +240,9 @@ export const EXECUTE_REFUSAL_CODES = Object.freeze([
  * }} ExecuteDeps
  */
 
-/**
- * One manual execution entry queued inside `<run-dir>/run.json`.
- * @typedef {{
- *   id: string,
- *   case_id: string,
- *   feature: string,
- *   path: string,
- *   title: string,
- *   priority: CasePriority | null,
- *   risk_tier: RiskTier | null,
- *   inclusion_sources: InclusionSource[] | null,
- *   target: string,
- *   origin: string,
- *   mode: "browser" | "api",
- *   role: string | null,
- *   note_key: string | null,
- *   note_in_shared?: boolean,
- *   resolution_tier: string,
- *   kind: "role" | "default_note" | "unauthenticated",
- *   cap: number,
- *   rule_features: string[],
- *   impact_context?: ImpactContextEntry[],
- *   status: "queued" | "in_flight" | "recorded",
- *   result_status?: "passed" | "failed" | "blocked" | "incomplete",
- *   recorded_cases?: Array<{ id: string, status: "passed" | "failed" | "blocked" | "incomplete", seen: string | null, actual: string | null }>,
- *   summary?: string | null,
- *   finished_at?: string,
- * }} ManualQueueItem
- */
-
-/**
- * Persisted `<run-dir>/run.json` run manifest owned by `execute`.
- * `commit_sha` pins the QA/automation repository HEAD (`.qa/` graph + test automation suite, ADR-0085).
- * @typedef {{
- *   version: 2,
- *   run_id: string,
- *   root: string,
- *   commit_sha: string,
- *   dirty: boolean,
- *   warnings: string[],
- *   target: { slug: string, origin: string },
- *   target_source?: "shared" | "local",
- *   local_override?: boolean,
- *   local_origin_aliases?: readonly OriginAlias[],
- *   allowed_origins: string[],
- *   mode: ExecutionMode,
- *   plan_id: string | null,
- *   task_id: string | null,
- *   task_plan_path?: string | null,
- *   uncovered_impacts?: UncoveredImpactItem[],
- *   created_at: string,
- *   playwright_cli: string | null,
- *   concurrency_cap: number,
- *   automated: Array<ExecutionAutomationEntry & { case_ids: string[], failure_kind?: "target_unreachable" | "test_failure" }>,
- *   manual_queue: ManualQueueItem[],
- *   follow_ups: string[],
- *   test_hints: PlanTestHint[],
- * }} ExecuteRunManifest
- */
-
-const DEFAULT_CONCURRENCY = 4;
 const DEFAULT_AUTOMATION_RETRIES = 2;
-const RUN_FILE = "run.json";
-const VALID_RECORD_STATUSES = new Set(["passed", "failed", "blocked", "incomplete"]);
+/** The `test_runner` settings a Run keeps. Anything else in the map is not a setting. */
+const RUNNER_SETTINGS = ["tool", "dir", "launcher", "task", "args", "command", "target_env", "timeout_minutes"];
 
 /** @type {ExecuteDeps} */
 export const EXECUTE_DEFAULT_DEPS = {
@@ -325,8 +299,22 @@ function isPlainObject(value) {
 }
 
 /**
- * Parses PR 3 `execute` and `concurrency_cap` slices from `.qa/project.md` raw text
- * without altering `schema-guard.mjs`.
+ * The front matter of `project.md`, or `null` when there is none to read.
+ * @param {string | null | undefined} projectRawText
+ * @returns {Record<string, unknown> | null}
+ */
+function projectFrontmatter(projectRawText) {
+  if (typeof projectRawText !== "string" || projectRawText.trim() === "") return null;
+  const doc = splitFile(normalizeText(projectRawText));
+  if (!doc.frontmatter) return null;
+  const parsed = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
+  return parsed.errors.length === 0 && isMap(parsed.data) ? parsed.data : null;
+}
+
+/**
+ * Parses PR 3 `execute` and `concurrency_cap` slices from `.qa/project.md` raw text.
+ * `execute plan` first refuses what `validateExecutionSettings` finds, so a default here only
+ * stands in for a setting left out.
  * @param {string | null | undefined} projectRawText
  * @returns {ExecuteProjectConfig}
  */
@@ -338,14 +326,10 @@ export function readExecuteProjectConfig(projectRawText) {
       target_modes: {},
       feature_targets: {},
     },
-    concurrency_cap: DEFAULT_CONCURRENCY,
+    concurrency_cap: DEFAULT_CONCURRENCY_CAP,
   };
-  if (typeof projectRawText !== "string" || projectRawText.trim() === "") return defaults;
-
-  const doc = splitFile(normalizeText(projectRawText));
-  if (!doc.frontmatter) return defaults;
-  const parsed = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
-  if (parsed.errors.length > 0 || !isMap(parsed.data)) return defaults;
+  const data = projectFrontmatter(projectRawText);
+  if (data === null) return defaults;
 
   /**
    * @param {unknown} src
@@ -359,7 +343,6 @@ export function readExecuteProjectConfig(projectRawText) {
     }
   };
 
-  const data = parsed.data;
   if (typeof data.default_target === "string" && data.default_target.trim() !== "") {
     defaults.execute.default_target = data.default_target.trim();
   }
@@ -403,12 +386,8 @@ function readRunnerProjectSlice(projectRawText) {
     annotation_map: {},
     automation_retries: DEFAULT_AUTOMATION_RETRIES,
   };
-  if (typeof projectRawText !== "string" || projectRawText.trim() === "") return empty;
-  const doc = splitFile(normalizeText(projectRawText));
-  if (!doc.frontmatter) return empty;
-  const parsed = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
-  if (parsed.errors.length > 0 || !isMap(parsed.data)) return empty;
-  const d = parsed.data;
+  const d = projectFrontmatter(projectRawText);
+  if (d === null) return empty;
 
   const stack = isMap(d.stack) && typeof d.stack.language === "string" && typeof d.stack.framework === "string"
     ? {
@@ -542,9 +521,35 @@ function isQaDirDirty(deps, repo) {
 }
 
 /**
+ * Reads one audit file, or says in a warning why it was skipped.
+ * @param {{ fs: Pick<ExecuteFsDeps, "readFile"> }} deps
+ * @param {string} qaRoot
+ * @param {string} relPath
+ * @param {{ label: "Sibling audit" | "Archived audit", allowArchived: boolean }} options
+ * @returns {{ doc: AuditDoc } | { warning: PlanSynthesisWarning }}
+ */
+function readAudit(deps, qaRoot, relPath, { label, allowArchived }) {
+  /** @param {string} cause @param {string} what */
+  const skipped = (cause, what) => ({
+    warning: { code: allowArchived ? "archived_audit_invalid" : "sibling_audit_invalid", path: relPath, cause, hint: `${label} \`.qa/${relPath}\` ${what} and was skipped.` },
+  });
+  /** @type {string} */
+  let text;
+  try {
+    text = deps.fs.readFile(join(qaRoot, relPath), "utf8");
+  } catch {
+    return skipped("read_failed", "could not be read");
+  }
+  const parsed = parseAudit(text, { allowArchived });
+  if (!parsed.ok) return skipped(parsed.refusal.code, `is malformed (${parsed.refusal.code})`);
+  if (parsed.doc.task_id !== basename(relPath, ".md")) return skipped("task_id_mismatch", "task_id does not match its filename");
+  return { doc: parsed.doc };
+}
+
+/**
  * Scans active `.qa/audits/*.md` files once (skipping `excludeTaskId` and subdirectories),
  * degrading malformed or unreadable sibling audits to `sibling_audit_invalid` warnings.
- * @param {ExecuteDeps} deps
+ * @param {{ fs: Pick<ExecuteFsDeps, "exists" | "readFile" | "readdir"> }} deps
  * @param {string} qaRoot
  * @param {string} excludeTaskId
  * @returns {{ audits: AuditDoc[], warnings: PlanSynthesisWarning[] }}
@@ -581,43 +586,54 @@ export function loadActiveAudits(deps, qaRoot, excludeTaskId) {
       continue;
     }
 
-    /** @type {string} */
-    let text;
-    try {
-      text = deps.fs.readFile(join(auditsDir, entry.name), "utf8");
-    } catch {
-      warnings.push({
-        code: "sibling_audit_invalid",
-        path: relPath,
-        cause: "read_failed",
-        hint: `Sibling audit \`.qa/${relPath}\` could not be read and was skipped.`,
-      });
-      continue;
-    }
-
-    const parsed = parseAudit(text);
-    const expectedTaskId = entry.name.slice(0, -".md".length);
-    if (!parsed.ok) {
-      warnings.push({
-        code: "sibling_audit_invalid",
-        path: relPath,
-        cause: parsed.refusal.code,
-        hint: `Sibling audit \`.qa/${relPath}\` is malformed (${parsed.refusal.code}) and was skipped.`,
-      });
-      continue;
-    }
-    if (parsed.doc.task_id !== expectedTaskId) {
-      warnings.push({
-        code: "sibling_audit_invalid",
-        path: relPath,
-        cause: "task_id_mismatch",
-        hint: `Sibling audit \`.qa/${relPath}\` task_id does not match its filename and was skipped.`,
-      });
-      continue;
-    }
-    audits.push(parsed.doc);
+    const read = readAudit(deps, qaRoot, relPath, { label: "Sibling audit", allowArchived: false });
+    if ("warning" in read) warnings.push(read.warning);
+    else audits.push(read.doc);
   }
 
+  return { audits, warnings };
+}
+
+/**
+ * Every archived audit at `.qa/audits/archive/<release-id>/<TASK-ID>.md`, in path order. One that
+ * cannot be read, a symbolic link included, becomes a warning naming it, and the rest are still
+ * returned.
+ * @param {{ fs: Pick<ExecuteFsDeps, "exists" | "readFile" | "readdir"> }} deps
+ * @param {string} qaRoot
+ * @returns {{ audits: AuditDoc[], warnings: PlanSynthesisWarning[] }}
+ */
+export function loadArchivedAudits(deps, qaRoot) {
+  /** @type {AuditDoc[]} */
+  const audits = [];
+  /** @type {PlanSynthesisWarning[]} */
+  const warnings = [];
+  /** @param {string} relDir */
+  const list = (relDir) => {
+    try {
+      return deps.fs.readdir(join(qaRoot, relDir), { withFileTypes: true }).sort((a, b) => byCodeUnit(a.name, b.name));
+    } catch {
+      warnings.push({ code: "archived_audit_invalid", path: relDir, cause: "read_failed", hint: `Archive folder \`.qa/${relDir}\` could not be read and was skipped.` });
+      return [];
+    }
+  };
+  /** @param {string} relPath */
+  const linked = (relPath) => {
+    warnings.push({ code: "archived_audit_invalid", path: relPath, cause: "symlink", hint: `Archived audit path \`.qa/${relPath}\` is a symbolic link and was skipped.` });
+  };
+  if (!deps.fs.exists(join(qaRoot, "audits/archive"))) return { audits, warnings };
+  for (const release of list("audits/archive")) {
+    if (release.isSymbolicLink?.()) linked(`audits/archive/${release.name}`);
+    if (!release.isDirectory()) continue;
+    for (const entry of list(`audits/archive/${release.name}`)) {
+      const name = entry.name.toLowerCase();
+      if (!name.endsWith(".md") || name === "plan.md") continue;
+      if (entry.isSymbolicLink?.()) linked(`audits/archive/${release.name}/${entry.name}`);
+      if (!entry.isFile()) continue;
+      const read = readAudit(deps, qaRoot, `audits/archive/${release.name}/${entry.name}`, { label: "Archived audit", allowArchived: true });
+      if ("warning" in read) warnings.push(read.warning);
+      else audits.push(read.doc);
+    }
+  }
   return { audits, warnings };
 }
 
@@ -871,141 +887,6 @@ function collectCaseRuleContext(graph, caseId) {
 }
 
 /**
- * Resolves the execution Target from `--target`, `execute.feature_targets`, `execute.default_target`,
- * or a single configured target in `project.md`.
- * @param {V2Context} ctx
- * @param {ExecuteProjectConfig} execConfig
- * @param {readonly string[]} scheduledFeatures
- * @param {string | undefined} explicitTarget
- * @returns {{ ok: true, slug: string, origin: string, allowedOrigins: string[], source: "shared" | "local" } | { ok: false, refusal: ExecuteRefusal }}
- */
-function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget) {
-  const targets = ctx.project.targets;
-  const targetNames = Object.keys(targets);
-  /** @type {(name: string) => { slug: string, origin: string, allowedOrigins: string[], source: "shared" | "local" }} */
-  const buildTarget = (name) => {
-    const origin = new URL(targets[name]).origin;
-    const allowedOrigins = [...new Set(Object.values(targets).map((u) => new URL(u).origin))].filter(
-      (o) => o !== origin,
-    );
-    const source = ctx.overlay?.target_sources?.[name] ?? "shared";
-    return { slug: name, origin, allowedOrigins, source };
-  };
-
-  if (explicitTarget !== undefined) {
-    if (!Object.hasOwn(targets, explicitTarget)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_unknown",
-          target: explicitTarget,
-          known_targets: targetNames,
-          hint: `Unknown target \`${explicitTarget}\`; configured targets: ${targetNames.length ? targetNames.join(", ") : "none"}.`,
-        },
-      };
-    }
-    return { ok: true, ...buildTarget(explicitTarget) };
-  }
-
-  const featureTargets = execConfig.execute.feature_targets;
-  const defaultTarget = execConfig.execute.default_target;
-  const uniqueFeatures = [...new Set(scheduledFeatures)];
-  /** @type {Set<string>} */
-  const mappedTargets = new Set();
-  let hasUnmappedMultiTarget = false;
-  for (const feat of uniqueFeatures) {
-    const mapped = featureTargets[feat];
-    if (mapped !== undefined) {
-      if (!Object.hasOwn(targets, mapped)) {
-        return {
-          ok: false,
-          refusal: {
-            code: "target_unknown",
-            target: mapped,
-            feature: feat,
-            known_targets: targetNames,
-            hint: `Feature target \`${mapped}\` for \`${feat}\` is not configured in \`.qa/project.md\`.`,
-          },
-        };
-      }
-      mappedTargets.add(mapped);
-    } else if (defaultTarget !== null) {
-      if (!Object.hasOwn(targets, defaultTarget)) {
-        return {
-          ok: false,
-          refusal: {
-            code: "target_unknown",
-            target: defaultTarget,
-            known_targets: targetNames,
-            hint: `Configured \`execute.default_target\` \`${defaultTarget}\` is not in \`targets\`.`,
-          },
-        };
-      }
-      mappedTargets.add(defaultTarget);
-    } else if (targetNames.length > 1) {
-      hasUnmappedMultiTarget = true;
-    }
-  }
-  if (mappedTargets.size > 1) {
-    const sortedTargets = [...mappedTargets].sort(byCodeUnit);
-    return {
-      ok: false,
-      refusal: {
-        code: "target_required",
-        targets: sortedTargets,
-        hint: `Scheduled features span multiple targets (${sortedTargets.join(", ")}); split runs with \`--target <name> --feature <slug>\`.`,
-      },
-    };
-  }
-  if (mappedTargets.size === 1) {
-    const [onlyMapped] = mappedTargets;
-    if (hasUnmappedMultiTarget) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_required",
-          targets: [onlyMapped],
-          known_targets: targetNames,
-          hint: `Scheduled features mix mapped target \`${onlyMapped}\` with unmapped features across multiple targets (${targetNames.join(", ")}); pass \`--target <name>\`.`,
-        },
-      };
-    }
-    return { ok: true, ...buildTarget(onlyMapped) };
-  }
-
-  if (execConfig.execute.default_target !== null) {
-    const def = execConfig.execute.default_target;
-    if (!Object.hasOwn(targets, def)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_unknown",
-          target: def,
-          known_targets: targetNames,
-          hint: `Configured \`execute.default_target\` \`${def}\` is not in \`targets\`.`,
-        },
-      };
-    }
-    return { ok: true, ...buildTarget(def) };
-  }
-
-  if (targetNames.length === 1) {
-    return { ok: true, ...buildTarget(targetNames[0]) };
-  }
-
-  return {
-    ok: false,
-    refusal: {
-      code: "target_required",
-      known_targets: targetNames,
-      hint: targetNames.length === 0
-        ? `No \`targets\` are configured in \`${ctx.overlay?.project_local ? ".qa/project.md` / `.qa/project.local.md" : ".qa/project.md"}\`; configure one with \`/qa-init\`.`
-        : `Multiple targets are configured (${targetNames.join(", ")}); pass \`--target <name>\`.`,
-    },
-  };
-}
-
-/**
  * Validates all configured `execute.feature_targets` against `ctx.project.targets`,
  * resolves the execution target, and partitions `scheduled` cases when `--target` is passed.
  * @template {{ node: CaseNode }} T
@@ -1013,21 +894,26 @@ function resolveExecuteTarget(ctx, execConfig, scheduledFeatures, explicitTarget
  * @param {ExecuteProjectConfig} execConfig
  * @param {readonly T[]} scheduled
  * @param {string | undefined} explicitTarget
+ * @param {number | undefined} port
  * @returns {{
  *   ok: true,
- *   target: { slug: string, origin: string, allowedOrigins: string[], source: "shared" | "local" },
+ *   target: TargetInstance,
  *   scheduled: T[],
  *   other_target_excluded: { count: number, targets: string[], case_ids: string[] } | null,
  * } | { ok: false, refusal: ExecuteRefusal }}
  */
-function partitionCasesByTarget(ctx, execConfig, scheduled, explicitTarget) {
-  const targetRes = resolveExecuteTarget(
-    ctx,
-    execConfig,
-    scheduled.map((s) => s.node.feature),
-    explicitTarget,
-  );
+function partitionCasesByTarget(ctx, execConfig, scheduled, explicitTarget, port) {
+  const targetRes = resolveTarget(ctx, {
+    ...(explicitTarget !== undefined && { target: explicitTarget }),
+    ...(port !== undefined && { port }),
+    features: scheduled.map((s) => s.node.feature),
+    featureTargets: execConfig.execute.feature_targets,
+    defaultTarget: execConfig.execute.default_target,
+    defaultTargetKey: "execute.default_target",
+    mixed: "refuse",
+  });
   if (!targetRes.ok) return targetRes;
+  const { target } = targetRes;
 
   const targets = ctx.project.targets;
   const targetNames = Object.keys(targets);
@@ -1062,13 +948,13 @@ function partitionCasesByTarget(ctx, execConfig, scheduled, explicitTarget) {
   if (explicitTarget === undefined) {
     return {
       ok: true,
-      target: targetRes,
+      target,
       scheduled: [...scheduled],
       other_target_excluded: null,
     };
   }
 
-  const slug = targetRes.slug;
+  const { slug } = target;
   const defaultTarget = execConfig.execute.default_target;
   const hasOtherMappedFeature = Object.keys(featureTargets).some((f) => featureTargets[f] !== slug);
   const multiTargetConfigured = targetNames.length > 1;
@@ -1112,17 +998,17 @@ function partitionCasesByTarget(ctx, execConfig, scheduled, explicitTarget) {
 
   return {
     ok: true,
-    target: targetRes,
+    target,
     scheduled: kept,
     other_target_excluded: otherTargetExcluded,
   };
 }
 
 /**
- * Checks whether a local Target's overridden origin lacks any covering Access note in use and,
- * if so, returns `target_origin_no_access_note` (refusing credential bridging across origins).
+ * Checks whether a Target at a local origin or on a declared port lacks any covering Access note in
+ * use and, if so, returns `target_origin_no_access_note` (refusing credential bridging across origins).
  * @param {{
- *   target: { slug: string, origin: string, source: "shared" | "local" },
+ *   target: TargetInstance,
  *   sharedOrigin: string | null,
  *   accessNotes: readonly ParsedAccessNote[],
  *   sharedAccessNotes: readonly ParsedAccessNote[],
@@ -1132,6 +1018,7 @@ function partitionCasesByTarget(ctx, execConfig, scheduled, explicitTarget) {
  *   optRole: string | undefined,
  *   optDefaultRole: string | undefined,
  *   optUnauthenticated: boolean,
+ *   row?: Readonly<Record<string, string>>,
  * }} input
  * @returns {ExecuteRefusal | null}
  */
@@ -1146,8 +1033,9 @@ function buildLocalNoAccessNoteRefusal({
   optRole,
   optDefaultRole,
   optUnauthenticated,
+  row,
 }) {
-  if (target.source !== "local") return null;
+  if (target.source !== "local" && !target.declared) return null;
   if (filterNotesByOrigin(accessNotes, target.origin).length > 0) return null;
 
   const sharedRes = sharedOrigin
@@ -1157,12 +1045,15 @@ function buildLocalNoAccessNoteRefusal({
         caseText: rawBlock,
         caseTitle,
         verifiesRules,
+        ...(row && { row }),
       })
     : null;
 
   if (optRole === undefined && optDefaultRole === undefined && sharedRes?.ok && sharedRes.resolution.tier === "case_unauthenticated") {
     return null;
   }
+  // The Roles a Case names come before any flag.
+  const led = sharedRes?.ok && sharedRes.resolution.tier === "case_actor_lead" ? sharedRes.resolution : null;
 
   const roleBound =
     optRole !== undefined ||
@@ -1174,10 +1065,13 @@ function buildLocalNoAccessNoteRefusal({
 
   if (optUnauthenticated && !roleBound) return null;
 
-  const sharedNote = sharedOrigin
+  const originFile = target.source === "local" ? ".qa/project.local.md" : ".qa/project.md";
+  const sharedNote = sharedOrigin && sharedOrigin !== target.origin
     ? ((sharedRes?.ok ? sharedRes.resolution.note : null) ?? filterNotesByOrigin(sharedAccessNotes, sharedOrigin)[0] ?? null)
     : null;
-  const skeletonRole = optRole ?? optDefaultRole ?? (sharedRes?.ok ? sharedRes.resolution.role : null);
+  const skeletonRole = led
+    ? (led.actors.find((actor) => actor.kind === "role")?.role ?? led.role)
+    : (optRole ?? optDefaultRole ?? (sharedRes?.ok ? sharedRes.resolution.role : null));
   const skeleton = [
     `### acc_${target.slug.replace(/_/g, "-")}-local: Local login for ${target.slug}`,
     "```yaml",
@@ -1192,10 +1086,10 @@ function buildLocalNoAccessNoteRefusal({
     code: "target_origin_no_access_note",
     target: target.slug,
     origin: target.origin,
-    origin_file: ".qa/project.local.md",
+    origin_file: originFile,
     ...(sharedNote && sharedOrigin ? { shared_note: sharedNote.key, shared_origin: sharedOrigin } : {}),
     hint: [
-      `Target \`${target.slug}\` resolves to \`${target.origin}\` (from \`.qa/project.local.md\`), and no Access note matches that origin.`,
+      `Target \`${target.slug}\` resolves to \`${target.origin}\` (from \`${originFile}\`), and no Access note matches that origin.`,
       ...(sharedNote && sharedOrigin
         ? [`Shared note \`${sharedNote.key}\` (for \`${sharedOrigin}\`) is not used because credentials are never carried across origins.`]
         : []),
@@ -1203,6 +1097,102 @@ function buildLocalNoAccessNoteRefusal({
       ...(!roleBound ? ["If this Case requires no login, re-run with `--unauthenticated`."] : []),
     ].join(" "),
   };
+}
+
+/**
+ * The logins a Case's actors need, as the Run keeps them.
+ * @param {readonly RoleActor[]} actors
+ * @param {ReadonlySet<string>} sharedNoteKeys
+ * @returns {RunLogin[]}
+ */
+function loginsOf(actors, sharedNoteKeys) {
+  return actors.map(({ role, kind, note }) => ({
+    role,
+    kind,
+    note_key: note?.key ?? null,
+    ...(note !== null && { note_in_shared: sharedNoteKeys.has(note.key) }),
+  }));
+}
+
+/**
+ * One login for each session, in the order first needed: the rows of a Case share them.
+ * @param {readonly RunLogin[]} logins
+ * @returns {RunLogin[]}
+ */
+function joinedLogins(logins) {
+  return [...new Map(logins.map((login) => [loginId(login), login])).values()];
+}
+
+/**
+ * Whether every actor logs in with a Header credential alone, so the Case needs no browser. A
+ * signed-out actor beside one may still have steps on a page.
+ * @param {readonly RoleActor[]} actors
+ * @returns {boolean}
+ */
+function headerOnlyActors(actors) {
+  return actors.length > 0 && actors.every(({ note }) => note !== null && isHeaderOnly(note));
+}
+
+/**
+ * The logins that API-only Cases can't use, because only a browser can sign in with them. The plan goes
+ * on: a Case says only in its prose that a step sends no credential, and such a step still works.
+ * @param {readonly ManualQueueItem[]} queue
+ * @param {readonly ParsedAccessNote[]} notes
+ * @returns {{ logins: { role: string | null, access: string, case_ids: string[] }[], hint: string } | null}
+ */
+function apiLoginsMissing(queue, notes) {
+  const browserOnly = new Set(notes.filter((note) => needsBrowserLogin(note)).map((note) => note.key));
+  /** @type {Map<string, { role: string | null, access: string, case_ids: string[] }>} */
+  const missing = new Map();
+  for (const item of queue) {
+    if (item.status !== "queued" || item.mode !== "api") continue;
+    for (const { role, note_key: access } of item.logins) {
+      if (access === null || !browserOnly.has(access)) continue;
+      const found = missing.get(access) ?? { role, access, case_ids: [] };
+      if (!found.case_ids.includes(item.case_id)) found.case_ids.push(item.case_id);
+      missing.set(access, found);
+    }
+  }
+  if (missing.size === 0) return null;
+  return {
+    logins: [...missing.values()],
+    hint: "These Access notes sign in only through a browser, and these Test Cases run without one. A step that needs the login will be blocked; a step that sends no credential still works. Add `header_via` to the note with `/qa-access`, or plan again with `--mode browser`.",
+  };
+}
+
+/**
+ * The name the Tester calls each login's session by: its Role. Without one it is `-` when the Case
+ * has one login, else `signed-out` or `default`.
+ * @param {readonly RunLogin[]} logins
+ * @returns {string[]}
+ */
+function sessionLabels(logins) {
+  return logins.map((login) => login.role ?? (logins.length === 1 ? "-" : login.kind === "unauthenticated" ? "signed-out" : "default"));
+}
+
+/**
+ * The Execution guard's sessions, one for each login.
+ * @param {readonly RunLogin[]} logins
+ * @param {{ run: string, item: ManualQueueItem, mode: ExecutionMode, notes: readonly ParsedAccessNote[] }} context
+ * @returns {ExecutionSession[]}
+ */
+function sessionsOf(logins, { run, item, mode, notes }) {
+  const labels = sessionLabels(logins);
+  const sessions = logins.map((login, i) => {
+    const note = login.note_key ? notes.find((n) => n.key === login.note_key) ?? null : null;
+    const loginUser = cliLoginUser(note);
+    const headerOnly = item.mode === "api" || (mode === "auto" && note !== null && isHeaderOnly(note));
+    return {
+      role: labels[i],
+      acc: login.note_key,
+      setup: false,
+      login_url: loginUrlOf({ identifiers: isMap(note?.identifiers) ? note.identifiers : undefined }, item.origin),
+      kind: /** @type {"browser" | "header-only"} */ (headerOnly ? "header-only" : "browser"),
+      ...(note?.header_via !== undefined && { header: true }),
+      ...(loginUser && { user: /** @type {string} */ (loginUser) }),
+    };
+  });
+  return namedSessions(run, item.id, sessions);
 }
 
 /**
@@ -1416,9 +1406,10 @@ async function runPlan(deps, positionals, ctx) {
   const planId = readOptionalStringOption(ctx, "plan", "plan");
   const taskId = readOptionalStringOption(ctx, "task", "plan");
   const rawDepth = readOptionalStringOption(ctx, "depth", "plan");
-  const sourceCount = [planId !== undefined, taskId !== undefined, positionals.length > 0].filter(Boolean).length;
+  const rerunPaths = readValuesOption(ctx, "rerun", "plan");
+  const sourceCount = [planId !== undefined, taskId !== undefined, rerunPaths.length > 0, positionals.length > 0].filter(Boolean).length;
   if (sourceCount > 1) {
-    throw usageError("Pass at most one of `--plan <release-id>`, `--task <task-id>`, or `<scope...>`, not multiple.", {
+    throw usageError("Pass at most one of `--plan <release-id>`, `--task <task-id>`, `--rerun <path>`, or `<scope...>`, not multiple.", {
       mode: "execute",
       action: "plan",
     });
@@ -1503,7 +1494,22 @@ async function runPlan(deps, positionals, ctx) {
   }
 
   const featureFilters = readValuesOption(ctx, "feature", "plan");
-  const explicitTarget = readOptionalStringOption(ctx, "target", "plan");
+  if (rerunPaths.length > 0 && (priorityFilters.length > 0 || featureFilters.length > 0)) {
+    throw usageError("`--rerun` takes its Test Cases from the records, so `--priority` and `--feature` don't apply.", {
+      mode: "execute",
+      action: "plan",
+      option: priorityFilters.length > 0 ? "priority" : "feature",
+    });
+  }
+  const requestedTarget = readOptionalStringOption(ctx, "target", "plan");
+  const requestedPort = readPortOption(ctx.options.port, { mode: "execute", action: "plan" });
+  const rawSources = readValuesOption(ctx, "source", "plan");
+  const runName = readOptionalStringOption(ctx, "run-name", "plan") ?? null;
+  if (rawSources.length > 0 && runName !== null) {
+    throw usageError("`--run-name` is for a run whose branch isn't known, so it can't be combined with `--source`.", { mode: "execute", action: "plan", option: "run-name" });
+  }
+  const nameProblem = runName === null ? null : runNameProblem(runName);
+  if (nameProblem !== null) throw usageError(nameProblem, { mode: "execute", action: "plan", option: "run-name" });
   const rawMode = readOptionalStringOption(ctx, "mode", "plan") ?? "auto";
   if (!isValidExecutionMode(rawMode)) {
     throw usageError(`Invalid \`--mode\` value \`${rawMode}\`; expected one of ${EXECUTION_MODES.join(", ")}.`, {
@@ -1530,7 +1536,7 @@ async function runPlan(deps, positionals, ctx) {
   const incomplete = checkComplete("target", working);
   if (incomplete) return refuse("plan", incomplete);
 
-  // Pin `ExecutionDoc.commit_sha` / `ExecuteRunManifest.commit_sha` to the QA/automation repository HEAD (ADR-0085).
+  // Pin `ExecutionDoc.commit_sha` / `Run.commit_sha` to the QA/automation repository HEAD (ADR-0085).
   const inspectedRepo = inspectRepoWithFallback(ctx.root, deps.git.inspectRepository, deps.git.repositoryOf);
   const repo = inspectedRepo.ok ? inspectedRepo.repo : null;
   const repoGitError = !inspectedRepo.ok && inspectedRepo.reason ? scrubGitStderr(inspectedRepo.reason) : null;
@@ -1560,6 +1566,8 @@ async function runPlan(deps, positionals, ctx) {
   } catch {
     projectRawText = "";
   }
+  const invalidSetting = validateExecutionSettings(projectFrontmatter(projectRawText) ?? {});
+  if (invalidSetting !== null) return refuse("plan", invalidSetting);
   const execConfig = readExecuteProjectConfig(projectRawText);
   const runnerConfig = readRunnerProjectSlice(projectRawText);
 
@@ -1575,6 +1583,12 @@ async function runPlan(deps, positionals, ctx) {
   let taskPlanWarnings = [];
   /** @type {string | null} */
   let taskPlanMarkdown = null;
+  /** @type {Map<string, ReadonlySet<string>> | null} */
+  let rerunRows = null;
+  /** @type {ReadonlySet<string> | null} */
+  let rerunKeys = null;
+  /** @type {RecordedInstance | null} */
+  let recorded = null;
 
   if (planId !== undefined) {
     const planCasesCtx = {
@@ -1691,6 +1705,19 @@ async function runPlan(deps, positionals, ctx) {
         impact_context: row.impact_context,
       });
     }
+  } else if (rerunPaths.length > 0) {
+    const selected = selectRerun(deps, ctx, rerunPaths, { graph: working.graph, headCommit });
+    if (!selected.ok) return refuse("plan", selected.refusal);
+    rerunRows = selected.rows;
+    rerunKeys = selected.keys;
+    recorded = selected.recorded;
+    if (recorded.port !== null && requestedTarget !== undefined && requestedTarget !== recorded.target) {
+      return refuse("plan", rerunMismatch(recorded, `Target \`${requestedTarget}\``));
+    }
+    testHints = collectActiveAuditTestHints(deps, ctx.root);
+    for (const [disposition, nodes] of /** @type {const} */ ([["manual_required", selected.manual], ["automated_conditional", selected.automated]])) {
+      for (const node of nodes) rawScheduled.push({ node, priority: node.priority, risk_tier: null, inclusion_sources: null, disposition });
+    }
   } else {
     const selectedCases = selectScopeCases(working.graph, positionals, featureFilters);
     testHints = collectActiveAuditTestHints(deps, ctx.root);
@@ -1767,14 +1794,42 @@ async function runPlan(deps, positionals, ctx) {
         excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
         task_plan_warnings: taskPlanWarnings,
         conventions,
-        follow_ups: [],
       },
     };
   }
 
-  const targetRes = partitionCasesByTarget(ctx, execConfig, rawScheduled, explicitTarget);
+  // A re-run stays where its records were made.
+  const recordedPort = recorded?.port ?? null;
+  const targetRes = partitionCasesByTarget(
+    ctx,
+    execConfig,
+    rawScheduled,
+    requestedTarget ?? (recordedPort === null ? undefined : recorded?.target),
+    requestedPort ?? recordedPort ?? undefined,
+  );
   if (!targetRes.ok) return refuse("plan", targetRes.refusal);
   const target = targetRes.target;
+  if (recorded !== null && (recordedPort === null ? target.port !== null : portOf(target.origin) !== recordedPort)) {
+    return refuse("plan", rerunMismatch(recorded, `port ${portOf(target.origin)}`));
+  }
+  if (target.port === null && (rawSources.length > 0 || runName !== null)) {
+    const field = runName !== null ? "run-name" : "source";
+    return refuse("plan", { code: "invalid_input", field, hint: `\`--${field}\` is only for a run on another Target instance, and this one is at the normal origin \`${target.origin}\`.` });
+  }
+  const originAliases = localOriginAliases(ctx.sharedProject ?? ctx.project, ctx.project);
+  /** @type {ExecutionInstance | null} */
+  let instance = null;
+  if (target.port !== null) {
+    const tested = readTestedCheckouts(rawSources, ctx.project, ctx.cwd);
+    if (!tested.ok) return refuse("plan", tested.refusal);
+    const scrub = makeScrubber(deps, ctx.root);
+    instance = scrubInstance({ port: target.port, checkouts: tested.checkouts, run_name: runName }, (text) => aliasOrigins(scrub(text), originAliases));
+  }
+  const shownTarget = { slug: target.slug, origin: target.origin, ...(target.port !== null && { port: target.port }) };
+  const instanceFacts = {
+    ...(instance !== null && { tested_build: testedBuild(instance, taskId) }),
+    ...(recordedPort !== null && { reminder: samePortReminder(target) }),
+  };
   const scheduled = targetRes.scheduled;
   const otherTargetExcluded = targetRes.other_target_excluded;
   if (otherTargetExcluded !== null && !warnings.includes("other_target_excluded")) {
@@ -1795,7 +1850,8 @@ async function runPlan(deps, positionals, ctx) {
         commit_sha: headCommit,
         dirty,
         warnings,
-        target: { slug: target.slug, origin: target.origin },
+        target: shownTarget,
+        ...instanceFacts,
         local: localSummary,
         unclassified_cases_excluded: unclassifiedExcluded,
         other_target_excluded: otherTargetExcluded,
@@ -1807,7 +1863,6 @@ async function runPlan(deps, positionals, ctx) {
         excluded_by_feature_count: synthesizedTask.excluded_by_feature_count,
         task_plan_warnings: taskPlanWarnings,
         conventions,
-        follow_ups: [],
       },
     };
   }
@@ -1853,80 +1908,151 @@ async function runPlan(deps, positionals, ctx) {
   const automatedEntries = scheduled.filter((s) => s.disposition === "automated_conditional");
   const manualEntries = scheduled.filter((s) => s.disposition === "manual_required");
 
+  // A Tester gets only the text pinned below, so a Case without any can't be planned.
+  const noText = manualEntries.map((entry) => entry.node).filter((node) => node.text === "" || getRawCaseBlock(node.path, node.id) === "");
+  if (noText.length > 0) {
+    return refuse("plan", {
+      code: "case_text_unreadable",
+      case_ids: noText.map((node) => node.id),
+      hint: `A Tester would get no steps for ${noText.map((node) => `\`${node.id}\` (\`.qa/${node.path}\`)`).join(", ")}: the text below its \`yaml\` block is empty or can't be read. Write the Test Case's text, or leave it out of the scope, then plan again.`,
+    });
+  }
+  const { scrub: scrubCaseText } = createConventionsScrubber(deps, ctx.root);
+
   /** @type {ManualQueueItem[]} */
   const manualQueue = [];
+  /** @type {string[]} */
+  const roleNotApplied = [];
   let usedLocalManualNote = false;
   for (let i = 0; i < manualEntries.length; i++) {
     const entry = manualEntries[i];
     const c = entry.node;
     const rawBlock = getRawCaseBlock(c.path, c.id);
     const { verifiesRules, ruleFeatures } = collectCaseRuleContext(working.graph, c.id);
-    const noNoteRefusal = buildLocalNoAccessNoteRefusal({
-      target,
-      sharedOrigin,
-      accessNotes,
-      sharedAccessNotes,
-      rawBlock,
-      caseTitle: c.title,
-      verifiesRules,
-      optRole,
-      optDefaultRole,
-      optUnauthenticated,
-    });
-    if (noNoteRefusal !== null) {
-      return refuse("plan", { ...noNoteRefusal, case_id: c.id });
+    // A Case that repeats for a table resolves each row on its own, so one missing login blocks one
+    // row. A re-run keeps only the rows still to pass.
+    const table = repeatTable(c, ctx.project.version);
+    const only = rerunRows?.get(c.id);
+    /** @type {Array<{ row: RepeatRow | null, resolution: RoleResolution }>} */
+    const resolved = [];
+    for (const row of table ? table.rows.filter((r) => !only || only.has(r.name)) : [null]) {
+      const rowValues = row ? { row: row.values } : {};
+      const noNoteRefusal = buildLocalNoAccessNoteRefusal({
+        target,
+        sharedOrigin,
+        accessNotes,
+        sharedAccessNotes,
+        rawBlock,
+        caseTitle: c.title,
+        verifiesRules,
+        optRole,
+        optDefaultRole,
+        optUnauthenticated,
+        ...rowValues,
+      });
+      if (noNoteRefusal !== null) {
+        return refuse("plan", { ...noNoteRefusal, case_id: c.id });
+      }
+      const roleRes = resolveCaseRole({
+        notes: accessNotes,
+        targetOrigin: target.origin,
+        caseText: rawBlock,
+        caseTitle: c.title,
+        verifiesRules,
+        ...(optRole !== undefined && { role: optRole }),
+        ...(optDefaultRole !== undefined && { defaultRole: optDefaultRole }),
+        ...(optUnauthenticated && { unauthenticated: true }),
+        ...rowValues,
+      });
+      if (!roleRes.ok) {
+        return refuse("plan", { ...roleRes.refusal, case_id: c.id, ...(row && { row: row.name }) });
+      }
+      resolved.push({ row, resolution: roleRes.resolution });
     }
-    const roleRes = resolveCaseRole({
-      notes: accessNotes,
-      targetOrigin: target.origin,
-      caseText: rawBlock,
-      caseTitle: c.title,
-      verifiesRules,
-      ...(optRole !== undefined && { role: optRole }),
-      ...(optDefaultRole !== undefined && { defaultRole: optDefaultRole }),
-      ...(optUnauthenticated && { unauthenticated: true }),
+    const runnable = resolved.filter(({ resolution }) => resolution.blocked.length === 0);
+    const primary = (runnable[0] ?? resolved[0]).resolution;
+    const blocked = runnable.length > 0 ? "" : [...new Set(resolved.flatMap(({ resolution }) => resolution.blocked))].join("; ");
+    const actors = runnable.flatMap(({ resolution }) => resolution.actors);
+    const logins = joinedLogins(loginsOf(actors, sharedNoteKeys));
+    /** @type {RunRow[] | null} */
+    const rows = table && resolved.map(({ row, resolution }) => {
+      const { name, values, outcome } = /** @type {RepeatRow} */ (row);
+      const reason = resolution.blocked.join("; ");
+      return { name, values: Object.fromEntries(Object.entries(values).map(([column, value]) => [column, scrubCaseText(value)])), outcome, logins: reason ? [] : loginsOf(resolution.actors, sharedNoteKeys), ...(reason && { blocked: reason }) };
     });
-    if (!roleRes.ok) {
-      return refuse("plan", { ...roleRes.refusal, case_id: c.id });
-    }
-    const { resolution } = roleRes;
-    if (resolution.note !== null && localNoteKeys.has(resolution.note.key)) {
+    if (logins.some((login) => login.note_key !== null && localNoteKeys.has(login.note_key))) {
       usedLocalManualNote = true;
     }
-    const noteIsHeaderOnly = resolution.note !== null && isHeaderOnly(resolution.note);
+    if (resolved.some(({ resolution }) => resolution.role_flag_ignored)) roleNotApplied.push(c.id);
     const targetMode = execConfig.execute.target_modes[target.slug];
     const resolvedCaseMode = requestedMode === "browser"
       ? "browser"
       : requestedMode === "api"
         ? "api"
-        : (noteIsHeaderOnly || targetMode === "api" ? "api" : "browser");
+        : (headerOnlyActors(actors) || targetMode === "api" ? "api" : "browser");
+    // Each row repeats the Steps, and returning to the Preconditions costs a few actions too.
+    const repeats = Math.max(1, rows ? runnable.length : 1);
 
     manualQueue.push({
       id: `ex_${i + 1}`,
       case_id: c.id,
       feature: c.feature,
-      path: c.path,
       title: c.title,
+      case_text: scrubCaseText(rawBlock),
+      case_digest: caseDigest(rawBlock),
       priority: entry.priority,
       risk_tier: entry.risk_tier,
       inclusion_sources: entry.inclusion_sources,
       target: target.slug,
       origin: target.origin,
       mode: resolvedCaseMode,
-      role: resolution.role,
-      note_key: resolution.note?.key ?? null,
-      ...(resolution.note !== null && { note_in_shared: sharedNoteKeys.has(resolution.note.key) }),
-      resolution_tier: resolution.tier,
-      kind: resolution.kind,
-      cap: 10 + 5 * countActionCapUnits(rawBlock),
+      role: primary.role,
+      note_key: logins[0]?.note_key ?? null,
+      ...(logins[0]?.note_in_shared !== undefined && { note_in_shared: logins[0].note_in_shared }),
+      resolution_tier: primary.tier,
+      kind: primary.kind,
+      logins,
+      ...(rows && { rows }),
+      ...(blocked && { blocked }),
+      // Each further login costs a few actions of its own.
+      cap: 10 + 5 * countActionCapUnits(rawBlock) * repeats + 5 * (repeats - 1) + 5 * Math.max(0, logins.length - 1),
       rule_features: ruleFeatures,
       ...(entry.impact_context !== undefined && { impact_context: entry.impact_context }),
-      status: "queued",
+      status: blocked ? "blocked" : "queued",
     });
   }
 
+  const blockedItems = manualQueue.filter((m) => m.status === "blocked");
+  const blockedCases = blockedItems.length > 0
+    ? {
+        count: blockedItems.length,
+        case_ids: blockedItems.map((m) => m.case_id),
+        hint: "Each needs a login that is not set up for this target. They are recorded as blocked; add the Access notes with `/qa-access`, then run them again.",
+      }
+    : null;
+  if (blockedCases !== null) warnings.push("cases_blocked");
+  const blockedRowList = manualQueue.flatMap((m) => (m.rows ?? []).flatMap((row) => (row.blocked ? [{ case_id: m.case_id, row: row.name, reason: row.blocked }] : [])));
+  const blockedRows = blockedRowList.length > 0
+    ? {
+        count: blockedRowList.length,
+        rows: blockedRowList,
+        hint: "Each row needs a login that is not set up for this target. The other rows run. Add the Access notes with `/qa-access`, then re-run these with `--rerun <execution-path>`.",
+      }
+    : null;
+  if (blockedRows !== null) warnings.push("rows_blocked");
+  const roleFlagNotApplied = roleNotApplied.length > 0
+    ? {
+        role: /** @type {string} */ (optRole),
+        case_ids: roleNotApplied,
+        hint: `\`--role ${optRole}\` applies only to Test Cases that name no Role; these keep the Roles they name.`,
+      }
+    : null;
+  if (roleFlagNotApplied !== null) warnings.push("role_flag_not_applied");
+  const apiLoginMissing = apiLoginsMissing(manualQueue, accessNotes);
+  if (apiLoginMissing !== null) warnings.push("api_login_missing");
+
   // Lazy Playwright CLI check: only when mode === "browser" or (mode === "auto" && browserManualCases.length > 0).
-  const browserManualCases = manualQueue.filter((m) => m.mode === "browser");
+  const browserManualCases = manualQueue.filter((m) => m.status === "queued" && m.mode === "browser");
   /** @type {string | null} */
   let playwrightCli = null;
   if (requestedMode === "browser" || (requestedMode === "auto" && browserManualCases.length > 0)) {
@@ -1971,155 +2097,32 @@ async function runPlan(deps, positionals, ctx) {
     deps.fs.writeFile(taskPlanPath, taskPlanMarkdown);
   }
 
-  // Execute `automated_conditional` cases via leaf `code-index.mjs` + `stack.mjs` + `runners/index.mjs` + `test-runner.mjs`.
-  /** @type {Array<ExecutionAutomationEntry & { case_ids: string[], failure_kind?: "target_unreachable" | "test_failure" }>} */
-  const automatedResults = [];
-  /** @type {Set<string>} */
-  const failedCaseIds = new Set();
-  let ranAnySelection = false;
-
-  if (automatedEntries.length > 0) {
-    /** @type {Map<string, Set<string>>} */
-    const casesByAutKey = new Map();
-    for (const entry of automatedEntries) {
-      for (const autKey of entry.node.automates) {
-        let set = casesByAutKey.get(autKey);
-        if (!set) {
-          set = new Set();
-          casesByAutKey.set(autKey, set);
-        }
-        set.add(entry.node.id);
+  /** @type {Map<string, Set<string>>} */
+  const casesByAutKey = new Map();
+  for (const entry of automatedEntries) {
+    for (const autKey of entry.node.automates) {
+      if (rerunKeys && !rerunKeys.has(autKey)) continue;
+      let set = casesByAutKey.get(autKey);
+      if (!set) {
+        set = new Set();
+        casesByAutKey.set(autKey, set);
       }
-    }
-    const sortedAutKeys = [...casesByAutKey.keys()].sort(byCodeUnit);
-    const adapter = resolveAdapter(runnerConfig.stack, repo.top).adapter;
-    const codeIndex = adapter
-      ? buildCodeIndex(
-          repo.top,
-          runnerConfig.module_paths,
-          runnerConfig.annotation_map,
-          adapter,
-          keyPatterns({ autPattern: ctx.project.automationKey }),
-        )
-      : null;
-
-    /** @type {KnownSecretInput[]} */
-    let knownSecrets = [];
-    try {
-      knownSecrets = withTrimmedSecrets(deps.scrub.loadKnownSecrets(ctx.root).entries);
-    } catch {
-      knownSecrets = [];
-    }
-
-    const platformContext = deps.platformContext ? { env: ctx.env, ...deps.platformContext } : undefined;
-    let invocation = 1;
-    for (const autKey of sortedAutKeys) {
-      const caseIds = [...(casesByAutKey.get(autKey) ?? [])].sort(byCodeUnit);
-      const fn = codeIndex?.functions.find((f) => f.automationKeys.some((k) => k.key === autKey)) ?? null;
-      const finishedAt = deps.now().toISOString();
-
-      if (!runnerConfig.test_runner) {
-        automatedResults.push({
-          key: autKey,
-          status: "blocked",
-          finished_at: finishedAt,
-          diagnostics: ["Set `test_runner` in `project.md` with `/qa-init` so Automations can run."],
-          case_ids: caseIds,
-        });
-        continue;
-      }
-      if (!fn) {
-        automatedResults.push({
-          key: autKey,
-          status: "blocked",
-          finished_at: finishedAt,
-          diagnostics: [`Automation key \`@${autKey}\` was not found in the code index.`],
-          case_ids: caseIds,
-        });
-        continue;
-      }
-
-      const titles = [...fn.classes.map((cls) => cls.name), fn.name];
-      /** @type {AutomationSelection} */
-      const selection = {
-        id: autKey,
-        stack: runnerConfig.stack?.root ?? ".",
-        file: fn.file,
-        line: fn.line,
-        titles,
-        package: fn.package,
-        literal: !fn.parameterised && titles.every((t) => t.length > 0 && t.trim() === t && !/[›>\r\n]|\$\{/.test(t)),
-        tagged: (runnerConfig.annotation_map.automation_key ?? []).includes("tag"),
-      };
-      const outDir = join(runDir, "automation", String(invocation++));
-      deps.fs.mkdir(outDir, { recursive: true });
-      ranAnySelection = true;
-      const outcome = deps.runSelection({
-        selection,
-        runner: runnerConfig.test_runner,
-        root: ctx.root,
-        repo: repo.top,
-        dir: outDir,
-        origin: target.origin,
-        env: ctx.env,
-        retries: runnerConfig.automation_retries,
-        ...(platformContext && { context: platformContext }),
-      });
-      const evaluated = automationResult(
-        selection,
-        outcome.parsed,
-        outcome.selector || displaySelector(selection),
-        runnerConfig.test_runner.target_env.length === 0,
-        knownSecrets,
-      );
-      const targetUnreachable = isTargetUnreachableOutcome(outcome.parsed, evaluated, target.origin);
-      if (targetUnreachable) {
-        if (!warnings.includes("target_unreachable")) warnings.push("target_unreachable");
-        automatedResults.push({
-          key: autKey,
-          status: "blocked",
-          failure_kind: "target_unreachable",
-          finished_at: deps.now().toISOString(),
-          diagnostics: evaluated.diagnostics,
-          case_ids: caseIds,
-        });
-      } else {
-        if (evaluated.result === "failed") {
-          for (const cid of caseIds) failedCaseIds.add(cid);
-        }
-        automatedResults.push({
-          key: autKey,
-          status: evaluated.result,
-          ...(evaluated.result === "failed" && { failure_kind: "test_failure" }),
-          finished_at: deps.now().toISOString(),
-          diagnostics: evaluated.diagnostics,
-          case_ids: caseIds,
-        });
-      }
+      set.add(entry.node.id);
     }
   }
-
-  /** @type {string[]} */
-  const followUps = failedCaseIds.size > 0
-    ? [`/qa-codefix --run ${runDir}`, `/qa-bug --run ${runDir}`]
-    : [];
-
-  // Initialize `dispatch.json` exclusively via `../execute-state.mjs`.
-  const dispatchState = newRunState({
-    units: manualQueue.map((item) => ({ id: item.id })),
-    chain: ["inherit"],
-    cap: execConfig.concurrency_cap,
-  });
-  saveState(runDir, dispatchState);
-
-  const usedLocalAutoNote = ranAnySelection && filterNotesByOrigin(accessNotes, target.origin).some((n) => n.source === "local");
-  const localOverride = target.source === "local" || usedLocalManualNote || usedLocalAutoNote;
-  const originAliases = localOriginAliases(ctx.sharedProject ?? ctx.project, ctx.project);
+  const sortedAutKeys = [...casesByAutKey.keys()].sort(byCodeUnit);
+  const caseIdsOf = (/** @type {string} */ autKey) => [...(casesByAutKey.get(autKey) ?? [])].sort(byCodeUnit);
   const localSummary = summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), accessSet);
+  // A "Repeat for" table's rows are matched by name against what the test reports.
+  const rowNamesOf = (/** @type {string} */ autKey) => [...new Set(caseIdsOf(autKey).flatMap((id) => {
+    const node = lookup(working.graph, id);
+    return node?.kind === "case" ? repeatTable(node, ctx.project.version)?.rows.map((row) => row.name) ?? [] : [];
+  }))];
+  const pinned = pinTests(ctx, { repoTop: repo.top, config: runnerConfig, keys: sortedAutKeys, rowNamesOf });
+  if (pinned.notFound.length > 0) warnings.push("automation_keys_not_found");
 
-  /** @type {ExecuteRunManifest} */
-  const runManifest = {
-    version: 2,
+  /** @type {RunPlan} */
+  const runPlanned = {
     run_id: runId,
     root: resolve(ctx.root),
     commit_sha: headCommit,
@@ -2127,7 +2130,8 @@ async function runPlan(deps, positionals, ctx) {
     warnings,
     target: { slug: target.slug, origin: target.origin },
     target_source: target.source,
-    ...(localOverride && { local_override: true }),
+    ...(instance !== null && { instance }),
+    ...((target.source === "local" || usedLocalManualNote) && { local_override: true }),
     ...(originAliases.length > 0 && { local_origin_aliases: originAliases }),
     allowed_origins: target.allowedOrigins,
     mode: requestedMode,
@@ -2138,12 +2142,13 @@ async function runPlan(deps, positionals, ctx) {
     created_at: deps.now().toISOString(),
     playwright_cli: playwrightCli,
     concurrency_cap: execConfig.concurrency_cap,
-    automated: automatedResults,
+    codefix_supported: pinned.codefixSupported,
+    automated: [...pinned.tests].map(([key, test]) => ({ key, case_ids: caseIdsOf(key), status: "pending", test })),
     manual_queue: manualQueue,
-    follow_ups: followUps,
     test_hints: testHints,
+    conventions,
   };
-  writeJsonAtomic(join(runDir, RUN_FILE), runManifest);
+  createRun(runDir, runPlanned);
 
   return {
     exit: 0,
@@ -2164,11 +2169,24 @@ async function runPlan(deps, positionals, ctx) {
       commit_sha: headCommit,
       dirty,
       warnings,
-      target: { slug: target.slug, origin: target.origin },
+      target: shownTarget,
+      ...instanceFacts,
       local: localSummary,
       unclassified_cases_excluded: unclassifiedExcluded,
       other_target_excluded: otherTargetExcluded,
-      automated: automatedResults,
+      blocked_cases: blockedCases,
+      blocked_rows: blockedRows,
+      automations_not_found: pinned.notFound.length > 0
+        ? {
+            count: pinned.notFound.length,
+            keys: pinned.notFound,
+            hint: "No test in the project's test code has these keys, so `execute run` will record them as blocked. Correct the key in the code or in the Test Case, then plan again.",
+          }
+        : null,
+      role_not_applied: roleFlagNotApplied,
+      api_login_missing: apiLoginMissing,
+      testers: testersAtOnce(manualQueue, execConfig.concurrency_cap),
+      automated: [...pinned.tests].map(([key, test]) => ({ key, case_ids: caseIdsOf(key), status: "pending", ...("problem" in test && { problem: test.problem }) })),
       manual_queue: manualQueue.map((item) => ({
         id: item.id,
         case_id: item.case_id,
@@ -2181,201 +2199,440 @@ async function runPlan(deps, positionals, ctx) {
         role: item.role,
         note_key: item.note_key,
         resolution: item.kind,
+        logins: item.logins.map((login) => ({ role: login.role, note_key: login.note_key, resolution: login.kind })),
+        ...(item.blocked !== undefined && { blocked: item.blocked }),
+        ...(item.rows && { rows: item.rows.map((row) => ({ name: row.name, roles: row.logins.map((login) => login.role), ...(row.blocked && { blocked: row.blocked }) })) }),
       })),
       conventions,
-      follow_ups: followUps,
     },
   };
 }
 
 /**
- * Loads `<runDir>/run.json` and `dispatch.json` (`loadState`), mapping errors to `run_dir_invalid`.
- * @param {ExecuteDeps} deps
- * @param {string} rawDir
- * @param {string} cwd
- * @param {string} action
- * @returns {{ ok: true, runDir: string, manifest: ExecuteRunManifest, state: ExecuteDispatchState } | { ok: false, result: V2Result }}
+ * How many Testers a planned Run has at work at once, for the engineer to know before confirming, or null
+ * when it needs none.
+ * @param {readonly ManualQueueItem[]} queue
+ * @param {number} cap
+ * @returns {{ at_once: number, hint: string } | null}
  */
-function loadRunAndDispatch(deps, rawDir, cwd, action) {
-  const runDir = resolve(cwd, rawDir);
-  if (!deps.fs.exists(runDir)) {
-    return {
-      ok: false,
-      result: refuse(action, {
-        code: "run_dir_invalid",
-        dir: runDir,
-        hint: `Run directory \`${runDir}\` does not exist; run \`qa.mjs execute plan\` first.`,
-      }),
-    };
-  }
-  const runRead = readRunFile(runDir, RUN_FILE, {
-    by: "execute plan",
-    restart: "execute plan",
-    missing: `no ${RUN_FILE} in ${runDir}: run \`execute plan\` first`,
-  });
-  if (
-    runRead.error ||
-    !isPlainObject(runRead.value) ||
-    runRead.value.version !== 2 ||
-    typeof runRead.value.run_id !== "string" ||
-    !Array.isArray(runRead.value.manual_queue)
-  ) {
-    return {
-      ok: false,
-      result: refuse(action, {
-        code: "run_dir_invalid",
-        dir: runDir,
-        hint: runRead.error ?? `Invalid \`${RUN_FILE}\` in \`${runDir}\`.`,
-      }),
-    };
-  }
-  if (runRead.value.plan_id != null && runRead.value.task_id != null) {
-    return {
-      ok: false,
-      result: refuse(action, {
-        code: "run_dir_invalid",
-        dir: runDir,
-        hint: `Invalid \`${RUN_FILE}\` in \`${runDir}\`: \`plan_id\` and \`task_id\` cannot both be set.`,
-      }),
-    };
-  }
-  /** @type {ExecuteDispatchState} */
-  let state;
-  try {
-    state = loadState(runDir);
-  } catch (err) {
-    if (isExecuteStateError(err)) {
-      return {
-        ok: false,
-        result: refuse(action, {
-          code: "run_dir_invalid",
-          dir: runDir,
-          hint: err.message,
-        }),
-      };
-    }
-    throw err;
-  }
+function testersAtOnce(queue, cap) {
+  const waiting = queue.filter((item) => item.status === "queued").length;
+  if (waiting === 0) return null;
+  const atOnce = Math.min(cap, waiting);
   return {
-    ok: true,
-    runDir,
-    manifest: /** @type {ExecuteRunManifest} */ (runRead.value),
-    state,
+    at_once: atOnce,
+    hint: `${atOnce === 1 ? "One Tester works at a time." : `Up to ${atOnce} Testers work at once, fewer while they need the same account.`} An account is used by one Test Case of this Run at a time. The application's data is not protected: ${atOnce === 1 ? "another Run" : "Testers at work together, or another Run,"} can change the same records.`,
   };
 }
 
 /**
- * Builds `<run-dir>/brief.md` with scrubbed Case prose, `## White-Box Test Hints`,
- * conventions, and `qa.mjs tester` instructions.
+ * Fixes how each Automation's test will be run, from the project's test code and settings, without
+ * starting anything. `notFound` lists the keys no test has.
+ * @param {V2Context} ctx
  * @param {{
- *   manifest: ExecuteRunManifest,
- *   item: ManualQueueItem,
- *   caseProse: string,
- *   hints: readonly PlanTestHint[],
- *   conventionsSections: readonly ConventionsSection[],
- *   loginUser?: string | null,
- *   runDir: string,
- *   scrub: (text: unknown) => string,
+ *   repoTop: string,
+ *   config: ReturnType<typeof readRunnerProjectSlice>,
+ *   keys: readonly string[],
+ *   rowNamesOf: (key: string) => string[],
  * }} input
- * @returns {string}
+ * @returns {{ tests: Map<string, PinnedTest>, notFound: string[], codefixSupported: boolean }}
  */
-function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsSections, loginUser = null, runDir, scrub }) {
-  const roleLabel = item.role ?? "-";
-  const cliRoleArg = /\s/.test(roleLabel) ? JSON.stringify(roleLabel) : roleLabel;
-  const qaMjsPath = join(import.meta.dirname, "..", "..", "qa.mjs");
-  const lines = [
-    `# Execution ${item.id} — ${item.case_id}`,
-    "",
-    "```yaml",
-    `execution_id: ${item.id}`,
-    `run_id: ${manifest.run_id}`,
-    `case_id: ${item.case_id}`,
-    `feature: ${item.feature}`,
-    `target: ${item.target}`,
-    `origin: ${item.origin}`,
-    `mode: ${item.mode}`,
-    `role: ${JSON.stringify(roleLabel)}`,
-    `resolution: ${item.kind}`,
-    `note_key: ${item.note_key === null ? "null" : item.note_key}`,
-    `cap: ${item.cap}`,
-    "```",
-    "",
-    "## Test Case",
-    "",
-    scrub(caseProse || `Case \`${item.case_id}\`: ${item.title}`),
-    "",
-  ];
+function pinTests(ctx, { repoTop, config, keys, rowNamesOf }) {
+  /** @type {Map<string, PinnedTest>} */
+  const tests = new Map();
+  /** @type {string[]} */
+  const notFound = [];
+  if (keys.length === 0) return { tests, notFound, codefixSupported: false };
 
-  const impactEntries = item.impact_context ?? [];
-  const uncoveredCount = manifest.uncovered_impacts?.length ?? 0;
-  if (manifest.task_id != null && (impactEntries.length > 0 || uncoveredCount > 0)) {
-    lines.push("## Impact Context", "");
-    for (const entry of impactEntries) {
-      const affectsText = entry.affects.length > 0 ? entry.affects.join(", ") : "none";
-      const viaRulesText = entry.via_rules.length > 0 ? `; via ${entry.via_rules.join(", ")}` : "";
-      lines.push(`- ${scrub(entry.impact_id)} [${scrub(entry.tier)}]: ${scrub(entry.summary)} (affects: ${scrub(affectsText)}${scrub(viaRulesText)})`);
+  const { stack, test_runner: settings, module_paths, annotation_map } = config;
+  const resolved = resolveAdapter(stack, repoTop);
+  const { adapter } = resolved;
+  const agentAssisted = isAgentAssisted(config, resolved);
+  // Only the bound keys are looked for, so the project's key pattern has nothing to add.
+  const found = agentAssisted
+    ? searchKeys(repoTop, module_paths, { pattern: { test: (key) => keys.includes(key) }, known: keys, qaRoot: ctx.root }).found
+    : [];
+  const functions = adapter
+    ? buildCodeIndex(repoTop, module_paths, annotation_map, adapter, keyPatterns({ autPattern: ctx.project.automationKey })).functions
+    : [];
+  const stackRoot = stack?.root ?? ".";
+  /** @param {string} key @returns {AutomationSelection | null} */
+  const selectionOf = (key) => {
+    const fn = functions.find((f) => f.automationKeys.some((k) => k.key === key));
+    if (!fn) {
+      const place = found.find((f) => f.key === key);
+      return place ? selectionAt(key, stackRoot, place) : null;
     }
-    if (uncoveredCount > 0) {
-      const planPointer = manifest.task_plan_path ?? join(runDir, "task-plan.md");
-      lines.push(`- Uncovered impacts (${uncoveredCount}): see \`${planPointer}\`.`);
-    }
-    lines.push("");
+    const titles = [...fn.classes.map((cls) => cls.name), fn.name];
+    return {
+      id: key,
+      stack: stackRoot,
+      file: fn.file,
+      line: fn.line,
+      titles,
+      package: fn.package,
+      literal: !fn.parameterised && titles.every((t) => t.length > 0 && t.trim() === t && !/[›>\r\n]|\$\{/.test(t)),
+      tagged: (annotation_map.automation_key ?? []).includes("tag"),
+    };
+  };
+
+  /** @type {string | null} */
+  let unreadable = null;
+  if (resolved.unavailable) unreadable = `The test code can't be read: ${unavailableText(resolved.unavailable)}`;
+  else if (!adapter && !agentAssisted) unreadable = "Set `stack` and `module_paths` in `project.md` with `/qa-init` so Automations can be found.";
+  const noRunner = settings === null
+    ? "Set `test_runner` in `project.md` with `/qa-init` so Automations can run."
+    : agentAssisted ? agentAssistedRunnerProblem(settings) : null;
+  const runner = /** @type {TestRunner} */ (Object.fromEntries(Object.entries(settings ?? {}).filter(([name]) => RUNNER_SETTINGS.includes(name))));
+
+  for (const key of keys) {
+    const selection = selectionOf(key);
+    if (selection === null && unreadable === null) notFound.push(key);
+    const problem = noRunner ?? unreadable;
+    if (problem !== null) tests.set(key, { problem });
+    else if (selection === null) tests.set(key, { problem: `Automation key \`@${key}\` was not found in the ${agentAssisted ? "test files" : "code index"}.` });
+    else tests.set(key, { selection, runner, retries: config.automation_retries, row_names: rowNamesOf(key) });
+  }
+  // `/qa-codefix` repairs agent-assisted tests, and refuses another stack its runner tool doesn't fit.
+  return { tests, notFound, codefixSupported: agentAssisted || testRunnerMatchesStack(settings?.tool, stack) };
+}
+
+/**
+ * Executes `qa.mjs execute run --dir <run-dir>`: runs the Automations that have no result yet, one test
+ * process per key, exactly as `execute plan` fixed them, and saves each result before the next one
+ * starts. One that an earlier call was cut off in is started again once. It is the only call at work on
+ * its Run and, with Gradle or Maven, the only such test run in its checkout.
+ *
+ * Only the repository that holds `.qa/` and the tests is compared with the plan. A `source_repos`
+ * checkout is not: a Run tests a running application, and no plan pins its source (ADR-0085).
+ * @param {ExecuteDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runRun(deps, ctx) {
+  const loaded = loadRun(ctx, "run");
+  if (!loaded.ok) return loaded.result;
+  const work = () => runWaiting(deps, ctx, loaded);
+  const repo = deps.git.repositoryOf(loaded.run.root);
+  // Every Automation of a Run has the same runner.
+  const tool = loaded.run.automated.flatMap((a) => (!isFinished(a) && "runner" in a.test ? [a.test.runner.tool] : []))[0];
+  return repo && tool ? aloneInCheckout({ tool, repoTop: repo.top }, work) : work();
+}
+
+/**
+ * Runs the waiting Automations of a Run, for `execute run`.
+ * @param {ExecuteDeps} deps
+ * @param {V2Context} ctx
+ * @param {{ runDir: string, run: Run }} opened
+ * @returns {V2Result}
+ */
+function runWaiting(deps, ctx, { runDir, run }) {
+  const accessSet = deps.readAccessSet(run.root, { checkStanding: false, validate: false });
+  if (accessSet.refusal !== null) return refuse("run", accessSet.refusal);
+  const localNote = filterNotesByOrigin(accessSet.notes, run.target.origin).some((n) => n.source === "local");
+  /** @type {KnownSecretInput[]} */
+  let knownSecrets = [];
+  try {
+    knownSecrets = withTrimmedSecrets(deps.scrub.loadKnownSecrets(run.root).entries);
+  } catch {
+    knownSecrets = [];
   }
 
-  lines.push(
-    "## White-Box Test Hints",
-    "",
-  );
-
-  if (hints.length === 0) {
-    lines.push("None.");
-  } else {
-    for (const h of hints) {
-      lines.push(`- [${scrub(h.task_id)} ${scrub(h.finding_id)}] ${scrub(h.text)}`);
+  const waiting = run.automated.flatMap((automation, i) => (isFinished(automation) ? [] : [{ automation, dir: join(runDir, "automation", String(i + 1)) }]));
+  /** @type {Set<string>} */
+  const ran = new Set();
+  const began = deps.now().getTime();
+  for (;;) {
+    // Before each test, and after the last: what a test ran against is what the record says.
+    const repo = deps.git.repositoryOf(run.root);
+    const head = repo && deps.git.resolveCommit(repo.top, "HEAD");
+    if (!repo || head !== run.commit_sha) {
+      // The test that just ran may have run on either commit.
+      if (ran.size > 0) markDirty(runDir, "working_tree_dirty");
+      const left = waiting.length;
+      return refuse("run", {
+        code: "run_commit_changed",
+        expected: run.commit_sha,
+        actual: head,
+        done: run.automated.length - left,
+        left,
+        hint: head
+          ? "The repository is on another commit than when this Run was planned, and one record never mixes two commits. Plan again with `qa.mjs execute plan`."
+          : "The repository's `HEAD` can't be read, so the tests can't be matched to the commit this Run was planned on. Plan again with `qa.mjs execute plan`.",
+      });
     }
+    if (isNonQaWorkingTreeDirty(deps, repo, head)) markDirty(runDir, "working_tree_dirty");
+
+    if (deps.now().getTime() - began >= RUN_BUDGET_MINUTES * 60_000) break;
+    const next = waiting.shift();
+    if (!next) break;
+    ran.add(next.automation.key);
+    runAutomation(deps, ctx, { runDir, run, repoTop: repo.top, ...next, knownSecrets, localNote });
   }
 
-  if (conventionsSections.length > 0) {
-    lines.push("", "## Team Conventions");
-    for (const section of conventionsSections) {
-      lines.push("", `#${section.heading}`, "", section.text);
-    }
-  }
+  const saved = openRun(runDir);
+  if (!saved.ok) return refuse("run", { code: "run_dir_invalid", dir: runDir, hint: saved.hint });
+  const finished = saved.run.automated.filter(isFinished);
+  const keysOf = (/** @type {string} */ status) => finished.filter((a) => a.status === status).map((a) => a.key);
+  const now = finished.filter((a) => ran.has(a.key));
+  const unknownRows = now.flatMap(({ key, unknown_rows: names }) => (names ? [{ key, names }] : []));
+  const failed = keysOf("failed");
+  const working = deps.loadWorkingGraph(run.root, deps.fs);
+  return {
+    exit: 0,
+    json: {
+      mode: "execute",
+      action: "run",
+      ok: true,
+      run_dir: runDir,
+      done: finished.length,
+      left: saved.run.automated.length - finished.length,
+      failed,
+      blocked: keysOf("blocked"),
+      dirty: saved.run.dirty,
+      warnings: saved.run.warnings,
+      automated: now.map(({ unknown_rows: _names, ...result }) => result),
+      ...(unknownRows.length > 0 && { unknown_rows: unknownRows }),
+      ...("refusal" in working ? {} : summaryOf(working.graph, working.project.version, { automations: now })),
+      follow_ups: failed.length > 0 ? [...(run.codefix_supported ? [`/qa-codefix --run ${runDir}`] : []), `/qa-bug --run ${runDir}`] : [],
+    },
+  };
+}
 
-  if (typeof loginUser === "string" && loginUser.trim() !== "") {
-    lines.push(
-      "",
-      "## Role",
-      "",
-      `- Login identifier (\`identifiers.user\`): \`${scrub(loginUser.trim())}\` (use \`fill-password <ref>\` for the password; never ask for or print credentials).`,
+/**
+ * Runs one Automation's test and saves its result, or saves why there is nothing to run.
+ * @param {ExecuteDeps} deps
+ * @param {V2Context} ctx
+ * @param {{
+ *   runDir: string,
+ *   run: Run,
+ *   repoTop: string,
+ *   automation: UnfinishedAutomation,
+ *   dir: string,
+ *   knownSecrets: readonly KnownSecretInput[],
+ *   localNote: boolean,
+ * }} input `dir` is for this Automation's own files. `localNote`: a local Access note covers the Target.
+ * @returns {void}
+ */
+function runAutomation(deps, ctx, { runDir, run, repoTop, automation, dir: ownDir, knownSecrets, localNote }) {
+  const { key, test } = automation;
+  const at = () => deps.now().toISOString();
+  if (cutOffTooOften(automation)) {
+    finishAutomation(runDir, key, { status: "blocked", finished_at: at(), diagnostics: ["Interrupted twice: each time the test was started, `execute run` was stopped before it had a result."] });
+    return;
+  }
+  if ("problem" in test) {
+    finishAutomation(runDir, key, { status: "blocked", finished_at: at(), diagnostics: [test.problem] });
+    return;
+  }
+  const { selection, runner, retries, row_names: rowNames } = test;
+  // Each start has a folder of its own, so a report from one that was cut off is never read.
+  const dir = join(ownDir, String(startAutomation(runDir, key, at()).start));
+  deps.fs.mkdir(dir, { recursive: true });
+  const { parsed, selector } = deps.runSelection({
+    selection,
+    runner,
+    root: run.root,
+    repo: repoTop,
+    dir,
+    origin: run.target.origin,
+    env: ctx.env,
+    retries,
+    ...(rowNames.length > 0 && { namesRows: true }),
+    ...(deps.platformContext && { context: { env: ctx.env, ...deps.platformContext } }),
+  });
+  const evaluated = automationResult(selection, parsed, selector || displaySelector(selection), runner.target_env.length === 0, knownSecrets);
+  if (isTargetUnreachableOutcome(parsed, evaluated, run.target.origin)) {
+    finishAutomation(
+      runDir,
+      key,
+      { status: "blocked", failure_kind: "target_unreachable", finished_at: at(), diagnostics: evaluated.diagnostics },
+      { warnings: ["target_unreachable"], local_override: localNote },
     );
+    return;
   }
+  // A run that failed as a whole has one result: its rows say nothing about it.
+  const namesRows = rowNames.length > 0 && !parsed.reason && Object.keys(parsed.instances).length > 0;
+  const reported = namesRows ? rowResults(parsed, rowNames, knownSecrets) : null;
+  const unknown = reported?.unknown ?? [];
+  const rows = reported?.rows ?? null;
+  const status = rows
+    ? /** @type {AutomationResult["result"]} */ (worstStatus([evaluated.result, ...rows.map((row) => row.status)]))
+    : evaluated.result;
+  finishAutomation(runDir, key, {
+    status,
+    ...(status === "failed" && { failure_kind: "test_failure" }),
+    finished_at: at(),
+    diagnostics: evaluated.diagnostics,
+    ...(rows && { rows }),
+    ...(reported && !rows && { rows_not_reported: true }),
+    ...(unknown.length > 0 && { unknown_rows: unknown }),
+  }, { warnings: unknown.length > 0 ? ["unknown_rows"] : [], local_override: localNote });
+}
 
-  lines.push(
-    "",
-    "## Tester CLI",
-    "",
-    `- Browser: \`node "${qaMjsPath}" tester do ${item.id} ${cliRoleArg} <command> [<arg>...] --root "${manifest.root}" --dir "${runDir}"\``,
-    `- HTTP: \`node "${qaMjsPath}" tester request ${item.id} ${cliRoleArg} <METHOD> <url> --root "${manifest.root}" --dir "${runDir}"\``,
-    `- Report: \`node "${qaMjsPath}" tester report ${item.id} --root "${manifest.root}" --dir "${runDir}" --input <draft-file>\``,
-    "",
-    "## Report Grammar",
-    "",
-    "Open the report draft with a fenced `yaml` block, followed only by labeled paragraphs (no headings or extra code fences after the `yaml` block):",
-    "",
-    "```yaml",
-    "result: passed # passed | failed | blocked",
-    "reached: 1 # non-negative integer count of steps reached",
-    "reason: \"...\" # required non-empty string when result is blocked; omit otherwise",
-    "```",
-    "",
-    "- When `result` is `passed`, open body paragraphs with `**Seen.**` and `**Evidence.**` only (omit `**Expected.**` and `**Why.**`).",
-    "- When `result` is `failed`, include non-empty `**Expected.**` and `**Seen.**`, plus optional `**Evidence.**` (omit `**Why.**`).",
-    "- When `result` is `blocked`, include non-empty `**Why.**`, plus optional `**Evidence.**` (omit `**Expected.**` and `**Seen.**`).",
-    "",
-  );
+/**
+ * Reads and parses the execution records at `paths`, each from the current folder or from `.qa/`.
+ * @param {ExecuteDeps} deps
+ * @param {V2Context} ctx
+ * @param {readonly string[]} paths
+ * @returns {{ ok: true, docs: ExecutionDoc[] } | { ok: false, refusal: ExecuteRefusal }}
+ */
+function readExecutionRecords(deps, ctx, paths) {
+  /** @type {ExecutionDoc[]} */
+  const docs = [];
+  for (const rawPath of paths) {
+    const cwdCandidate = resolve(ctx.cwd, rawPath);
+    const qaCandidate = resolve(ctx.root, rawPath);
+    const absPath = deps.fs.exists(cwdCandidate) || !deps.fs.exists(qaCandidate) ? cwdCandidate : qaCandidate;
+    /** @type {string} */
+    let rawText;
+    try {
+      rawText = deps.fs.readFile(absPath, "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return { ok: false, refusal: { code: "proof_invalid", path: rawPath, hint: `Cannot read execution record \`${rawPath}\`: ${msg}` } };
+    }
+    const parsed = parseExecution(rawText);
+    if (!parsed.ok) {
+      return { ok: false, refusal: { code: "proof_invalid", path: rawPath, cause: parsed.refusal.code, hint: parsed.refusal.hint } };
+    }
+    docs.push(parsed.doc);
+  }
+  return { ok: true, docs };
+}
 
-  return lines.join("\n");
+/**
+ * Where a re-run's records were made; `port` is null at the normal origins.
+ * @typedef {{ target: string, port: number | null }} RecordedInstance
+ */
+
+/**
+ * The refusal of a re-run that asks for another place than its records.
+ * @param {RecordedInstance} recorded
+ * @param {string} asked
+ * @returns {ExecuteRefusal}
+ */
+function rerunMismatch({ target, port }, asked) {
+  const where = port === null ? "at the Target's normal origin" : `on port ${port} of Target \`${target}\``;
+  return { code: "rerun_instance_mismatch", recorded_target: target, recorded_port: port, hint: `These records were made ${where}, and this re-run asks for ${asked}. Results of different instances are never combined: leave \`--target\` and \`--port\` out, or name the Test Cases to run them elsewhere.` };
+}
+
+/**
+ * What is still to pass after the records at `paths`, by newest result. A Case a Tester ran is run by
+ * a Tester again: the rows of its table that did not pass, or the whole Case when it has no table or
+ * failed outside its rows. A Case whose linked test failed, was blocked or never ran runs that test again.
+ * Results of another commit, or of another Target instance, are never combined.
+ * @param {ExecuteDeps} deps
+ * @param {V2Context} ctx
+ * @param {readonly string[]} paths
+ * @param {{ graph: Graph, headCommit: string }} at
+ * @returns {{ ok: true, manual: CaseNode[], automated: CaseNode[], rows: Map<string, ReadonlySet<string>>, keys: ReadonlySet<string>, recorded: RecordedInstance } | { ok: false, refusal: ExecuteRefusal }}
+ */
+function selectRerun(deps, ctx, paths, { graph, headCommit }) {
+  const read = readExecutionRecords(deps, ctx, paths);
+  if (!read.ok) return read;
+  for (const doc of read.docs) {
+    if (doc.dirty) {
+      return { ok: false, refusal: { code: "execution_dirty_tree", run_id: doc.run_id, hint: `Execution record \`${doc.run_id}\` was captured on a dirty working tree, so its results can't be kept. Run the Test Cases again.` } };
+    }
+    if (doc.commit_sha.toLowerCase() !== headCommit.toLowerCase()) {
+      return { ok: false, refusal: { code: "proof_commit_mismatch", run_id: doc.run_id, expected: headCommit, actual: doc.commit_sha, hint: `Execution record \`${doc.run_id}\` is of another commit, and results of different commits are never combined. Run the Test Cases again.` } };
+    }
+  }
+  const [recorded, ...others] = read.docs.map((doc) => ({ target: doc.target, port: doc.instance?.port ?? null }));
+  const other = others.find(({ target, port }) => port !== recorded.port || (port !== null && target !== recorded.target));
+  if (other) {
+    return { ok: false, refusal: { ...rerunMismatch(recorded, ""), hint: "These records were made on different Target instances, whose results are never combined. Re-run the records of one instance at a time." } };
+  }
+  const newest = newestResults(read.docs);
+  /** @type {CaseNode[]} */
+  const manual = [];
+  /** @type {Map<string, ReadonlySet<string>>} */
+  const rows = new Map();
+  for (const [id, { status, rows: results }] of [...newest.cases].sort((a, b) => byCodeUnit(a[0], b[0]))) {
+    const node = lookup(graph, id);
+    if (node?.kind !== "case") continue;
+    const table = repeatTable(node, ctx.project.version)?.rows ?? [];
+    const left = table.filter((row) => results.get(row.name) !== "passed");
+    if (left.length === 0 && status === "passed") continue;
+    manual.push(node);
+    if (left.length > 0) rows.set(id, new Set(left.map((row) => row.name)));
+  }
+  const keys = new Set([...newest.automations].filter(([, status]) => status === null || status === "failed" || status === "blocked").map(([key]) => key));
+  const automated = graph.nodes
+    .filter((node) => node.kind === "case")
+    .filter((node) => node.automates.some((key) => keys.has(key)))
+    .sort((a, b) => byCodeUnit(a.id, b.id));
+  if (manual.length === 0 && automated.length === 0) {
+    return { ok: false, refusal: { code: "rerun_nothing", hint: "No Test Case in these records is failed, blocked or unfinished. Name the Test Cases to run them again." } };
+  }
+  return { ok: true, manual, automated, rows, keys, recorded };
+}
+
+/**
+ * The report lines of a result set, as an output field when there are any.
+ * @param {Graph} graph
+ * @param {number} version
+ * @param {Parameters<typeof resultLines>[2]} results
+ * @returns {{ results?: string[] }}
+ */
+function summaryOf(graph, version, results) {
+  const lines = resultLines(graph, version, results);
+  return lines.length > 0 ? { results: lines } : {};
+}
+
+/**
+ * Opens the Run `--dir` names, for one `execute` action.
+ * @param {V2Context} ctx
+ * @param {"run" | "next" | "record" | "release" | "status" | "ingest"} action
+ * @returns {{ ok: true, runDir: string, run: Run } | { ok: false, result: V2Result }}
+ */
+function loadRun(ctx, action) {
+  const rawDir = readOptionalStringOption(ctx, "dir", action);
+  if (rawDir === undefined) {
+    throw usageError(`\`execute ${action}\` requires \`--dir <run-dir>\`.`, { mode: "execute", action });
+  }
+  const runDir = resolve(ctx.cwd, rawDir);
+  const opened = openRun(runDir);
+  if (!opened.ok) return { ok: false, result: refuse(action, { code: "run_dir_invalid", dir: runDir, hint: opened.hint }) };
+  return { ok: true, runDir, run: opened.run };
+}
+
+/**
+ * Runs an action that must be the only one at work on the Run `--dir` names.
+ * @param {V2Context} ctx
+ * @param {"run" | "release" | "ingest"} action
+ * @param {() => V2Result} fn Opens the Run itself: it may have changed until now.
+ * @returns {V2Result}
+ */
+function aloneOnRun(ctx, action, fn) {
+  const loaded = loadRun(ctx, action);
+  return loaded.ok ? changingRun(action, () => workAlone(loaded.runDir, fn)) : loaded.result;
+}
+
+/**
+ * Runs an action that changes a Run, and words a change that could not be made as a refusal.
+ * @param {"run" | "next" | "record" | "release" | "ingest"} action
+ * @param {() => V2Result} run
+ * @returns {V2Result}
+ */
+function changingRun(action, run) {
+  try {
+    return run();
+  } catch (err) {
+    if (isRunJournalError(err) || isBuildInProgressError(err)) return refuse(action, { code: err.code, hint: err.message });
+    throw err;
+  }
+}
+
+/**
+ * Which Access notes an Execution needs for itself: a note without a login (`via: none`) is shared.
+ * @param {readonly ParsedAccessNote[]} notes
+ * @returns {NotesOf}
+ */
+function exclusiveNotes(notes) {
+  const noLogin = new Set(notes.filter((n) => isNoLogin(n)).map((n) => n.key));
+  return (item) => [...new Set(item.logins.flatMap((login) => login.note_key ?? []))].filter((key) => !noLogin.has(key));
 }
 
 /**
@@ -2390,7 +2647,7 @@ function renderExecutionBrief({ manifest, item, caseProse, hints, conventionsSec
 function closeGuardBrowsers(deps, qaRoot, execDir, guard, env, { markClosed = false } = {}) {
   try {
     const loaded = deps.scrub.loadKnownSecrets(qaRoot);
-    const knownSecrets = withTrimmedSecrets(loaded.entries);
+    const knownSecrets = [...withTrimmedSecrets(loaded.entries), ...typedMask(guard).entries];
     const headerNames = loaded.headerNames;
     let changed = false;
     for (const sess of guard.sessions ?? []) {
@@ -2417,71 +2674,82 @@ function closeGuardBrowsers(deps, qaRoot, execDir, guard, env, { markClosed = fa
 }
 
 /**
+ * Why `execute next` has no Execution to start now, in words, and what ends the wait.
+ * @param {Wait} wait
+ * @returns {string}
+ */
+function waitHint(wait) {
+  const open = wait.open.map((id) => `\`${id}\``).join(", ");
+  if (wait.reason === "all_started") return `Every Test Case has been started. These have no result yet: ${open}.`;
+  if (wait.reason === "cap_reached") {
+    return `This Run allows ${wait.cap === 1 ? "one Tester" : `${wait.cap} Testers`} at once, and these are open: ${open}. The next one can start when one of them has its result.`;
+  }
+  const held = new Map(wait.cases.flatMap((one) => one.held.map(({ access, held_by }) => [access, held_by])));
+  return `Every Test Case that waits needs an account in use: ${[...held].map(([access, by]) => `\`${access}\` is held by \`${by}\``).join(", ")}. The next one can start when the accounts it needs are free.`;
+}
+
+/**
  * Executes `qa.mjs execute next --dir <run-dir>`.
  * @param {ExecuteDeps} deps
  * @param {V2Context} ctx
  * @returns {V2Result}
  */
 function runNext(deps, ctx) {
-  const rawDir = readOptionalStringOption(ctx, "dir", "next");
-  if (rawDir === undefined) {
-    throw usageError("`execute next` requires `--dir <run-dir>`.", { mode: "execute", action: "next" });
-  }
-  const loaded = loadRunAndDispatch(deps, rawDir, ctx.cwd, "next");
+  const loaded = loadRun(ctx, "next");
   if (!loaded.ok) return loaded.result;
-  const { runDir, manifest, state } = loaded;
+  const { runDir, run } = loaded;
 
-  const accessSet = deps.readAccessSet(manifest.root, { checkStanding: false, validate: false });
+  const unpinned = run.manual_queue.filter((queued) => queued.status === "queued" && !queued.case_text?.trim()).map((queued) => queued.case_id);
+  if (unpinned.length > 0 || !Array.isArray(run.conventions)) {
+    return refuse("next", {
+      code: "run_dir_invalid",
+      dir: runDir,
+      ...(unpinned.length > 0 && { case_ids: unpinned }),
+      hint: `The Run in \`${runDir}\` doesn't hold ${unpinned.length > 0 ? `the text of ${unpinned.map((caseId) => `\`${caseId}\``).join(", ")}` : "the team conventions its Testers need"}. Plan again with \`qa.mjs execute plan\`.`,
+    });
+  }
+
+  const accessSet = deps.readAccessSet(run.root, { checkStanding: false, validate: false });
   if (accessSet.refusal !== null) return refuse("next", accessSet.refusal);
-  const noLoginNoteKeys = new Set(accessSet.notes.filter((n) => isNoLogin(n)).map((n) => n.key));
-  /** @param {ManualQueueItem} queueItem */
-  const needsNoteLock = (queueItem) =>
-    queueItem.kind !== "unauthenticated" && queueItem.note_key !== null && !noLoginNoteKeys.has(queueItem.note_key);
-
-  const byId = new Map(manifest.manual_queue.map((item) => [item.id, item]));
-  const room = state.cap - inFlight(state).length;
-  const candidate = room > 0
-    ? state.units.find((u) => {
-        if (u.status !== "queued") return false;
-        const item = byId.get(u.id);
-        if (!item) return false;
-        return !needsNoteLock(item) || (item.note_key !== null && !state.locks[item.note_key]);
-      })
-    : undefined;
-
-  if (!candidate) {
-    const anyPending = state.units.some((u) => u.status === "queued" || u.status === "in_flight");
-    return {
-      exit: 0,
-      json: {
-        mode: "execute",
-        action: "next",
-        ok: true,
-        done: !anyPending,
-        execution: null,
+  const { item, wait } = takeExecution(runDir, {
+    notesOf: exclusiveNotes(accessSet.notes),
+    prepare: (current, taken) => openExecution(deps, { manifest: current, item: taken, notes: accessSet.notes, runDir }),
+    at: deps.now().toISOString(),
+  });
+  return {
+    exit: 0,
+    json: {
+      mode: "execute",
+      action: "next",
+      ok: true,
+      done: item === null && wait === null,
+      ...(wait !== null && { waiting: { ...wait, hint: waitHint(wait) } }),
+      execution: item && {
+        id: item.id,
+        note_key: item.note_key,
+        role: item.role,
+        resolution: item.kind,
+        logins: item.logins.map((login) => ({ role: login.role, note_key: login.note_key, resolution: login.kind })),
+        target: item.target,
+        mode: item.mode,
+        brief_path: join(executionDir(runDir, item.id), BRIEF_FILE),
+        case_ids: [item.case_id],
       },
-    };
-  }
+    },
+  };
+}
 
-  const item = /** @type {ManualQueueItem} */ (byId.get(candidate.id));
-  if (needsNoteLock(item) && item.note_key !== null) {
-    state.locks[item.note_key] = { mode: "exclusive", holders: [item.id] };
-  }
-  launch(state, candidate, deps.now().getTime());
-  saveState(runDir, state);
-
-  item.status = "in_flight";
-  writeJsonAtomic(join(runDir, RUN_FILE), manifest);
-
-  // Initialize `<run-dir>/executions/<id>/guard.json` so `qa.mjs tester` works immediately.
-  const notes = accessSet.notes;
-  /** @type {ParsedAccessNote | null} */
-  const note = item.note_key ? notes.find((n) => n.key === item.note_key) ?? null : null;
-  const loginUser = cliLoginUser(note);
-  const roleLabel = item.role ?? "-";
-  const slug = slugOf(roleLabel);
+/**
+ * Writes an Execution's guard, so `qa.mjs tester` works at once, and its brief, both in its own folder.
+ * @param {ExecuteDeps} deps
+ * @param {{ manifest: Run, item: ManualQueueItem, notes: readonly ParsedAccessNote[], runDir: string }} input
+ * @returns {void}
+ */
+function openExecution(deps, { manifest, item, notes, runDir }) {
+  const sessions = sessionsOf(item.logins, { run: manifest.run_id, item, mode: manifest.mode, notes });
   const execDir = executionDir(runDir, item.id);
   deps.fs.mkdir(execDir, { recursive: true });
+  const uploads = sessions.some((session) => session.kind === "browser") ? projectUploads(manifest.root, item.feature) : {};
   /** @type {ExecutionGuard} */
   const guard = {
     id: item.id,
@@ -2492,271 +2760,234 @@ function runNext(deps, ctx) {
     cap: item.cap,
     used: 0,
     stopped: null,
-    sessions: [
-      {
-        role: roleLabel,
-        slug,
-        name: `${manifest.run_id}-${item.id}-${slug}`,
-        acc: item.note_key,
-        setup: false,
-        login_url: loginUrlOf(
-          { identifiers: isMap(note?.identifiers) ? note.identifiers : undefined },
-          item.origin,
-        ),
-        kind: item.mode === "api" ? "header-only" : "browser",
-        ...(note?.header_via !== undefined && { header: true }),
-        ...(loginUser && { user: /** @type {string} */ (loginUser) }),
-      },
-    ],
+    sessions,
+    ...(Object.keys(uploads).length > 0 && { uploads }),
     log: [],
   };
   writeGuard(execDir, guard);
-
-  let caseProse = "";
-  try {
-    const fileText = deps.fs.readFile(join(manifest.root, ...item.path.split("/")), "utf8");
-    caseProse = extractRawCaseBlocks(item.path, fileText).get(item.case_id)?.rawBlock ?? "";
-  } catch {
-    caseProse = "";
-  }
-
-  const featureSet = new Set([item.feature, ...item.rule_features]);
-  const matchingHints = manifest.test_hints.filter(
-    (h) => h.features.length === 0 || h.features.some((f) => featureSet.has(f)),
-  );
   const { scrub, scrubConventions } = createConventionsScrubber(deps, manifest.root);
-  const conventionsSections = readConventionsTopics(deps, manifest.root, EXECUTE_CONVENTIONS_TOPICS, scrubConventions);
-  const briefPath = join(runDir, "brief.md");
-  deps.fs.writeFile(
-    briefPath,
-    renderExecutionBrief({
-      manifest,
-      item,
-      caseProse,
-      hints: matchingHints,
-      conventionsSections,
-      loginUser: loginUser ?? null,
-      runDir,
-      scrub,
-    }),
-  );
-
-  return {
-    exit: 0,
-    json: {
-      mode: "execute",
-      action: "next",
-      ok: true,
-      done: false,
-      execution: {
-        id: item.id,
-        note_key: item.note_key,
-        role: item.role,
-        resolution: item.kind,
-        target: item.target,
-        mode: item.mode,
-        brief_path: briefPath,
-        case_ids: [item.case_id],
-      },
-    },
-  };
+  deps.fs.writeFile(join(execDir, BRIEF_FILE), renderExecutionBrief({ run: manifest, item, guard, notes, runDir, scrub, scrubConventions }));
 }
 
 /**
- * Executes `qa.mjs execute record --dir <run-dir> --input <file>`.
+ * What an Execution's folder says about it now. `guard` is null when there is none or it can't be
+ * read, and then `guardError` says why. `report` is null when the Tester has saved none.
  * @param {ExecuteDeps} deps
+ * @param {string} execDir
+ * @returns {{ guard: ExecutionGuard | null, guardError: string | null, report: string | null }}
+ */
+function readEvidence(deps, execDir) {
+  /** @type {ExecutionGuard | null} */
+  let guard = null;
+  /** @type {string | null} */
+  let guardError = null;
+  try {
+    guard = readGuard(execDir);
+    if (guard === null) guardError = `\`${execDir}\` holds no guard.`;
+  } catch (err) {
+    guardError = err instanceof Error ? err.message : String(err);
+  }
+  const file = join(execDir, REPORT_FILE);
+  /** @type {string | null} */
+  let report = null;
+  try {
+    if (deps.fs.lstat(file).isFile()) report = deps.fs.readFile(file, "utf8");
+  } catch {
+    // No report, or none that can be read: the result says so.
+  }
+  return { guard, guardError, report };
+}
+
+/**
+ * A Case's result with every text masked, as the Run and the record may keep it.
+ * @param {RecordedCase} result
+ * @param {(text: string) => string} mask
+ * @returns {RecordedCase}
+ */
+function maskResult({ evidence, routes, rows, ...entry }, mask) {
+  const text = (/** @type {string | null} */ value) => (value === null ? null : mask(value));
+  /** @template {{ expected: string | null, seen: string | null, actual: string | null }} T @param {T} of @returns {T} */
+  const masked = (of) => ({ ...of, expected: text(of.expected), seen: text(of.seen), actual: text(of.actual) });
+  return { ...masked(entry), evidence: text(evidence), ...(routes && { routes: routes.map((mock) => ({ ...mock, pattern: mask(mock.pattern) })) }), ...(rows && { rows: rows.map(masked) }) };
+}
+
+/**
+ * What an Execution leaves: its evidence, the mask for what was typed in it, and the result they give.
+ * @typedef {ReturnType<typeof readEvidence> & { typed: ReturnType<typeof typedMask>, derived: ReturnType<typeof deriveResult> }} Leaves
+ */
+
+/**
+ * What an Execution has left so far. Read while `whenIdle` holds it, or it may still change.
+ * @param {ExecuteDeps} deps
+ * @param {string} runDir
+ * @param {Pick<Run, "conventions">} run
+ * @param {ManualQueueItem} item
+ * @returns {Leaves}
+ */
+function leavesOf(deps, runDir, { conventions }, item) {
+  const evidence = readEvidence(deps, executionDir(runDir, item.id));
+  return { ...evidence, typed: typedMask(evidence.guard), derived: deriveResult({ ...evidence, item, conventions }) };
+}
+
+/**
+ * Refuses every later command of an Execution's Tester. Only while `whenIdle` holds it.
+ * @param {string} execDir
+ * @param {ExecutionGuard | null} guard One that can't be read refuses its Tester as it is.
+ * @returns {void}
+ */
+function shutOut(execDir, guard) {
+  if (guard !== null) closeGuard(execDir, guard);
+  // A command that was killed may have left one, with a credential in it.
+  sweepStaleRequestFiles(execDir);
+}
+
+/**
+ * Ends an Execution for its Tester and returns what it leaves. A command of the Tester that is running
+ * ends first, for as long as `withExecutionLock` waits; every later one is refused, so the result can't
+ * change any more. When `objection` finds a reason in what is there now, nothing is closed and the
+ * Tester can go on. Repeating it after a cut-off gives the same.
+ * @param {ExecuteDeps} deps
+ * @param {string} runDir
+ * @param {Pick<Run, "conventions">} run
+ * @param {ManualQueueItem} item
+ * @param {(leaves: Leaves) => ExecuteRefusal | null} objection
+ * @returns {{ refusal: ExecuteRefusal } | ({ refusal: null } & Leaves)}
+ */
+function endExecution(deps, runDir, run, item, objection) {
+  return whenIdle(runDir, item, () => {
+    const leaves = leavesOf(deps, runDir, run, item);
+    const refusal = objection(leaves);
+    if (refusal !== null) return { refusal };
+    shutOut(executionDir(runDir, item.id), leaves.guard);
+    return { refusal: null, ...leaves };
+  });
+}
+
+/**
+ * Ends every Execution in flight, as `endExecution` does, or none of them.
+ * @param {ExecuteDeps} deps
+ * @param {string} runDir
+ * @param {Run} run
+ * @returns {{ refusal: ExecuteRefusal } | { refusal: null, ended: Map<string, Leaves> }} `ended` by Execution id.
+ */
+function endAll(deps, runDir, run) {
+  const open = run.manual_queue.filter((item) => item.status === "in_flight");
+  const end = () => {
+    /** @type {Map<string, Leaves>} */
+    const ended = new Map();
+    for (const item of open) {
+      const leaves = leavesOf(deps, runDir, run, item);
+      const refusal = unmaskableReport(item.id, leaves);
+      if (refusal !== null) return { refusal };
+      ended.set(item.id, leaves);
+    }
+    for (const [id, { guard }] of ended) shutOut(executionDir(runDir, id), guard);
+    return { refusal: null, ended };
+  };
+  /** Holds them one inside the other. @param {number} at @returns {ReturnType<typeof endAll>} */
+  const holdFrom = (at) => (at === open.length ? end() : whenIdle(runDir, open[at], () => holdFrom(at + 1)));
+  return holdFrom(0);
+}
+
+/**
+ * Runs `fn` while no command of an Execution's Tester is at work, or says that one doesn't end.
+ * @template T
+ * @param {string} runDir
+ * @param {ManualQueueItem} item
+ * @param {() => T} fn
+ * @returns {T | { refusal: ExecuteRefusal }}
+ */
+function whenIdle(runDir, item, fn) {
+  try {
+    return withExecutionLock(executionDir(runDir, item.id), fn);
+  } catch (err) {
+    if (!isLockBusyError(err)) throw err;
+    return {
+      refusal: {
+        code: "execution_busy",
+        execution_id: item.id,
+        hint: `A command of the Tester of \`${item.id}\` is still running, so the Execution was left as it is: ${err.message} If that process hangs, stop it, then run this again.`,
+      },
+    };
+  }
+}
+
+/**
+ * Why a Tester's texts can't be masked now: a password typed in the Execution can't be read any more.
+ * @param {string} id
+ * @param {Leaves["typed"]} typed
+ * @returns {ExecuteRefusal | null}
+ */
+const passwordUnavailable = (id, { missing }) =>
+  (missing === null ? null : { code: "password_unavailable", execution_id: id, access: missing, hint: unreadableTypedPassword(missing) });
+
+/**
+ * What stops `release` and `ingest`: a report nobody recorded that can't be masked now.
+ * @param {string} id
+ * @param {Pick<Leaves, "report" | "typed">} leaves
+ * @returns {ExecuteRefusal | null}
+ */
+const unmaskableReport = (id, { report, typed }) => (report === null ? null : passwordUnavailable(id, typed));
+
+/**
+ * The result of an Execution as `summaryOf` takes it, with the rows that were blocked at planning.
+ * @param {ManualQueueItem} item
+ * @param {RecordedCase} result
+ */
+const reportedCase = (item, result) => ({
+  id: result.id,
+  status: result.status,
+  ...(item.rows && { rows: item.rows.map((row) => ({ name: row.name, status: row.blocked ? "blocked" : result.rows?.find((r) => r.name === row.name)?.status ?? "incomplete" })) }),
+});
+
+/**
+ * Executes `qa.mjs execute record <execution-id> --dir <run-dir>`: records what the Tester's report
+ * and the guard say (`execution-result.mjs`, ADR-0096). Nothing else has a say in it.
+ * @param {ExecuteDeps} deps
+ * @param {string[]} positionals
  * @param {V2Context} ctx
  * @returns {V2Result}
  */
-function runRecord(deps, ctx) {
-  const rawDir = readOptionalStringOption(ctx, "dir", "record");
-  if (rawDir === undefined) {
-    throw usageError("`execute record` requires `--dir <run-dir>`.", { mode: "execute", action: "record" });
-  }
-  const rawInputOpt = readOptionalStringOption(ctx, "input", "record");
-  if (rawInputOpt === undefined) {
-    throw usageError("`execute record` requires `--input <file>`.", { mode: "execute", action: "record" });
-  }
-
-  const loaded = loadRunAndDispatch(deps, rawDir, ctx.cwd, "record");
+function runRecord(deps, [executionId], ctx) {
+  const loaded = loadRun(ctx, "record");
   if (!loaded.ok) return loaded.result;
-  const { runDir, manifest, state } = loaded;
+  const { runDir, run } = loaded;
 
-  /** @type {unknown} */
-  let payload;
-  try {
-    payload = JSON.parse(ctx.readInput());
-  } catch (err) {
-    if (isUsageError(err)) throw err;
-    return refuse("record", {
-      code: "execute_invalid_payload",
-      hint: "`--input` file must contain valid JSON `{ execution_id, status, cases, summary?, report_path? }`.",
-    });
-  }
+  const notInFlight = () => refuse("record", {
+    code: "execution_not_in_flight",
+    execution_id: executionId,
+    hint: `Execution \`${executionId}\` is not in flight in \`${runDir}\`: it has its result, has not started, or is not in this Run. \`execute status\` shows which.`,
+  });
+  const item = run.manual_queue.find((m) => m.id === executionId);
+  if (!item || item.status !== "in_flight") return notInFlight();
 
-  if (
-    !isPlainObject(payload) ||
-    typeof payload.execution_id !== "string" ||
-    payload.execution_id.trim() === "" ||
-    typeof payload.status !== "string" ||
-    !VALID_RECORD_STATUSES.has(payload.status) ||
-    !Array.isArray(payload.cases) ||
-    payload.cases.length === 0
-  ) {
-    return refuse("record", {
-      code: "execute_invalid_payload",
-      hint: "`execute record` requires `{ execution_id, status: passed|failed|blocked|incomplete, cases: [...] }`.",
-    });
-  }
-
-  const executionId = payload.execution_id.trim();
-  const status = /** @type {"passed" | "failed" | "blocked" | "incomplete"} */ (payload.status);
-  const item = manifest.manual_queue.find((m) => m.id === executionId);
-  const unit = state.units.find((u) => u.id === executionId);
-  if (!item || !unit || unit.status !== "in_flight") {
-    return refuse("record", {
-      code: "execute_invalid_payload",
+  const scrub = makeScrubber(deps, run.root);
+  // Without a valid report the Tester can still submit one, so its Execution is not closed.
+  const ended = endExecution(deps, runDir, run, item, ({ guard, guardError, typed, derived: { problems } }) => {
+    if (guard === null) return { code: "run_dir_invalid", execution_id: executionId, hint: guardError ?? "" };
+    // The Run keeps the texts masked: a password typed in this Execution may be gone by `ingest`.
+    const unavailable = passwordUnavailable(executionId, typed);
+    if (unavailable !== null || problems === null) return unavailable;
+    // A YAML problem quotes its line.
+    const shown = problems.map((p) => ({ ...p, message: scrub(typed.mask(p.message)) }));
+    return {
+      code: "report_invalid",
       execution_id: executionId,
-      hint: `Execution \`${executionId}\` is not currently in flight in \`${runDir}\`.`,
-    });
-  }
+      problems: shown,
+      hint: `Execution \`${executionId}\` has no valid report, so it stays in flight. ${shown.map((p) => (p.line ? `line ${p.line}: ${p.message}` : p.message)).join(" ")} ${guard.closed
+        ? "Its Tester can't submit one any more, because an `execute release` or `execute ingest` was cut off: run that again."
+        : "Its Tester has to submit one with `tester report`."}`,
+    };
+  });
+  if (ended.refusal !== null) return refuse("record", ended.refusal);
+  const { guard, typed, derived: { result } } = ended;
 
-  if (payload.summary !== undefined && typeof payload.summary !== "string") {
-    return refuse("record", {
-      code: "execute_invalid_payload",
-      field: "summary",
-      hint: "`summary` must be a string when provided.",
-    });
-  }
+  const { remaining } = settleExecution(runDir, executionId, { status: result.status, cases: [maskResult(result, (text) => scrub(typed.mask(text)))], at: deps.now().toISOString() });
+  // Another `execute record` or `execute release` was first.
+  if (remaining === null) return notInFlight();
+  if (guard !== null) closeGuardBrowsers(deps, run.root, executionDir(runDir, executionId), guard, ctx.env);
 
-  if (payload.report_path !== undefined) {
-    if (typeof payload.report_path !== "string" || payload.report_path.trim() === "") {
-      return refuse("record", {
-        code: "execute_invalid_payload",
-        field: "report_path",
-        hint: "`report_path` must be a non-empty file path when provided.",
-      });
-    }
-    const absReport = resolve(ctx.cwd, payload.report_path.trim());
-    if (!deps.fs.exists(absReport)) {
-      return refuse("record", {
-        code: "execute_invalid_payload",
-        field: "report_path",
-        path: payload.report_path,
-        hint: `Report file \`${payload.report_path}\` does not exist.`,
-      });
-    }
-    /** @type {string} */
-    let text;
-    try {
-      text = deps.fs.readFile(absReport, "utf8");
-      if (text.trim() === "") {
-        return refuse("record", {
-          code: "execute_invalid_payload",
-          field: "report_path",
-          hint: `Report file \`${payload.report_path}\` is empty.`,
-        });
-      }
-    } catch {
-      return refuse("record", {
-        code: "execute_invalid_payload",
-        field: "report_path",
-        hint: `Report file \`${payload.report_path}\` cannot be read.`,
-      });
-    }
-    const execDirForReport = executionDir(runDir, executionId);
-    /** @type {ExecutionGuard | null} */
-    let guard = null;
-    try {
-      guard = readGuard(execDirForReport);
-    } catch (err) {
-      return refuse("record", {
-        code: "execute_invalid_payload",
-        field: "report_path",
-        hint: err instanceof Error ? err.message : `Cannot read execution guard in \`${execDirForReport}\`.`,
-      });
-    }
-    if (guard !== null) {
-      const reportCheck = validateTesterReportContent(text, guard);
-      if (!reportCheck.ok) {
-        return refuse("record", {
-          code: "execute_invalid_payload",
-          field: "report_path",
-          problems: reportCheck.problems,
-          hint: reportCheck.problems[0]?.message ?? "Report file does not match the v2 Tester report format.",
-        });
-      }
-    }
-  }
-
-  /** @type {Array<{ id: string, status: "passed" | "failed" | "blocked" | "incomplete", seen: string | null, actual: string | null }>} */
-  const recordedCases = [];
-  for (const rawCase of payload.cases) {
-    if (
-      !isPlainObject(rawCase) ||
-      typeof rawCase.id !== "string" ||
-      !CASE_ID.test(rawCase.id) ||
-      rawCase.id !== item.case_id ||
-      typeof rawCase.status !== "string" ||
-      !VALID_RECORD_STATUSES.has(rawCase.status) ||
-      (rawCase.seen !== undefined && rawCase.seen !== null && typeof rawCase.seen !== "string") ||
-      (rawCase.actual !== undefined && rawCase.actual !== null && typeof rawCase.actual !== "string")
-    ) {
-      return refuse("record", {
-        code: "execute_invalid_payload",
-        execution_id: executionId,
-        hint: `Each \`cases[]\` entry must specify \`id: ${item.case_id}\`, valid \`status\`, and optional \`seen\`/\`actual\` strings.`,
-      });
-    }
-    for (const field of /** @type {const} */ (["seen", "actual"])) {
-      const value = rawCase[field];
-      if (typeof value === "string" && value.length > EXECUTION_TEXT_MAX) {
-        return refuse("record", {
-          code: "execute_invalid_payload",
-          execution_id: executionId,
-          case_id: item.case_id,
-          field,
-          length: value.length,
-          max: EXECUTION_TEXT_MAX,
-          hint: `\`${field}\` exceeds ${EXECUTION_TEXT_MAX} characters (${value.length}); summarize concisely within ${EXECUTION_TEXT_MAX} characters.`,
-        });
-      }
-    }
-    recordedCases.push({
-      id: rawCase.id,
-      status: /** @type {"passed" | "failed" | "blocked" | "incomplete"} */ (rawCase.status),
-      seen: typeof rawCase.seen === "string" ? rawCase.seen : null,
-      actual: typeof rawCase.actual === "string" ? rawCase.actual : null,
-    });
-  }
-
-  // Release Access note lock and settle dispatch unit via `../dispatch.mjs` + `../execute-state.mjs`.
-  settle(state, unit, { status, usable: true, retryable: false }, deps.now().getTime());
-  for (const [acc, held] of Object.entries(state.locks)) {
-    held.holders = held.holders.filter((h) => h !== executionId);
-    if (held.holders.length === 0) delete state.locks[acc];
-  }
-  saveState(runDir, state);
-
-  item.status = "recorded";
-  item.result_status = status;
-  item.recorded_cases = recordedCases;
-  item.summary = typeof payload.summary === "string" ? payload.summary : null;
-  item.finished_at = deps.now().toISOString();
-  writeJsonAtomic(join(runDir, RUN_FILE), manifest);
-
-  const execDir = executionDir(runDir, executionId);
-  try {
-    const guard = readGuard(execDir);
-    if (guard) {
-      closeGuardBrowsers(deps, ctx.root, execDir, guard, ctx.env, { markClosed: true });
-    }
-  } catch {
-    // Best-effort guard closure on record.
-  }
-
-  const remaining = state.units.filter((u) => u.status === "queued" || u.status === "in_flight").length;
-
+  const working = deps.loadWorkingGraph(run.root, deps.fs);
   return {
     exit: 0,
     json: {
@@ -2764,27 +2995,191 @@ function runRecord(deps, ctx) {
       action: "record",
       ok: true,
       execution_id: executionId,
-      status,
+      status: result.status,
       remaining,
+      ...("refusal" in working ? {} : summaryOf(working.graph, working.project.version, { cases: [reportedCase(item, result)] })),
+    },
+  };
+}
+
+/**
+ * Executes `qa.mjs execute release <execution-id> --dir <run-dir> [--requeue]`: ends one Execution with
+ * what its Tester left, which frees its Access notes. The order makes a cut-off safe to repeat: first the
+ * Tester is shut out, then the Run is changed, last the browser is closed. For one that has ended already
+ * it closes what is left open and says how it ended.
+ * `--requeue` puts the Test Case back in the queue instead, and only when the Tester never acted. That
+ * holds for one already recorded too: nothing it did could be repeated.
+ * @param {ExecuteDeps} deps
+ * @param {string[]} positionals
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runRelease(deps, [executionId], ctx) {
+  const loaded = loadRun(ctx, "release");
+  if (!loaded.ok) return loaded.result;
+  const { runDir, run } = loaded;
+  const requeue = ctx.options.requeue === true;
+
+  const item = [...run.manual_queue, ...(run.requeued ?? [])].find((m) => m.id === executionId);
+  if (!item || item.status === "queued" || item.status === "blocked") {
+    return refuse("release", {
+      code: "execution_not_in_flight",
+      execution_id: executionId,
+      ...(item && { state: item.status }),
+      hint: !item
+        ? `Execution \`${executionId}\` is not in the Run in \`${runDir}\`. \`execute status\` lists those that are.`
+        : item.status === "queued"
+          ? `Execution \`${executionId}\` has not started, so it holds no Access note and there is nothing to release. \`execute next\` starts it when its turn comes.`
+          : `Execution \`${executionId}\` was blocked at planning and never starts, so there is nothing to release: ${item.blocked}.`,
+    });
+  }
+
+  const wasOpen = item.status === "in_flight";
+  const requeues = requeue && item.status !== "requeued";
+  const ended = endExecution(deps, runDir, run, item, (leaves) => {
+    if (!requeues) return wasOpen ? unmaskableReport(executionId, leaves) : null;
+    const record = `executions/${run.run_id}.md`;
+    // Written where `execute ingest` ran, which may be another checkout than the plan's or this one.
+    if ([run.root, ctx.root].some((root) => deps.fs.exists(join(root, record)))) {
+      return { code: "execution_exists", path: record, hint: `This Run was ingested, and its record \`${record}\` is written once, so a new result could not be added. Plan the Test Case again with \`execute plan\`.` };
+    }
+    if (!leaves.derived.acted) return null;
+    return {
+      code: "execution_acted",
+      execution_id: executionId,
+      hint: `${leaves.guard === null ? `What the Tester of \`${executionId}\` did can't be read, so it may have acted` : `The Tester of \`${executionId}\` acted, or may have`}: running the Test Case again could repeat a change in the application. Nothing was changed. ${wasOpen
+        ? "Release it without `--requeue` to end it; after `execute ingest`, `execute plan --rerun` can run it again."
+        : "It keeps its result."}`,
+    };
+  });
+  if (ended.refusal !== null) return refuse("release", ended.refusal);
+  const { guard, typed, derived } = ended;
+
+  let requeuedAs = item.requeued_as;
+  let [result] = item.recorded_cases ?? [];
+  if (requeues || wasOpen) {
+    const at = deps.now().toISOString();
+    if (requeues) {
+      requeuedAs = requeueExecution(runDir, executionId, at).requeued_as ?? undefined;
+    } else {
+      const scrub = makeScrubber(deps, run.root);
+      result = maskResult(derived.result, (text) => scrub(typed.mask(text)));
+    }
+    const changed = requeues ? requeuedAs !== undefined : settleExecution(runDir, executionId, { status: result.status, cases: [result], at }).remaining !== null;
+    // Another command ended it first: say how.
+    if (!changed) return runRelease(deps, [executionId], ctx);
+  }
+  if (guard !== null) closeGuardBrowsers(deps, run.root, executionDir(runDir, executionId), guard, ctx.env);
+
+  const answer = { mode: "execute", action: "release", ok: true, execution_id: executionId, case_id: item.case_id };
+  if (requeuedAs !== undefined) {
+    return {
+      exit: 0,
+      json: {
+        ...answer,
+        status: "requeued",
+        requeued_as: requeuedAs,
+        hint: `Its Tester never acted, and can't any more. The Test Case is back in its place in the queue as \`${requeuedAs}\`, and \`execute next\` gives it when its Access notes are free.`,
+      },
+    };
+  }
+  const working = deps.loadWorkingGraph(run.root, deps.fs);
+  return {
+    exit: 0,
+    json: {
+      ...answer,
+      status: result.status,
+      ...(!wasOpen && { already_ended: true }),
+      ...(derived.problems !== null && {
+        ...(derived.acted && { acted_without_report: true }),
+        hint: derived.acted
+          ? `Its Tester acted, or may have, and left no valid report, so nobody listed what it created. Look for that in the application, also by the tag \`qa-${run.run_id}\`, before the Test Case runs again.`
+          : "Its Tester never acted, so the Test Case has no new result and an earlier one stands. `execute release --requeue` puts it back in the queue.",
+      }),
+      ...("refusal" in working ? {} : summaryOf(working.graph, working.project.version, { cases: [reportedCase(item, result)] })),
+    },
+  };
+}
+
+/**
+ * What the Tester of an Execution last asked for, as the guard logged it: typed text is masked there,
+ * and a refused command is shown without its arguments, which nothing has checked.
+ * @param {ExecutionLogEntry} entry
+ * @param {(text: unknown) => string} scrub
+ * @returns {{ n: number, role: string, command: string, status: string }}
+ */
+function shownCommand({ n, role, cmd, args, status }, scrub) {
+  const known = cmd === "request" || TESTER_ALLOWED.some((allowed) => allowed === cmd);
+  const words = status === "refused" ? [cmd] : [cmd, ...args];
+  return { n, role: scrub(role), command: known ? words.map((word) => scrub(word)).join(" ") : "unknown command", status };
+}
+
+/**
+ * Executes `qa.mjs execute status --dir <run-dir>`: every Execution of a Run as it is now. It takes
+ * no lock and changes nothing.
+ * @param {ExecuteDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runStatus(deps, ctx) {
+  const loaded = loadRun(ctx, "status");
+  if (!loaded.ok) return loaded.result;
+  const { runDir, run } = loaded;
+  const scrub = makeScrubber(deps, run.root);
+  // Access notes that can't be read say nothing about which need no login, so each counts as held.
+  const accessSet = deps.readAccessSet(run.root, { checkStanding: false, validate: false });
+  const held = heldNotes(run, exclusiveNotes(accessSet.refusal === null ? accessSet.notes : []));
+
+  const executions = [...run.manual_queue, ...(run.requeued ?? [])].map((item) => {
+    const execDir = executionDir(runDir, item.id);
+    // A queued Execution may have a guard from an `execute next` that was cut off: nothing used it.
+    const { guard, guardError, report } = item.started_at === undefined ? { guard: null, guardError: null, report: null } : readEvidence(deps, execDir);
+    const last = guard?.log?.at(-1);
+    return {
+      id: item.id,
+      case_id: item.case_id,
+      state: item.status,
+      started_at: item.started_at ?? null,
+      finished_at: item.finished_at ?? null,
+      result: item.result_status ?? null,
+      ...(item.blocked !== undefined && { blocked: item.blocked }),
+      ...(item.requeued_as !== undefined && { requeued_as: item.requeued_as }),
+      last_command: last ? shownCommand(last, scrub) : null,
+      valid_report: guard !== null && deriveResult({ report, guard, item, conventions: run.conventions }).problems === null,
+      held_notes: [...held].flatMap(([note, id]) => (id === item.id ? [note] : [])),
+      ...(guardError !== null && { guard_unreadable: true }),
+    };
+  });
+  return {
+    exit: 0,
+    json: {
+      mode: "execute",
+      action: "status",
+      ok: true,
+      run_id: run.run_id,
+      target: run.target.slug,
+      created_at: run.created_at,
+      concurrency_cap: run.concurrency_cap,
+      working: isWorkedOn(runDir),
+      automations: run.automated.map((a) => ({ key: a.key, status: a.status, started_at: a.started_at ?? null })),
+      executions,
     },
   };
 }
 
 /**
  * Executes `qa.mjs execute ingest --dir <run-dir>`.
+ * An Execution still in flight gets the result its report and guard give, as `execute record` would
+ * (`execution-result.mjs`), or what is left to say without a valid report.
  * Stamps `ExecutionDoc.commit_sha` from `manifest.commit_sha` (pinning the QA/automation repository HEAD, ADR-0085).
  * @param {ExecuteDeps} deps
  * @param {V2Context} ctx
  * @returns {V2Result}
  */
 function runIngest(deps, ctx) {
-  const rawDir = readOptionalStringOption(ctx, "dir", "ingest");
-  if (rawDir === undefined) {
-    throw usageError("`execute ingest` requires `--dir <run-dir>`.", { mode: "execute", action: "ingest" });
-  }
-  const loaded = loadRunAndDispatch(deps, rawDir, ctx.cwd, "ingest");
+  const loaded = loadRun(ctx, "ingest");
   if (!loaded.ok) return loaded.result;
-  const { runDir, manifest } = loaded;
+  const { runDir, run: manifest } = loaded;
 
   const repo = deps.git.repositoryOf(ctx.root);
   const currentHead = repo ? deps.git.resolveCommit(repo.top, "HEAD") : null;
@@ -2795,41 +3190,85 @@ function runIngest(deps, ctx) {
   const aliases = manifest.local_origin_aliases ?? [];
   const scrubCommitted = (/** @type {unknown} */ text) => aliasOrigins(scrub(text), aliases);
   const finishedAt = deps.now().toISOString();
+  /** @type {ExecutionInstance | null} */
+  let instance;
+  try {
+    instance = runInstance(manifest);
+  } catch (err) {
+    return refuse("ingest", { code: "run_dir_invalid", dir: runDir, hint: err instanceof Error ? err.message : String(err) });
+  }
 
   /** @type {ExecutionAutomationEntry[]} */
-  const automations = manifest.automated.map((a) => ({
+  const automations = manifest.automated.map((a) => (!isFinished(a) ? {
+    key: scrubCommitted(a.key),
+    status: /** @type {const} */ ("incomplete"),
+    finished_at: finishedAt,
+    diagnostics: [a.status === "running" ? "It was cut off before it gave a result." : "It did not run."],
+  } : {
     key: scrubCommitted(a.key),
     status: a.status,
     finished_at: a.finished_at,
     diagnostics: a.diagnostics.map((d) => scrubCommitted(d)).filter(Boolean),
+    // A row's name is the table's own, already in `.qa/`, and results are matched by it.
+    ...(a.rows && { rows: a.rows.map((row) => ({ name: row.name, status: row.status, diagnostics: row.diagnostics.map((d) => scrubCommitted(d)).filter(Boolean) })) }),
+    ...(a.rows_not_reported && { rows_not_reported: true }),
   }));
 
   /** @type {ExecutionCaseEntry[]} */
   const cases = [];
+  /** Every shared Access note a login used; local-only keys stay out of the record. @param {readonly RunLogin[]} logins */
+  const committedNotes = (logins) => {
+    const keys = logins.flatMap((login) => (login.note_key !== null && login.note_in_shared !== false ? [scrubCommitted(login.note_key)] : [])).join(", ");
+    return { note_key: keys || null };
+  };
+  const setUp = (/** @type {string} */ reason) => scrubCommitted(`${reason}; set it up with /qa-access`);
+  /** What a login missing at planning leaves of a Case or a row. @param {string} reason */
+  const neverRan = (reason) => ({ status: /** @type {const} */ ("blocked"), note_key: null, expected: null, seen: null, actual: setUp(reason) });
+  /** @type {string[]} */
+  const actedWithoutReport = [];
+  // All or none: a refusal should cut off no Tester that is still at work.
+  const all = endAll(deps, runDir, manifest);
+  if (all.refusal !== null) return refuse("ingest", all.refusal);
+  /** What the Run says of each Execution ended here, once the record is written. @type {{ id: string, status: RunResultStatus, cases: RecordedCase[] }[]} */
+  const settled = [];
   for (const item of manifest.manual_queue) {
-    const committedNoteKey = item.note_in_shared === false || item.note_key === null
+    const { blocked } = item;
+    if (blocked !== undefined) {
+      const rows = item.rows?.map((row) => ({ name: row.name, ...neverRan(row.blocked ?? blocked) }));
+      cases.push({ id: item.case_id, ...neverRan(blocked), finished_at: finishedAt, case_digest: item.case_digest, actions: 0, evidence: null, routes: [], ...(rows && { rows }) });
+      continue;
+    }
+    // `execute record` masked its texts already. A report nobody recorded is masked here, or not used.
+    const ended = all.ended.get(item.id) ?? null;
+    const { guard, report } = ended ?? (item.status === "queued" ? { guard: null, report: null } : readEvidence(deps, executionDir(runDir, item.id)));
+    const typed = typedMask(guard);
+    const derived = item.recorded_cases?.length
       ? null
-      : scrubCommitted(item.note_key);
-    if (item.status === "recorded" && item.recorded_cases && item.recorded_cases.length > 0) {
-      for (const rc of item.recorded_cases) {
-        cases.push({
-          id: rc.id,
-          status: rc.status,
-          finished_at: item.finished_at ?? finishedAt,
-          note_key: committedNoteKey,
-          seen: rc.seen === null ? null : scrubCommitted(rc.seen),
-          actual: rc.actual === null ? null : scrubCommitted(rc.actual),
-        });
-      }
-    } else {
-      cases.push({
-        id: item.case_id,
-        status: "incomplete",
-        finished_at: finishedAt,
-        note_key: committedNoteKey,
-        seen: null,
-        actual: null,
+      // A queued Execution never acted, whatever a cut-off `execute next` left in its folder.
+      : deriveResult({ report, guard: item.status === "queued" ? {} : guard, item, conventions: manifest.conventions });
+    if (derived && derived.problems !== null && derived.acted) actedWithoutReport.push(item.case_id);
+    if (ended && derived) settled.push({ id: item.id, status: derived.result.status, cases: [maskResult(derived.result, (text) => scrub(typed.mask(text)))] });
+    for (const result of derived ? [derived.result] : item.recorded_cases ?? []) {
+      const { evidence, rows: ran, ...entry } = maskResult(result, (text) => scrubCommitted(typed.mask(text)));
+      const rows = item.rows?.map((row) => {
+        if (row.blocked !== undefined) return { name: row.name, ...neverRan(row.blocked) };
+        const own = ran?.find((r) => r.name === row.name);
+        return { name: row.name, status: own?.status ?? /** @type {const} */ ("incomplete"), ...committedNotes(row.logins), expected: own?.expected ?? null, seen: own?.seen ?? null, actual: own?.actual ?? null };
       });
+      cases.push({ ...entry, finished_at: item.finished_at ?? finishedAt, case_digest: item.case_digest, ...committedNotes(item.logins), evidence, ...(rows && { rows }) });
+    }
+  }
+
+  // Before the record is written, so a refused write leaves no session open either.
+  for (const item of [...manifest.manual_queue, ...(manifest.requeued ?? [])]) {
+    const execDir = executionDir(runDir, item.id);
+    try {
+      const guard = readGuard(execDir);
+      if (guard) {
+        closeGuardBrowsers(deps, manifest.root, execDir, guard, ctx.env, { markClosed: true });
+      }
+    } catch {
+      // Best-effort browser session teardown on ingest.
     }
   }
 
@@ -2843,6 +3282,7 @@ function runIngest(deps, ctx) {
     plan_id: manifest.plan_id === null ? null : scrubCommitted(manifest.plan_id),
     ...(manifest.task_id != null && { task_id: scrubCommitted(manifest.task_id) }),
     ...(manifest.local_override === true && { local_override: true }),
+    ...(instance !== null && { instance: scrubInstance(instance, scrubCommitted) }),
     automations,
     cases,
   });
@@ -2850,6 +3290,7 @@ function runIngest(deps, ctx) {
     return refuse("ingest", rendered.refusal);
   }
 
+  const notRun = automations.filter((a) => a.status === "incomplete").map((a) => a.key);
   const relPath = `executions/${manifest.run_id}.md`;
   const writeRes = deps.fs.writeQa({
     root: ctx.root,
@@ -2858,18 +3299,9 @@ function runIngest(deps, ctx) {
   if (!writeRes.ok) {
     return refuse("ingest", writeRes.refusal);
   }
-
-  for (const item of manifest.manual_queue) {
-    const execDir = executionDir(runDir, item.id);
-    try {
-      const guard = readGuard(execDir);
-      if (guard) {
-        closeGuardBrowsers(deps, ctx.root, execDir, guard, ctx.env, { markClosed: true });
-      }
-    } catch {
-      // Best-effort browser session teardown on ingest.
-    }
-  }
+  // After the record, so an ingest that is refused or cut off can be repeated and says the same.
+  for (const { id, ...ended } of settled) settleExecution(runDir, id, { ...ended, at: finishedAt });
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
 
   return {
     exit: 0,
@@ -2882,7 +3314,16 @@ function runIngest(deps, ctx) {
       dirty: finalDirty,
       commit_sha: manifest.commit_sha,
       automations: automations.length,
+      ...(notRun.length > 0 && { automations_not_run: notRun }),
       cases: cases.length,
+      ...(actedWithoutReport.length > 0 && {
+        acted_without_report: {
+          count: actedWithoutReport.length,
+          case_ids: actedWithoutReport,
+          hint: "Each Tester acted, or may have, and left no valid report. They are recorded as blocked: look for what they left in the application, then run them again.",
+        },
+      }),
+      ...("refusal" in working ? {} : summaryOf(working.graph, working.project.version, { cases, automations })),
     },
   };
 }
@@ -2890,12 +3331,12 @@ function runIngest(deps, ctx) {
 /**
  * Checks whether `outPath` resolves inside any forbidden `baseDirs` (such as `.qa/` or a
  * repository root) or traverses an unsafe/dangling symlink.
- * @param {ExecuteDeps} deps
+ * @param {{ fs: Pick<ExecuteFsDeps, "lstat"> }} deps
  * @param {readonly string[]} baseDirs
  * @param {string} outPath
  * @returns {boolean}
  */
-function isProofOutForbidden(deps, baseDirs, outPath) {
+export function isProofOutForbidden(deps, baseDirs, outPath) {
   for (const baseDir of baseDirs) {
     if (resolvesInside(baseDir, outPath)) return true;
     const resolved = resolveRealPath(baseDir, outPath);
@@ -2912,12 +3353,12 @@ function isProofOutForbidden(deps, baseDirs, outPath) {
 
 /**
  * Atomically writes UTF-8 text to `outPath` via temp + rename.
- * @param {ExecuteDeps} deps
+ * @param {{ fs: Pick<ExecuteFsDeps, "mkdir" | "writeFile" | "rename" | "rm"> }} deps
  * @param {string} outPath
  * @param {string} text
  * @returns {void}
  */
-function writeTextFileAtomic(deps, outPath, text) {
+export function writeTextFileAtomic(deps, outPath, text) {
   deps.fs.mkdir(dirname(outPath), { recursive: true });
   const temp = `${outPath}.tmp.${process.pid}`;
   try {
@@ -3089,35 +3530,9 @@ function runProof(deps, ctx) {
   }
   const outOpt = readOptionalStringOption(ctx, "out", "proof");
 
-  /** @type {ExecutionDoc[]} */
-  const docs = [];
-  for (const rawPath of execPaths) {
-    const cwdCandidate = resolve(ctx.cwd, rawPath);
-    const qaCandidate = resolve(ctx.root, rawPath);
-    const absPath = deps.fs.exists(cwdCandidate) || !deps.fs.exists(qaCandidate) ? cwdCandidate : qaCandidate;
-    /** @type {string} */
-    let rawText;
-    try {
-      rawText = deps.fs.readFile(absPath, "utf8");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      return refuse("proof", {
-        code: "proof_invalid",
-        path: rawPath,
-        hint: `Cannot read execution record \`${rawPath}\`: ${msg}`,
-      });
-    }
-    const parsed = parseExecution(rawText);
-    if (!parsed.ok) {
-      return refuse("proof", {
-        code: "proof_invalid",
-        path: rawPath,
-        cause: parsed.refusal.code,
-        hint: parsed.refusal.hint,
-      });
-    }
-    docs.push(parsed.doc);
-  }
+  const read = readExecutionRecords(deps, ctx, execPaths);
+  if (!read.ok) return refuse("proof", read.refusal);
+  const { docs } = read;
 
   const merged = mergeExecutionProofs(docs);
   if (!merged.ok) {
@@ -3161,13 +3576,13 @@ function runProof(deps, ctx) {
 }
 
 /**
- * The `execute` mode for `qa.mjs` (`task-plan`, `plan`, `next`, `record`, `ingest`, `proof`).
+ * The `execute` mode for `qa.mjs` (`task-plan`, `plan`, `run`, `next`, `record`, `release`, `status`, `ingest`, `proof`).
  * @param {ExecuteDeps} [deps]
  * @returns {V2Mode}
  */
 export function executeMode(deps = EXECUTE_DEFAULT_DEPS) {
   return {
-    usage: "execute <task-plan <task-id> [--depth <direct|regression|full>] [--feature <slug>...] [--out <file>] | plan [--plan <release-id> | --task <task-id> | <scope...>] | next --dir <run-dir> | record --dir <run-dir> --input <file> | ingest --dir <run-dir> | proof --execution <path>... [--out <file>]>",
+    usage: "execute <task-plan <task-id> [--depth <direct|regression|full>] [--feature <slug>...] [--out <file>] | plan [--plan <release-id> | --task <task-id> | --rerun <path>... | <scope...>] | run --dir <run-dir> | next --dir <run-dir> | record <execution-id> --dir <run-dir> | release <execution-id> --dir <run-dir> [--requeue] | status --dir <run-dir> | ingest --dir <run-dir> | proof --execution <path>... [--out <file>]>",
     actions: {
       "task-plan": {
         usage: "execute task-plan <task-id> [--depth <direct|regression|full>] [--feature <slug>...] [--out <file>]",
@@ -3180,16 +3595,20 @@ export function executeMode(deps = EXECUTE_DEFAULT_DEPS) {
         run: (args, ctx) => runTaskPlan(deps, args, ctx),
       },
       plan: {
-        usage: "execute plan [--plan <release-id> | --task <task-id> [--depth <direct|regression|full>] | <scope...>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>...] [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>...] [--target <name>] [--mode <auto|browser|api>] [--role <name> | --default-role <name> | --unauthenticated]",
+        usage: "execute plan [--plan <release-id> | --task <task-id> [--depth <direct|regression|full>] | --rerun <execution-path>... | <scope...>] [--risk <high|medium|baseline>]... [--priority <P0|P1|P2|P3|unclassified>...] [--disposition <manual_required|automated_conditional|verified_skip>]... [--feature <slug>...] [--target <name>] [--port <n>] [--source <slug>=<path>... | --run-name <text>] [--mode <auto|browser|api>] [--role <name> | --default-role <name> | --unauthenticated]",
         options: {
           plan: "value",
           task: "value",
+          rerun: "values",
           depth: "value",
           risk: "values",
           priority: "values",
           disposition: "values",
           feature: "values",
           target: "value",
+          port: "value",
+          source: "values",
+          "run-name": "value",
           mode: "value",
           role: "value",
           "default-role": "value",
@@ -3198,23 +3617,44 @@ export function executeMode(deps = EXECUTE_DEFAULT_DEPS) {
         positionals: { min: 0, max: Infinity },
         run: (args, ctx) => runPlan(deps, args, ctx),
       },
+      run: {
+        usage: "execute run --dir <run-dir>",
+        options: { dir: "value" },
+        positionals: { min: 0, max: 0 },
+        run: (_args, ctx) => aloneOnRun(ctx, "run", () => runRun(deps, ctx)),
+      },
       next: {
         usage: "execute next --dir <run-dir>",
         options: { dir: "value" },
         positionals: { min: 0, max: 0 },
-        run: (_args, ctx) => runNext(deps, ctx),
+        run: (_args, ctx) => changingRun("next", () => runNext(deps, ctx)),
       },
       record: {
-        usage: "execute record --dir <run-dir> --input <file>",
-        options: { dir: "value", input: "value" },
+        usage: "execute record <execution-id> --dir <run-dir>",
+        options: { dir: "value" },
+        positionals: { min: 1, max: 1 },
+        run: (args, ctx) => changingRun("record", () => runRecord(deps, args, ctx)),
+      },
+      release: {
+        usage: "execute release <execution-id> --dir <run-dir> [--requeue]",
+        options: { dir: "value", requeue: "flag" },
+        positionals: { min: 1, max: 1 },
+        // Nothing may ingest the Run while a Test Case goes back in its queue.
+        run: (args, ctx) => (ctx.options.requeue === true
+          ? aloneOnRun(ctx, "release", () => runRelease(deps, args, ctx))
+          : changingRun("release", () => runRelease(deps, args, ctx))),
+      },
+      status: {
+        usage: "execute status --dir <run-dir>",
+        options: { dir: "value" },
         positionals: { min: 0, max: 0 },
-        run: (_args, ctx) => runRecord(deps, ctx),
+        run: (_args, ctx) => runStatus(deps, ctx),
       },
       ingest: {
         usage: "execute ingest --dir <run-dir>",
         options: { dir: "value" },
         positionals: { min: 0, max: 0 },
-        run: (_args, ctx) => runIngest(deps, ctx),
+        run: (_args, ctx) => aloneOnRun(ctx, "ingest", () => runIngest(deps, ctx)),
       },
       proof: {
         usage: "execute proof --execution <path>... [--out <file>]",

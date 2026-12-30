@@ -2,9 +2,11 @@
 // The v2 Wave 3b release plan and proof data contract: plan statuses, frontmatter key sets,
 // path predicates, risk/disposition/priority-filter enums, `PLAN_REFUSAL_CODES`, `countPlanCases`,
 // `filterPlanCases`, `sortAndCountPlanCases`, and `validateProofPayload`. Pure: no I/O.
+import { isCaseDigest } from "./case-digest.mjs";
 import { byCodeUnit } from "./graph.mjs";
 import { isValidHardenedId } from "./id-rules.mjs";
 import { CASE_ID } from "./keys.mjs";
+import { worstStatus } from "./row-results.mjs";
 import { CASE_PRIORITY_VALUES, toPosix } from "./schema.mjs";
 import { SOURCE_REPO_REFUSAL_CODES } from "./schema-guard.mjs";
 
@@ -134,18 +136,27 @@ import { SOURCE_REPO_REFUSAL_CODES } from "./schema-guard.mjs";
  */
 
 /**
- * One automation run outcome inside a `--proof <file>` JSON payload.
+ * One automation run outcome inside a `--proof <file>` JSON payload. `rows` holds one result per
+ * "Repeat for" row, keyed by the row's name (schema_version 11).
  * @typedef {{
  *   key: string,
  *   status: AutomationProofStatus,
+ *   rows?: Array<{ name: string, status: AutomationProofStatus }>,
  * }} AutomationProofEntry
  */
 
 /**
- * One test case outcome inside a `--proof <file>` JSON payload.
+ * One test case outcome inside a `--proof <file>` JSON payload, with its rows as above.
+ * `case_digest` is the digest of the text a result was run with (`case-digest.mjs`): of each row, or
+ * of the case when it has no rows. `unnamed_mocks`, beside a pass in the same way, holds the endpoints
+ * its Tester mocked that nothing named (`mocked-routes.mjs`). `replaced_status` says that this pass replaced such a result.
  * @typedef {{
  *   id: string,
  *   status: CaseProofStatus,
+ *   case_digest?: string,
+ *   unnamed_mocks?: string[],
+ *   rows?: Array<{ name: string, status: CaseProofStatus, case_digest?: string, unnamed_mocks?: string[] }>,
+ *   replaced_status?: "failed" | "blocked",
  * }} CaseProofEntry
  */
 
@@ -523,6 +534,27 @@ export function sortAndCountPlanCases(rows, unautomatedBaselineP0 = 0) {
 }
 
 /**
+ * What a proof says of how a manual result came about, in a case or in one of its rows.
+ * @typedef {Pick<CaseProofEntry, "case_digest" | "unnamed_mocks">} CaseRunFacts
+ */
+
+/** What each of those fields must be when it is there. */
+const RUN_FACT_FORMATS = Object.freeze({
+  case_digest: { valid: isCaseDigest, format: "must be 64 lowercase hex characters when provided" },
+  unnamed_mocks: {
+    valid: (/** @type {unknown} */ value) => Array.isArray(value) && value.every((pattern) => typeof pattern === "string" && pattern.trim() !== ""),
+    format: "must be a list of non-empty strings when provided",
+  },
+});
+const RUN_FACTS = /** @type {const} */ (["case_digest", "unnamed_mocks"]);
+
+/** The first of those fields with a value it can't have. @param {Record<string, unknown>} entry */
+const badRunFact = (entry) => RUN_FACTS.find((field) => entry[field] !== undefined && !RUN_FACT_FORMATS[field].valid(entry[field]));
+
+/** Those fields of a checked entry. @param {Record<string, unknown>} entry @returns {CaseRunFacts} */
+const runFacts = (entry) => Object.fromEntries(RUN_FACTS.flatMap((field) => (entry[field] === undefined ? [] : [[field, entry[field]]])));
+
+/**
  * Validates a parsed `--proof <file>` JSON payload fail-closed.
  * Enforces a full 40- or 64-character hex `commit_sha`, separate status enums for `automations`
  * and `cases`, valid `CASE_ID` keys, duplicate rejection, and a non-empty union of entries.
@@ -541,14 +573,12 @@ export function validateProofPayload(raw) {
   }
   const commit_sha = raw.commit_sha.toLowerCase();
 
-  /** @type {AutomationProofEntry[]} */
-  const automations = [];
+  /** @type {Map<string, FoldedEntry>} */
+  const byKey = new Map();
   if (raw.automations !== undefined) {
     if (!Array.isArray(raw.automations)) {
       return invalidProof("Proof `automations` must be an array when provided.", { field: "automations" });
     }
-    /** @type {Set<string>} */
-    const seenKeys = new Set();
     for (let i = 0; i < raw.automations.length; i++) {
       const entry = raw.automations[i];
       if (!isPlainObject(entry)) {
@@ -563,25 +593,26 @@ export function validateProofPayload(raw) {
           { field: "automations", index: i, key: entry.key, status: entry.status },
         );
       }
-      if (seenKeys.has(entry.key)) {
+      const rows = validateProofRows(entry, `automations[${i}]`, isAutomationProofStatus, AUTOMATION_PROOF_STATUSES);
+      if (rows && "refusal" in rows) return { ok: false, refusal: rows.refusal };
+      if (!foldProofEntry(byKey, entry.key, entry.status, entry.row, rows?.rows)) {
         return invalidProof(`Duplicate automation key \`${entry.key}\` in proof payload.`, {
           field: "automations",
           key: entry.key,
         });
       }
-      seenKeys.add(entry.key);
-      automations.push({ key: entry.key, status: entry.status });
     }
   }
+  const automations = /** @type {AutomationProofEntry[]} */ ([...byKey].map(([key, { status, rows }]) => ({ key, status, ...(rows && { rows }) })));
 
-  /** @type {CaseProofEntry[]} */
-  const cases = [];
+  /** @type {Map<string, FoldedEntry>} */
+  const byCase = new Map();
+  /** @type {Map<string, CaseRunFacts & Pick<CaseProofEntry, "replaced_status">>} */
+  const caseFacts = new Map();
   if (raw.cases !== undefined) {
     if (!Array.isArray(raw.cases)) {
       return invalidProof("Proof `cases` must be an array when provided.", { field: "cases" });
     }
-    /** @type {Set<string>} */
-    const seenIds = new Set();
     for (let i = 0; i < raw.cases.length; i++) {
       const entry = raw.cases[i];
       if (!isPlainObject(entry)) {
@@ -596,16 +627,30 @@ export function validateProofPayload(raw) {
           { field: "cases", index: i, id: entry.id, status: entry.status },
         );
       }
-      if (seenIds.has(entry.id)) {
+      const rows = validateProofRows(entry, `cases[${i}]`, isCaseProofStatus, CASE_PROOF_STATUSES, { facts: true });
+      if (rows && "refusal" in rows) return { ok: false, refusal: rows.refusal };
+      const bad = badRunFact(entry);
+      if (bad) {
+        return invalidProof(`Proof \`cases[${i}].${bad}\` ${RUN_FACT_FORMATS[bad].format}.`, { field: "cases", index: i, id: entry.id });
+      }
+      if (entry.replaced_status !== undefined && entry.replaced_status !== "failed" && entry.replaced_status !== "blocked") {
+        return invalidProof(`Proof \`cases[${i}].replaced_status\` must be failed or blocked when provided.`, { field: "cases", index: i, id: entry.id });
+      }
+      if (!foldProofEntry(byCase, entry.id, entry.status, entry.row, rows?.rows)) {
         return invalidProof(`Duplicate case ID \`${entry.id}\` in proof payload.`, {
           field: "cases",
           id: entry.id,
         });
       }
-      seenIds.add(entry.id);
-      cases.push({ id: entry.id, status: entry.status });
+      caseFacts.set(entry.id, {
+        ...caseFacts.get(entry.id),
+        // What an entry that names its `row` says belongs to that row.
+        ...(entry.row === undefined && runFacts(entry)),
+        ...(entry.replaced_status !== undefined && { replaced_status: entry.replaced_status }),
+      });
     }
   }
+  const cases = /** @type {CaseProofEntry[]} */ ([...byCase].map(([id, { status, rows }]) => ({ id, status, ...(rows && { rows }), ...caseFacts.get(id) })));
 
   if (automations.length === 0 && cases.length === 0) {
     return invalidProof("Proof payload must include at least one automation or case result.");
@@ -627,6 +672,78 @@ export function validateProofPayload(raw) {
  */
 function isPlainObject(value) {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * The entries of one Automation key or Test Case, folded. `whole` marks an entry without a `row`,
+ * and `listed` one with a `rows` list. Statuses are the validated ones of an Automation or a Case.
+ * @typedef {{ status: string, rows: Array<{ name: string, status: string }> | undefined, whole: boolean, listed: boolean }} FoldedEntry
+ */
+
+/**
+ * The optional row results of one proof entry: its `rows` list, non-empty with unique names, or the
+ * one `row` it names, as an entry of a results file does. `undefined` when it has neither.
+ * @template {string} S
+ * @param {Record<string, unknown>} entry
+ * @param {string} field
+ * @param {(status: unknown) => status is S} isStatus
+ * @param {readonly string[]} statuses
+ * @param {{ facts?: boolean }} [options] `facts` for a case, whose rows can say how they were run.
+ * @returns {{ rows: Array<{ name: string, status: S } & CaseRunFacts> } | { refusal: PlanRefusal } | undefined}
+ */
+function validateProofRows(entry, field, isStatus, statuses, { facts = false } = {}) {
+  // An entry that names its `row` is checked by the caller, which refuses a bad one.
+  const factsOf = (/** @type {Record<string, unknown>} */ of) => (facts ? runFacts(of) : {});
+  const no = (/** @type {string} */ at, /** @type {string} */ what) => ({ refusal: invalidProof(`Proof \`${at}\` ${what}.`, { field: at }).refusal });
+  if (entry.row !== undefined) {
+    if (entry.rows !== undefined) return no(field, "takes `row` or `rows`, not both");
+    if (typeof entry.row !== "string" || entry.row.trim() === "") return no(`${field}.row`, "must be a non-empty string when provided");
+    return { rows: [{ name: entry.row, status: /** @type {S} */ (entry.status), ...factsOf(entry) }] };
+  }
+  const raw = entry.rows;
+  if (raw === undefined) return undefined;
+  const at = `${field}.rows`;
+  if (!Array.isArray(raw) || raw.length === 0) return no(at, "must be a non-empty array when provided");
+  /** @type {Array<{ name: string, status: S } & CaseRunFacts>} */
+  const rows = [];
+  /** @type {Set<string>} */
+  const names = new Set();
+  for (const row of raw) {
+    if (!isPlainObject(row) || typeof row.name !== "string" || row.name.trim() === "") return no(at, "entries need a non-empty string `name`");
+    if (!isStatus(row.status)) return no(at, `entries need a \`status\` of ${statuses.join(", ")}`);
+    const bad = facts ? badRunFact(row) : undefined;
+    if (bad) return no(at, `entries have \`${bad}\`, which ${RUN_FACT_FORMATS[bad].format}`);
+    if (names.has(row.name)) return no(at, `lists row \`${row.name}\` twice`);
+    names.add(row.name);
+    rows.push({ name: row.name, status: row.status, ...factsOf(row) });
+  }
+  return { rows };
+}
+
+/**
+ * Adds one validated entry to those of its key or case. Entries that each name a `row` fold into one
+ * with those rows and the worst of their statuses, and one without a row may stand beside them.
+ * @param {Map<string, FoldedEntry>} byId
+ * @param {string} id
+ * @param {string} status
+ * @param {unknown} row the entry's `row`
+ * @param {Array<{ name: string, status: string }> | undefined} rows
+ * @returns {boolean} `false` for a duplicate entry.
+ */
+function foldProofEntry(byId, id, status, row, rows) {
+  const whole = row === undefined;
+  const listed = whole && rows !== undefined;
+  const prior = byId.get(id);
+  if (!prior) {
+    byId.set(id, { status, rows, whole, listed });
+    return true;
+  }
+  // An entry with a `rows` list is the whole result, so nothing joins it.
+  if (listed || prior.listed || (whole && prior.whole) || prior.rows?.some((r) => r.name === row)) return false;
+  prior.status = worstStatus([prior.status, status]);
+  prior.rows = [...(prior.rows ?? []), ...(rows ?? [])];
+  prior.whole ||= whole;
+  return true;
 }
 
 /**

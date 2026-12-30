@@ -14,8 +14,8 @@ export { inspectRepository, inspectRepoWithFallback, repositoryOf, scrubGitStder
  */
 
 /**
- * `.qa/`'s files and `features/` symlinks at a commit.
- * @typedef {{ files: QaFiles, symlinks: Set<string> }} QaTree
+ * `.qa/`'s files, blob SHAs, and `features/` symlinks at a commit.
+ * @typedef {{ files: QaFiles, blobShas: Map<string, string>, symlinks: Set<string> }} QaTree
  */
 
 /**
@@ -62,12 +62,14 @@ export function firstParentTouchingResult(dir, tip, paths) {
 const qaByCommit = new Map();
 
 /**
- * Every `.md` file under `.qa/` at `commit` (extension matched case-insensitively), as rel path ->
- * text, in a stable order, plus the rel paths of every symlink at or under `features`, or an
- * explicit error when git cannot list or read them. Each call returns its own map and set.
+ * Every graph and legacy `.md` file under `.qa/` at `commit` (`project.md`, depth-2
+ * `features/<name>.md`, and depth-3 `features/<feature>/<name>.md`, extension matched
+ * case-insensitively), as rel path -> text and rel path -> blob SHA, in a stable order, plus the
+ * rel paths of every symlink at or under `features`, or an explicit error when git cannot list or
+ * read them. Each call returns its own maps and set.
  * @param {Repository | null} repo
  * @param {string | null | undefined} commit
- * @returns {{ ok: true, files: QaFiles, symlinks: Set<string> } | { ok: false, error: string }}
+ * @returns {{ ok: true, files: QaFiles, blobShas: Map<string, string>, symlinks: Set<string> } | { ok: false, error: string }}
  */
 export function readQaAtResult(repo, commit) {
   if (!repo || !commit) return { ok: false, error: !repo ? "not inside a git repository" : "missing commit" };
@@ -77,24 +79,57 @@ export function readQaAtResult(repo, commit) {
   if (!entry) {
     const res = readFromGitResult(repo, commit);
     if (!res.ok) return res;
-    entry = { files: res.files, symlinks: res.symlinks };
+    entry = { files: res.files, blobShas: res.blobShas, symlinks: res.symlinks };
     if (/^[0-9a-f]{40,64}$/.test(commit)) qaByCommit.set(key, entry);
   }
-  return { ok: true, files: new Map(entry.files), symlinks: new Set(entry.symlinks) };
+  return {
+    ok: true,
+    files: new Map(entry.files),
+    blobShas: new Map(entry.blobShas),
+    symlinks: new Set(entry.symlinks),
+  };
 }
 
 /**
- * `readQaAtResult`'s files, or an explicit error when git cannot list or read them.
+ * Whether `rel` (relative to `.qa/`) is `project.md`, a depth-2 `features/<name>.md` (legacy
+ * layout check), or a depth-3 `features/<feature>/<name>.md` (rules/scenarios/invalid rules).
+ * @param {string} rel
+ * @returns {boolean}
+ */
+function isGraphMdRel(rel) {
+  return (
+    rel === "project.md" ||
+    /^features\/[^/]+\.md$/i.test(rel) ||
+    /^features\/[^/]+\/[^/]+\.md$/i.test(rel)
+  );
+}
+
+/**
+ * `readQaAtResult`'s files and blob SHAs, or an explicit error when git cannot list or read them.
  * @param {Repository} repo
  * @param {string} commit
- * @returns {{ ok: true, files: QaFiles, symlinks: Set<string> } | { ok: false, error: string }}
+ * @returns {{ ok: true, files: QaFiles, blobShas: Map<string, string>, symlinks: Set<string> } | { ok: false, error: string }}
  */
 function readFromGitResult(repo, commit) {
   /** @type {QaFiles} */
   const files = new Map();
+  /** @type {Map<string, string>} */
+  const blobShas = new Map();
   /** @type {Set<string>} */
   const symlinks = new Set();
-  const ls = runGitBuffer(repo.top, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", repo.prefix || "."]);
+  const pathspecs = repo.prefix
+    ? [`${repo.prefix}project.md`, `${repo.prefix}features`]
+    : ["project.md", "features"];
+  const ls = runGitBuffer(repo.top, [
+    "--literal-pathspecs",
+    "ls-tree",
+    "-r",
+    "-z",
+    "--full-tree",
+    commit,
+    "--",
+    ...pathspecs,
+  ]);
   if (ls.status !== 0 || ls.error) return { ok: false, error: gitReason(ls, "ls-tree") };
   /** @type {Array<{ sha: string, rel: string }>} */
   const blobs = [];
@@ -104,10 +139,12 @@ function readFromGitResult(repo, commit) {
     const rel = m[3].slice(repo.prefix.length);
     if (m[1] === "120000") {
       if (rel === "features" || rel.startsWith("features/")) symlinks.add(rel);
-    } else if (/\.md$/i.test(rel)) blobs.push({ sha: m[2], rel });
+    } else if (isGraphMdRel(rel)) {
+      blobs.push({ sha: m[2], rel });
+    }
   }
   blobs.sort((x, y) => (x.rel < y.rel ? -1 : x.rel > y.rel ? 1 : 0));
-  if (blobs.length === 0) return { ok: true, files, symlinks };
+  if (blobs.length === 0) return { ok: true, files, blobShas, symlinks };
   const cat = runGitBuffer(repo.top, ["cat-file", "--batch"], { input: blobs.map((b) => `${b.sha}\n`).join("") });
   if (cat.status !== 0 || cat.error) return { ok: false, error: gitReason(cat, "cat-file") };
   const out = cat.stdout;
@@ -118,7 +155,8 @@ function readFromGitResult(repo, commit) {
     const size = Number(out.toString("utf8", at, eol).split(" ")[2]);
     if (!Number.isFinite(size)) return { ok: false, error: `git cat-file missing blob ${b.sha}` };
     files.set(b.rel, out.toString("utf8", eol + 1, eol + 1 + size));
+    blobShas.set(b.rel, b.sha);
     at = eol + 1 + size + 1;
   }
-  return { ok: true, files, symlinks };
+  return { ok: true, files, blobShas, symlinks };
 }

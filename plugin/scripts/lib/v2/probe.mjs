@@ -3,15 +3,18 @@
 // (`execution-guard.mjs` + `request-transport.mjs`), installs a stateless all-origin Playwright
 // route blocker on open, resolves read-only `--role` credentials via index-free `access-read.mjs`,
 // isolates sibling target origins onto plain `fetch`, scrubs all outputs, and never touches `.qa/observations/`.
+// `probe open --mode api` records a `header-only` session instead: plain `fetch` only, no `playwright-cli`.
 import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
-import { cliLoginUser, headerCredential, isHeaderOnly, isNoLogin, isRepoRelativePath } from "../access-note.mjs";
+import { cliLoginUser, headerCredential, isHeaderOnly, isNoLogin, isRepoRelativePath, needsBrowserLogin } from "../access-note.mjs";
 import { matchAccessNotes, readAccessNotes, readAccessSet } from "../access-read.mjs";
 import { authFiles, checkoutRoots, credentialEnvRefusal, isGitRepoDir, readSecret, resolveAuthKey } from "../credential-source.mjs";
 import { credentialIn, scrubJsonValue, scrubPageText, scrubText, secretsIn, stripUrlQueries } from "../credentials.mjs";
 import { isMap } from "../dialect.mjs";
 import {
+  BLOCKED_REQUESTS_CODE,
   GUARD_FILE,
+  MAX_BLOCKED,
   admitGuardAction,
   closeBrowserSession,
   executionDir,
@@ -24,6 +27,7 @@ import {
   pageGone,
   playwright,
   readGuard,
+  sectionsOf,
   slugOf,
   sweepStaleRequestFiles,
   withExecutionLock,
@@ -43,6 +47,7 @@ import { usageError } from "./args.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { resolveProbeLoginUrl, runProbeCliLogin, sweepStaleProbeLoginFiles } from "./probe-login.mjs";
 import { filterNotesByOrigin } from "./role-resolve.mjs";
+import { declaredOrigins, targetsAtOrigin } from "./target-instance.mjs";
 
 /** @import { ParsedAccessNote } from "../access-read.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
@@ -56,6 +61,17 @@ import { filterNotesByOrigin } from "./role-resolve.mjs";
  * @type {number}
  */
 export const PROBE_ACTION_CAP = 40;
+
+/**
+ * What a probe session drives: a browser through `playwright-cli`, or plain HTTP alone.
+ * @typedef {"browser" | "api"} ProbeSessionMode
+ */
+
+/**
+ * The accepted `probe open --mode` values; the first is the default.
+ * @type {readonly ProbeSessionMode[]}
+ */
+export const PROBE_SESSION_MODES = Object.freeze(/** @type {const} */ (["browser", "api"]));
 
 /**
  * Refusal codes owned by the `probe` mode.
@@ -88,6 +104,7 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
   "login_expired",
   "off_target_landing",
   "command_not_read_only",
+  "header_only_session",
   "read_only_method_forbidden",
   "read_only_body_forbidden",
   "bad_ref",
@@ -95,6 +112,16 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
   "unreachable",
   "secrets_not_ignored",
 ]);
+
+/**
+ * One request the read-only guard blocked: its method and its path, never its query or origin.
+ * @typedef {{ method: string, path: string }} BlockedRequest
+ */
+
+/**
+ * The blocked requests a read of the browser gave, and why the list may not be whole.
+ * @typedef {{ requests: BlockedRequest[], notes: string[] }} BlockedRequests
+ */
 
 /**
  * Shallow guard shape used at the `probe` dependency seam to stay within the type-depth budget.
@@ -114,6 +141,7 @@ export const PROBE_REFUSAL_CODES = Object.freeze([
  *   log: unknown[],
  *   modal?: boolean,
  *   closed?: boolean,
+ *   blocked_at_open?: BlockedRequests,
  * }} ProbeGuard
  */
 
@@ -202,6 +230,14 @@ const STANDING_CODES = new Set([
 const MAX_LOG_ARGS = 8;
 const MAX_LOG_ARG_LEN = 200;
 const WRITE_FAILED = "the response could not be saved";
+/** The most characters of a path the list of blocked requests shows. */
+const MAX_BLOCKED_PATH = 200;
+
+const BLOCKED_NOTE = {
+  more: `Some blocked requests are left out: the list holds at most ${MAX_BLOCKED}.`,
+  modal: "A dialog is open, so the blocked requests are listed after the next command that runs without one.",
+  unread: "The browser did not return its list of blocked requests.",
+};
 
 /** @type {Record<ExecutionGuardStop, string>} */
 const STOP_WHY = {
@@ -261,6 +297,58 @@ function probeSecrets(deps, root) {
   if (!root) return { knownSecrets: [], headerNames: [] };
   const loaded = deps.loadKnownSecrets(root, undefined, { verifyIgnored: false });
   return { knownSecrets: withTrimmedSecrets(loaded.entries), headerNames: loaded.headerNames };
+}
+
+/**
+ * The path of a blocked request as it may be shown: no origin, query or `;` parameter (a session id
+ * can sit there), scrubbed in the form it was sent and in its decoded form.
+ * @param {string} url
+ * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {readonly string[]} headerNames
+ * @returns {string}
+ */
+function blockedPath(url, knownSecrets, headerNames) {
+  const path = url.replace(/^[a-z][a-z0-9+.-]*:\/\/[^/?#]*/i, "").replace(/[?#].*$/, "").replace(/;[^/]*/g, "") || "/";
+  let decoded = path;
+  try { decoded = decodeURIComponent(path); } catch {}
+  const scrubbed = scrubPageText(decoded, knownSecrets, headerNames);
+  const shown = scrubbed === decoded ? scrubPageText(path, knownSecrets, headerNames) : scrubbed;
+  return shown.length > MAX_BLOCKED_PATH ? `${shown.slice(0, MAX_BLOCKED_PATH)}…` : shown;
+}
+
+/**
+ * One list out of several reads, each method and path once and at most `MAX_BLOCKED` of them.
+ * @param {readonly BlockedRequests[]} reads
+ * @returns {BlockedRequests}
+ */
+function mergeBlocked(reads) {
+  const unique = [...new Map(reads.flatMap((r) => r.requests).map((r) => [`${r.method} ${r.path}`, r])).values()];
+  const notes = new Set(reads.flatMap((r) => r.notes));
+  if (unique.length > MAX_BLOCKED) notes.add(BLOCKED_NOTE.more);
+  return { requests: unique.slice(0, MAX_BLOCKED), notes: [...notes] };
+}
+
+/**
+ * The requests the read-only guard blocked since the last read, or `null` when the browser gave no
+ * list. What it did not give now, a later read gives.
+ * @param {(args: readonly string[]) => ReturnType<typeof playwright>} run
+ * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {readonly string[]} headerNames
+ * @returns {BlockedRequests | null}
+ */
+function readBlocked(run, knownSecrets, headerNames) {
+  const ran = run(["run-code", BLOCKED_REQUESTS_CODE]);
+  if (ran.missing || ran.refused || ran.error) return null;
+  try {
+    /** @type {{ requests: Array<{ method: string, url: string }>, more: boolean }} */
+    const read = JSON.parse(sectionsOf(ran.text).find((s) => s.name === "Result")?.body ?? "");
+    return {
+      requests: read.requests.map((r) => ({ method: r.method, path: blockedPath(r.url, knownSecrets, headerNames) })),
+      notes: read.more ? [BLOCKED_NOTE.more] : [],
+    };
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -421,7 +509,8 @@ function resolveSavedLoginState(deps, root, named, accessKey) {
 
 /**
  * Resolve optional `--role` for `probe open` via index-free `access-read.mjs`, allowing `header_via`,
- * saved `login_state`, CLI-owned password login (`cliLoginUser`), or `via: none`.
+ * saved `login_state`, CLI-owned password login (`cliLoginUser`), or `via: none`. In `api` mode only
+ * `header_via` and `via: none` qualify, and a note's login state or password is never used.
  * @param {ProbeDeps} deps
  * @param {string} root
  * @param {string} urlHref
@@ -429,9 +518,10 @@ function resolveSavedLoginState(deps, root, named, accessKey) {
  * @param {readonly KnownSecretInput[]} knownSecrets
  * @param {readonly ParsedAccessNote[]} [loadedNotes]
  * @param {Record<string, string | undefined>} [env]
+ * @param {ProbeSessionMode} [sessionMode]
  * @returns {{ role: string, acc: string | null, loginStatePath: string | null, hasHeader: boolean, loginUrl: string | null, cliLogin: ProbeCliLoginConfig | null, refusal?: never } | { refusal: V2Result, role?: never, acc?: never, loginStatePath?: never, hasHeader?: never, loginUrl?: never, cliLogin?: never }}
  */
-function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedNotes = undefined, env = undefined) {
+function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedNotes = undefined, env = undefined, sessionMode = "browser") {
   if (roleOption === undefined) {
     return { role: "-", acc: null, loginStatePath: null, hasHeader: false, loginUrl: null, cliLogin: null };
   }
@@ -444,7 +534,7 @@ function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedN
   const matched = deps.matchAccessNotes([uri], notes, { role })[uri];
   if (!matched) {
     return {
-      refusal: refuse("probe_login_required", `No Access note matches ${stripUrlQueries(urlHref)} for role \`${role}\`; configure \`header_via\`, saved \`login_state\`, or a password-based Access note with \`/qa-access\`.`, { role }),
+      refusal: refuse("probe_login_required", `No Access note matches ${stripUrlQueries(urlHref)} for role \`${role}\`; configure ${sessionMode === "api" ? "`header_via` (or `via: none` for a signed-out Role)" : "`header_via`, saved `login_state`, or a password-based Access note"} with \`/qa-access\`.`, { role }),
     };
   }
   if (secretsIn(matched, knownSecrets).length > 0 || credentialIn(JSON.stringify(matched), knownSecrets) !== null) {
@@ -477,11 +567,24 @@ function resolveProbeRole(deps, root, urlHref, roleOption, knownSecrets, loadedN
     hasHeader = true;
   }
 
+  const cliUser = cliLoginUser(matched);
+  if (sessionMode === "api") {
+    if (!needsBrowserLogin(matched)) {
+      return { role, acc: matched.key, loginStatePath: null, hasHeader, loginUrl: null, cliLogin: null };
+    }
+    const opensInBrowser = cliUser !== null || matched.via === "cli:playwright-cli";
+    return {
+      refusal: refuse("probe_login_required", [
+        `Access note \`${matched.key}\` supplies no header credential, which \`--mode api\` needs to act as role \`${role}\`.`,
+        `Add \`header_via\` to it with \`/qa-access\`${opensInBrowser ? ", or open this Role with `--mode browser`" : ""}.`,
+      ].join(" "), { role, access: matched.key }),
+    };
+  }
+
   const origin = new URL(urlHref).origin;
   const ids = isMap(matched.identifiers) ? matched.identifiers : undefined;
   const loginUrl = loginUrlOf({ identifiers: ids }, origin);
 
-  const cliUser = cliLoginUser(matched);
   if (cliUser !== null) {
     const urlCheck = resolveProbeLoginUrl(ids?.login_url, origin);
     if (!urlCheck.ok) {
@@ -621,23 +724,40 @@ function requireProbeDir(ctx, action) {
 }
 
 /**
- * `probe open <url> [--role <name>] [--dir <run-dir>]`
+ * Read `probe open --mode`, defaulting to `browser`.
+ * @param {V2Context} ctx
+ * @returns {ProbeSessionMode}
+ */
+function readSessionMode(ctx) {
+  const raw = ctx.options.mode ?? PROBE_SESSION_MODES[0];
+  const found = PROBE_SESSION_MODES.find((m) => m === raw);
+  if (found === undefined) {
+    throw usageError(`Invalid \`--mode\` value \`${String(raw)}\`; expected one of ${PROBE_SESSION_MODES.join(", ")}.`, {
+      mode: "probe",
+      action: "open",
+      option: "mode",
+    });
+  }
+  return found;
+}
+
+/**
+ * `probe open <url> [--role <name>] [--mode <browser|api>] [--dir <run-dir>]`
  * @param {ProbeDeps} deps
  * @param {string[]} positionals
  * @param {V2Context} ctx
  * @returns {V2Result}
  */
 function runOpen(deps, [rawUrl], ctx) {
+  const sessionMode = readSessionMode(ctx);
   if (ctx.project.invalidTargets.length > 0) {
     return refuse("target_malformed", "`.qa/project.md` has malformed `targets`; fix them before probing.", {
       invalid_targets: ctx.project.invalidTargets,
     });
   }
-  const targetValues = Object.values(ctx.project.targets);
-  if (targetValues.length === 0) {
+  if (Object.keys(ctx.project.targets).length === 0) {
     return refuse("no_targets", "Configure HTTP(S) `targets` in `.qa/project.md` before running `probe open`.");
   }
-  const targetOrigins = [...new Set(targetValues.map((u) => new URL(u).origin))];
 
   /** @type {URL} */
   let parsedUrl;
@@ -652,16 +772,18 @@ function runOpen(deps, [rawUrl], ctx) {
     });
   }
   const origin = parsedUrl.origin;
-  if (!targetOrigins.includes(origin)) {
+  // The port of the URL picks the Target instance, so the session reaches no other one.
+  const targetsHere = targetsAtOrigin(ctx, origin);
+  if (targetsHere.length === 0) {
     const targetSourceText = ctx.overlay?.project_local
       ? "`.qa/project.md` or `.qa/project.local.md`"
       : "`.qa/project.md`";
     return refuse("off_target_url", `Target URL origin \`${origin}\` is not listed in ${targetSourceText} \`targets\`.`, {
       origin,
-      targets: targetOrigins,
+      targets: declaredOrigins(ctx.project),
     });
   }
-  const allowedOrigins = targetOrigins.filter((o) => o !== origin);
+  const { allowedOrigins } = targetsHere[0];
 
   const accessSet = deps.readAccessSet(ctx.root, { checkStanding: false, validate: false });
   if (accessSet.refusal !== null) {
@@ -675,11 +797,10 @@ function runOpen(deps, [rawUrl], ctx) {
 
   const roleOpt = typeof ctx.options.role === "string" ? ctx.options.role : undefined;
   if (roleOpt !== undefined) {
-    const localMatchingTargets = Object.entries(ctx.project.targets)
-      .filter(([, url]) => new URL(url).origin === origin)
-      .filter(([slug]) => (ctx.overlay?.target_sources?.[slug] ?? "shared") === "local")
-      .map(([slug]) => slug);
-    if (localMatchingTargets.length > 0 && filterNotesByOrigin(accessSet.notes, origin).length === 0) {
+    const needingNote = targetsHere.filter((target) => target.source === "local" || target.declared);
+    if (needingNote.length > 0 && filterNotesByOrigin(accessSet.notes, origin).length === 0) {
+      const localMatchingTargets = needingNote.map((target) => target.slug);
+      const originFile = needingNote.some((target) => target.source === "local") ? ".qa/project.local.md" : ".qa/project.md";
       const sharedTargets = (ctx.sharedProject ?? ctx.project).targets;
       const sharedNotes = (accessSet.shared?.access_notes ?? []).map((e) => ({
         ...e.data,
@@ -697,6 +818,7 @@ function runOpen(deps, [rawUrl], ctx) {
         if (!sharedUrl) continue;
         try {
           const candidateOrigin = new URL(sharedUrl).origin;
+          if (candidateOrigin === origin) continue;
           if (sharedOrigin === null) sharedOrigin = candidateOrigin;
           const hit = filterNotesByOrigin(sharedNotes, candidateOrigin)[0] ?? null;
           if (hit) {
@@ -714,14 +836,15 @@ function runOpen(deps, [rawUrl], ctx) {
         "```yaml",
         `match: ["url:${origin}/"]`,
         ...(trimmedRole && trimmedRole !== "-" ? [`role: ${trimmedRole}`] : []),
-        "via: cli:playwright-cli",
-        `identifiers: {login_state: .qa/.auth/${localMatchingTargets[0]}.json}`,
+        ...(sessionMode === "api"
+          ? ["header_via: env:LOCAL_API_KEY", "identifiers: {header: X-API-Key}"]
+          : ["via: cli:playwright-cli", `identifiers: {login_state: .qa/.auth/${localMatchingTargets[0]}.json}`]),
         "```",
       ].join("\n");
       return safe(refuse(
         "target_origin_no_access_note",
         [
-          `Local target(s) \`${localMatchingTargets.join(", ")}\` resolve to \`${origin}\` (from \`.qa/project.local.md\`), and no Access note matches that origin.`,
+          `Local target(s) \`${localMatchingTargets.join(", ")}\` resolve to \`${origin}\` (from \`${originFile}\`), and no Access note matches that origin.`,
           ...(sharedNote && sharedOrigin
             ? [`Shared note \`${sharedNote.key}\` (for \`${sharedOrigin}\`) is not used because credentials are never carried across origins.`]
             : []),
@@ -730,14 +853,14 @@ function runOpen(deps, [rawUrl], ctx) {
         {
           targets: localMatchingTargets,
           origin,
-          origin_file: ".qa/project.local.md",
+          origin_file: originFile,
           ...(sharedNote && sharedOrigin ? { shared_note: sharedNote.key, shared_origin: sharedOrigin } : {}),
         },
       ));
     }
   }
 
-  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets, accessSet.notes, ctx.env);
+  const roleRes = resolveProbeRole(deps, ctx.root, parsedUrl.href, roleOpt, knownSecrets, accessSet.notes, ctx.env, sessionMode);
   if (roleRes.refusal) return safe(roleRes.refusal);
 
   const activeSecrets = roleRes.cliLogin
@@ -771,20 +894,22 @@ function runOpen(deps, [rawUrl], ctx) {
   }
 
   const platformContext = platformOf(deps, ctx);
-  const cli = deps.playwrightCliVersion(ctx.env, platformContext);
-  if (cli.status === "missing") {
-    return refuse("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
-  }
-  if (cli.status === "refused") {
-    return refuse("refused_playwright_cli", cli.refusal.message, { check: cli.refusal.code, ...platformRefusalFacts(cli.refusal) });
-  }
-  if (cli.status === "old") {
-    return refuse("no_playwright_cli", `\`playwright-cli\` ${cli.found ?? ""} is older than ${MIN_PLAYWRIGHT_CLI}. Upgrade with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, {
-      ...(cli.found && { found: cli.found }),
-      ...(cli.failure && { failure: cli.failure }),
-      minimum: MIN_PLAYWRIGHT_CLI,
-      upgrade: UPGRADE_PLAYWRIGHT_CLI,
-    });
+  if (sessionMode === "browser") {
+    const cli = deps.playwrightCliVersion(ctx.env, platformContext);
+    if (cli.status === "missing") {
+      return refuse("no_playwright_cli", `\`playwright-cli\` is not on PATH. Install it with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, { upgrade: UPGRADE_PLAYWRIGHT_CLI });
+    }
+    if (cli.status === "refused") {
+      return refuse("refused_playwright_cli", cli.refusal.message, { check: cli.refusal.code, ...platformRefusalFacts(cli.refusal) });
+    }
+    if (cli.status === "old") {
+      return refuse("no_playwright_cli", `\`playwright-cli\` ${cli.found ?? ""} is older than ${MIN_PLAYWRIGHT_CLI}. Upgrade with \`${UPGRADE_PLAYWRIGHT_CLI}\`.`, {
+        ...(cli.found && { found: cli.found }),
+        ...(cli.failure && { failure: cli.failure }),
+        minimum: MIN_PLAYWRIGHT_CLI,
+        upgrade: UPGRADE_PLAYWRIGHT_CLI,
+      });
+    }
   }
 
   const runDir = runSpec.make();
@@ -801,7 +926,7 @@ function runOpen(deps, [rawUrl], ctx) {
     acc: roleRes.acc,
     setup: false,
     login_url: roleRes.loginUrl,
-    kind: "browser",
+    kind: sessionMode === "api" ? "header-only" : "browser",
     ...(roleRes.hasHeader && { header: true }),
   };
   /** @type {ProbeGuard} */
@@ -820,9 +945,26 @@ function runOpen(deps, [rawUrl], ctx) {
     closed: false,
   };
 
-  mkdirSync(join(runDir, ".playwright"), { recursive: true });
+  /** @returns {V2Result} */
+  const openedResult = () => safeOpen({
+    exit: 0,
+    json: {
+      mode: "probe",
+      ok: true,
+      dir: runDir,
+      run_id: runId,
+      session_mode: sessionMode,
+      origin,
+      allowed_origins: allowedOrigins,
+      local: summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), accessSet),
+      guard: guardTelemetry(guard),
+    },
+  });
+
+  if (sessionMode === "browser") mkdirSync(join(runDir, ".playwright"), { recursive: true });
   mkdirSync(execDir, { recursive: true });
   deps.writeGuard(execDir, guard);
+  if (sessionMode === "api") return openedResult();
 
   const cleanupOpenFailure = () => {
     try { rmSync(join(execDir, GUARD_FILE), { force: true }); } catch {}
@@ -957,19 +1099,14 @@ function runOpen(deps, [rawUrl], ctx) {
     return safeOpen(refuse(opened.reason, opened.error ? maskOpenError(opened.error) : "Browser open failed."));
   }
 
-  return safeOpen({
-    exit: 0,
-    json: {
-      mode: "probe",
-      ok: true,
-      dir: runDir,
-      run_id: runId,
-      origin,
-      allowed_origins: allowedOrigins,
-      local: summarizeLocalState(ctx.root, ctx.overlay ?? emptyOverlayState(ctx.project), accessSet),
-      guard: guardTelemetry(guard),
-    },
-  });
+  const readOpen = (/** @type {readonly string[]} */ args) => deps.playwright(execDir, sessionName, args, ctx.env, undefined, platformContext, activeSecrets, headerNames);
+  const blocked = readBlocked(readOpen, activeSecrets, headerNames);
+  if (blocked && (blocked.requests.length > 0 || blocked.notes.length > 0)) {
+    guard.blocked_at_open = blocked;
+    deps.writeGuard(execDir, guard);
+  }
+
+  return openedResult();
 }
 
 /**
@@ -1013,6 +1150,10 @@ function runDo(deps, words, ctx) {
       deps.writeGuard(execDir, guard);
       return safe(refuse(code, hint, data, { guard, extra: { dir: runDir } }));
     };
+
+    if (session.kind === "header-only") {
+      return refused("header_only_session", "This probe session was opened with `--mode api` and has no browser; use `probe request`, or open a new session with `--mode browser`.", {}, []);
+    }
 
     const parsed = parseProbeCommand(words, { origin: guard.origin, allowedOrigins });
     if (!parsed.ok) {
@@ -1073,7 +1214,21 @@ function runDo(deps, words, ctx) {
       ...(inspected.seen.modal && { modal: true }),
     });
     guard.log.push(logEntry);
+    // Saved before the next browser call, so a stop holds even if that call is cut off.
     deps.writeGuard(execDir, guard);
+    const blocked = mergeBlocked([
+      ...(guard.blocked_at_open ? [guard.blocked_at_open] : []),
+      inspected.seen.modal
+        ? { requests: [], notes: [BLOCKED_NOTE.modal] }
+        : inspected.lost
+          ? { requests: [], notes: [BLOCKED_NOTE.unread] }
+          : readBlocked((args) => deps.playwright(execDir, session.name, args, ctx.env, undefined, platformContext, knownSecrets, headerNames), knownSecrets, headerNames)
+            ?? { requests: [], notes: [BLOCKED_NOTE.unread] },
+    ]);
+    if (guard.blocked_at_open) {
+      delete guard.blocked_at_open;
+      deps.writeGuard(execDir, guard);
+    }
 
     const text = stopped
       ? `### Error\nError: ${STOP_WHY[stopped]} (${stopped}); the probe session is stopped.`
@@ -1089,6 +1244,8 @@ function runDo(deps, words, ctx) {
         text,
         ...(pageUrl !== undefined && { page_url: pageUrl }),
         ...(inspected.seen.modal && { modal: true }),
+        blocked_requests: blocked.requests,
+        ...(blocked.notes.length > 0 && { blocked_requests_note: blocked.notes.join(" ") }),
         guard: guardTelemetry(guard),
       }),
     };
@@ -1148,7 +1305,9 @@ function resolveRequestHeader(deps, root, session, href, isPrimary, reqHeaders) 
       },
     };
   }
-  if (sibNote.header_via === undefined) return { credential: null };
+  // An API session opened without `--role` is anonymous everywhere, so a role-less sibling note adds nothing.
+  const anonymous = session.kind === "header-only" && roleArg === null;
+  if (sibNote.header_via === undefined || anonymous) return { credential: null };
   const sibHeader = deps.readHeaderCredential(root, sibNote, { verifyIgnored: false });
   if (sibHeader.refusal) {
     return {
@@ -1188,7 +1347,7 @@ async function runRequest(deps, [rawMethod, rawUrl], ctx) {
     const { guard, used: n } = admitted;
     const session = guard.sessions[0];
     const root = guard.root ?? ctx.root;
-    deps.sweepStaleRequestFiles(execDir, join(dirname(dirname(execDir)), "auth"));
+    deps.sweepStaleRequestFiles(execDir);
     const { knownSecrets, headerNames } = probeSecrets(deps, root);
     const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
     const method = rawMethod.toUpperCase();
@@ -1367,7 +1526,7 @@ function runClose(deps, ctx) {
         if (s.kind === "header-only") continue;
         deps.closeBrowserSession(execDir, s.name, ctx.env, platformContext, knownSecrets, headerNames);
       }
-      deps.sweepStaleRequestFiles(execDir, join(runDir, "auth"));
+      deps.sweepStaleRequestFiles(execDir);
       deps.sweepStaleProbeLoginFiles(join(runDir, "auth"));
       guard.closed = true;
       deps.writeGuard(execDir, guard);
@@ -1391,11 +1550,11 @@ function runClose(deps, ctx) {
  */
 export function probeMode(deps = PROBE_DEFAULT_DEPS) {
   return {
-    usage: "probe <open <url> [--role <name>] [--dir <run-dir>] | do <command> [<arg>...] --dir <run-dir> | request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir> | close --dir <run-dir>>",
+    usage: "probe <open <url> [--role <name>] [--mode <browser|api>] [--dir <run-dir>] | do <command> [<arg>...] --dir <run-dir> | request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir> | close --dir <run-dir>>",
     actions: {
       open: {
-        usage: "probe open <url> [--role <name>] [--dir <run-dir>]",
-        options: { role: "value", dir: "value" },
+        usage: "probe open <url> [--role <name>] [--mode <browser|api>] [--dir <run-dir>]",
+        options: { role: "value", mode: "value", dir: "value" },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runOpen(deps, args, ctx),
       },

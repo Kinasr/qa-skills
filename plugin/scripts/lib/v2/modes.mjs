@@ -3,14 +3,25 @@
 // `CommandRegistry`: options are `value`, `values`, or `flag` only (a subset of v1's `OptionSpec`, so
 // lint-skills reads the spec unchanged), and `ctx` is v2's. Modes: `check`, `graph`, `mint`,
 // `impact`, `probe`, `audit`, `feature`, `plan`, `init`, `access`, `ask`, `show`, `design`,
-// `execute`, `tester`, `bug`, `codegen`, `codefix`, `sync`, `publish`, `next`, `conventions`.
+// `execute`, `tester`, `bug`, `adopt`, `codegen`, `codefix`, `sync`, `publish`, `next`, `conventions`, `drift`.
 import { lstatSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { scrubText } from "../credentials.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { ACCESS_DEFAULT_DEPS, accessMode } from "./access.mjs";
+import { ADOPT_DEFAULT_DEPS, adoptMode } from "./adopt.mjs";
 import { ASK_DEFAULT_DEPS, askMode } from "./ask.mjs";
 import { AUDIT_DEFAULT_DEPS, auditMode } from "./audit.mjs";
+import {
+  compileBindAutomatesPatches,
+  compileCasePatches,
+  compileRulePatches,
+  normalizeBindAutomates,
+  normalizeDeleteCases,
+  normalizeRetireRules,
+  normalizeUpsertCases,
+  normalizeUpsertRules,
+} from "./block-patch.mjs";
 import { BUG_DEFAULT_DEPS, bugMode } from "./bug.mjs";
 import { CODEFIX_DEFAULT_DEPS, codefixMode } from "./codefix.mjs";
 import { automationKeysInCode } from "../code-index.mjs";
@@ -19,6 +30,7 @@ import { prefixFits, prefixRule, resolveAutomationKeyMode } from "../keys.mjs";
 import { CODEGEN_DEFAULT_DEPS, codegenMode, readAutomationProjectConfig, readProjectRawText, resolveRepoTop } from "./codegen.mjs";
 import { CONVENTIONS_DEFAULT_DEPS, conventionsMode } from "./conventions.mjs";
 import { DESIGN_DEFAULT_DEPS, designMode } from "./design.mjs";
+import { DRIFT_DEFAULT_DEPS, driftMode } from "./drift.mjs";
 import { EXECUTE_DEFAULT_DEPS, executeMode } from "./execute.mjs";
 import { FEATURE_DEFAULT_DEPS, featureMode } from "./feature.mjs";
 import { byDiagnostic, inbound, lookup, outbound } from "./graph.mjs";
@@ -26,7 +38,7 @@ import { loadWorkingGraph } from "./graph-index.mjs";
 import { capDiagnostics, countBySeverity, lintGraph } from "./graph-lint.mjs";
 import { ORDERING, search } from "./graph-search.mjs";
 import { DEFAULT_DEPS, checkAnnotations, explain, isAnnotations, makeRunDir, prepareRun } from "./impact.mjs";
-import { toCheckJson, toExplainJson, toJson } from "./impact-json.mjs";
+import { toCheckJson, toExplainJson, toJson, toPagedJson, toSummaryJson } from "./impact-json.mjs";
 import { IMPACT_VERDICTS_PATH, mergeImpactVerdicts, parseImpactVerdicts, renderImpactVerdicts, resolveCandidateVerdicts } from "./impact-verdicts.mjs";
 import { INIT_DEFAULT_DEPS, initMode } from "./init.mjs";
 import { NEXT_DEFAULT_DEPS, nextMode } from "./next.mjs";
@@ -40,10 +52,11 @@ import { CASE_ID, RULE_ID, automationKeySweepRegex, drawAutomationKeys, drawId }
 import { normalizeText, parseFile } from "./parse.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { LINT_CODES, classifyFeaturePath, featurePathRefusal, inGraph, toPosix } from "./schema.mjs";
-import { checkAutomationKeys, requireWriteSchemaVersion } from "./schema-guard.mjs";
+import { checkAutomationKeys, checkCaseFields, requireWriteSchemaVersion } from "./schema-guard.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
-import { usageError } from "./args.mjs";
+import { parseNonNegativeIntOption, parsePositiveIntOption, usageError } from "./args.mjs";
 
+/** @import { NormalizedBindPatch, NormalizedCasePatch, NormalizedRulePatch, PatchError } from "./block-patch.mjs" */
 /** @import { WorkingGraph } from "./graph-index.mjs" */
 /** @import { ImpactDeps, PreparedRun, Refusal } from "./impact.mjs" */
 /** @import { LocalOverlayState } from "./local-overlay.mjs" */
@@ -131,7 +144,7 @@ const check = {
       text = existing.content;
     }
     const fragment = parseFile(path, text);
-    const diagnostics = [...fragment.diagnostics, ...ctx.project.diagnostics, ...checkAutomationKeys(fragment.nodes, ctx.project)].sort(byDiagnostic);
+    const diagnostics = [...fragment.diagnostics, ...ctx.project.diagnostics, ...checkAutomationKeys(fragment.nodes, ctx.project), ...checkCaseFields(fragment.nodes, ctx.project)].sort(byDiagnostic);
     const errors = diagnostics.filter((d) => d.severity === "error");
     if (errors.length) {
       return { exit: 1, json: { mode: "check", ok: false, refusals: errors.map((d) => ({ ...d, hint: LINT_CODES[d.code].hint })) } };
@@ -452,20 +465,72 @@ function isPlainJsonObject(v) {
   return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
+/** @type {ReadonlySet<string>} */
+const PROPOSED_GRAPH_KEYS = new Set([
+  "writes",
+  "deletes",
+  "upsert_rules",
+  "retire",
+  "upsert_cases",
+  "delete",
+  "bind_automates",
+]);
+
+/** @type {ReadonlySet<string>} */
+const PROPOSED_IGNORED_KEYS = new Set([
+  "settlements",
+  "dismiss_impacts",
+  "decisions",
+  "modify",
+  "confirm_delete_active",
+  "expect_hashes",
+]);
+
+/** @type {ReadonlySet<string>} */
+const PRESERVED_PROPOSED_LAYOUT_CODES = new Set([
+  "path_traversal",
+  "legacy_feature_layout",
+  "invalid_rules_filename",
+]);
+
 /**
- * Reads and validates `--proposed <file>` (`{ writes?: [{ path, content }], deletes?: string[] }`).
+ * Maps a `block-patch.mjs` `PatchError` to a `--proposed` `Refusal`.
+ * @param {PatchError} error
+ * @returns {{ refusal: Refusal }}
+ */
+function mapProposedPatchError(error) {
+  const code =
+    error.kind === "layout" && PRESERVED_PROPOSED_LAYOUT_CODES.has(error.code)
+      ? error.code
+      : "proposed_invalid";
+  return {
+    refusal: {
+      code,
+      hint: error.hint,
+      ...(error.field !== undefined && { field: error.field }),
+      ...(error.path !== undefined && { path: error.path }),
+      ...(error.paths !== undefined && { paths: error.paths }),
+      ...(error.id !== undefined && { id: error.id }),
+      ...(error.ids !== undefined && { ids: error.ids }),
+    },
+  };
+}
+
+/**
+ * Reads and validates `--proposed <file>` (`{ writes?, deletes?, upsert_rules?, retire?, upsert_cases?, delete?, bind_automates? }`).
  * @param {V2Context} ctx
  * @param {string} filePath
+ * @param {ImpactDeps} deps
  * @returns {{ proposed: import("./impact.mjs").ProposedOverlay } | { refusal: Refusal }}
  */
-function readProposed(ctx, filePath) {
+function readProposed(ctx, filePath, deps) {
   /** @param {"missing" | "unreadable" | "not_json" | "bad_shape"} problem */
   const unreadable = (problem) => ({
     refusal: {
       code: "proposed_unreadable",
       input: filePath,
       problem,
-      hint: "Pass a JSON file with `writes` (`[{path, content}]`) and/or `deletes` (`[path]`) under `.qa/features/`.",
+      hint: "Pass a JSON file with `writes`, `deletes`, `upsert_rules`, `retire`, `upsert_cases`, `delete`, or `bind_automates` under `.qa/features/`.",
     },
   });
 
@@ -483,8 +548,23 @@ function readProposed(ctx, filePath) {
     return unreadable("not_json");
   }
 
-  if (!isPlainJsonObject(raw) || (raw.writes === undefined && raw.deletes === undefined)) {
+  if (!isPlainJsonObject(raw)) {
     return unreadable("bad_shape");
+  }
+  const hasGraphKey = [...PROPOSED_GRAPH_KEYS].some((k) => raw[k] !== undefined);
+  if (!hasGraphKey) {
+    return unreadable("bad_shape");
+  }
+  for (const key of Object.keys(raw)) {
+    if (!PROPOSED_GRAPH_KEYS.has(key) && !PROPOSED_IGNORED_KEYS.has(key)) {
+      return {
+        refusal: {
+          code: "proposed_invalid",
+          field: key,
+          hint: `Unknown key \`${key}\` in \`--proposed\` payload.`,
+        },
+      };
+    }
   }
   if (raw.writes !== undefined && !Array.isArray(raw.writes)) {
     return unreadable("bad_shape");
@@ -515,7 +595,121 @@ function readProposed(ctx, filePath) {
     deletes.push(checked.relPath);
   }
 
-  return { proposed: { writes, deletes } };
+  /** @type {NormalizedRulePatch[]} */
+  let upsertRules = [];
+  if (raw.upsert_rules !== undefined) {
+    const upRes = normalizeUpsertRules(raw.upsert_rules);
+    if (!upRes.ok) return mapProposedPatchError(upRes.error);
+    upsertRules = upRes.items;
+  }
+
+  /** @type {string[]} */
+  let retireIds = [];
+  if (raw.retire !== undefined) {
+    const retRes = normalizeRetireRules(raw.retire, new Set(upsertRules.map((u) => u.id)));
+    if (!retRes.ok) return mapProposedPatchError(retRes.error);
+    retireIds = retRes.ids;
+  }
+
+  /** @type {NormalizedCasePatch[]} */
+  let upsertCases = [];
+  if (raw.upsert_cases !== undefined) {
+    const ucRes = normalizeUpsertCases(raw.upsert_cases);
+    if (!ucRes.ok) return mapProposedPatchError(ucRes.error);
+    upsertCases = ucRes.items;
+  }
+
+  /** @type {string[]} */
+  let deleteCaseIds = [];
+  if (raw.delete !== undefined) {
+    const delRes = normalizeDeleteCases(raw.delete);
+    if (!delRes.ok) return mapProposedPatchError(delRes.error);
+    deleteCaseIds = delRes.ids;
+  }
+
+  /** @type {NormalizedBindPatch[]} */
+  let bindAutomates = [];
+  if (raw.bind_automates !== undefined) {
+    const bindRes = normalizeBindAutomates(raw.bind_automates);
+    if (!bindRes.ok) return mapProposedPatchError(bindRes.error);
+    bindAutomates = bindRes.items;
+  }
+
+  const hasPatchOps =
+    upsertRules.length > 0 ||
+    retireIds.length > 0 ||
+    upsertCases.length > 0 ||
+    deleteCaseIds.length > 0 ||
+    bindAutomates.length > 0;
+  if (!hasPatchOps) {
+    return { proposed: { writes, deletes } };
+  }
+
+  const working = loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return { refusal: { ...working.refusal, side: "target" } };
+
+  const readFn = deps.fs?.readFile ?? readFileSync;
+  /** @param {string} relPath */
+  const readText = (relPath) => {
+    try {
+      return readFn(join(ctx.root, ...relPath.split("/")), "utf8");
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+  };
+
+  const wholeFileWritePaths = writes.map((w) => w.path);
+  const wholeFilePaths = [...wholeFileWritePaths, ...deletes];
+  /** @type {import("./impact.mjs").ProposedWrite[]} */
+  const compiledWrites = [];
+
+  try {
+    if (upsertRules.length > 0 || retireIds.length > 0) {
+      const ruleRes = compileRulePatches({
+        upsertRules,
+        retireIds,
+        graph: working.graph,
+        readText,
+        wholeFilePaths,
+      });
+      if (!ruleRes.ok) return mapProposedPatchError(ruleRes.error);
+      compiledWrites.push(...ruleRes.writes);
+    }
+
+    if (upsertCases.length > 0 || deleteCaseIds.length > 0) {
+      const caseRes = compileCasePatches({
+        upsertCases,
+        deleteIds: deleteCaseIds,
+        graph: working.graph,
+        readText,
+        wholeFileWritePaths,
+        wholeFileDeletePaths: deletes,
+      });
+      if (!caseRes.ok) return mapProposedPatchError(caseRes.error);
+      compiledWrites.push(...caseRes.writes);
+    }
+
+    if (bindAutomates.length > 0) {
+      const bindRes = compileBindAutomatesPatches({
+        bindAutomates,
+        graph: working.graph,
+        readText,
+        wholeFilePaths: [...wholeFilePaths, ...compiledWrites.map((w) => w.path)],
+      });
+      if (!bindRes.ok) return mapProposedPatchError(bindRes.error);
+      compiledWrites.push(...bindRes.writes);
+    }
+  } catch (error) {
+    if (error instanceof Error && "code" in error) {
+      return unreadable("unreadable");
+    }
+    throw error;
+  }
+
+  return { proposed: { writes: [...writes, ...compiledWrites], deletes } };
 }
 
 /**
@@ -650,10 +844,29 @@ export function impactMode(deps) {
     usage: "impact <run | explain <case-id> | check-annotations> --base <ref> [--target <ref>] [--proposed <file>]",
     actions: {
       run: {
-        usage: "impact run --base <ref> [--target <ref>] [--proposed <file>]",
-        options: { base: "value", target: "value", proposed: "value" },
+        usage: "impact run --base <ref> [--target <ref>] [--proposed <file>] [--summary-only] [--limit <n>] [--offset <m>]",
+        options: { base: "value", target: "value", proposed: "value", "summary-only": "flag", limit: "value", offset: "value" },
         positionals: { min: 0, max: 0 },
         run(_args, ctx) {
+          const summaryOnly = ctx.options["summary-only"] === true;
+          const limit = parsePositiveIntOption(ctx.options.limit, {
+            mode: "impact",
+            action: "run",
+            option: "limit",
+            defaultValue: undefined,
+          });
+          const offsetOpt = parseNonNegativeIntOption(ctx.options.offset, {
+            mode: "impact",
+            action: "run",
+            option: "offset",
+            defaultValue: undefined,
+          });
+          if (summaryOnly && (limit !== undefined || offsetOpt !== undefined)) {
+            throw usageError("Cannot combine `--summary-only` with `--limit` or `--offset`.", {
+              mode: "impact",
+              action: "run",
+            });
+          }
           if (ctx.options.proposed !== undefined && ctx.options.target !== undefined) {
             throw usageError("Give `--proposed <file>` or `--target <ref>`, not both.", { mode: "impact", action: "run" });
           }
@@ -663,14 +876,21 @@ export function impactMode(deps) {
             if (typeof ctx.options.proposed !== "string" || ctx.options.proposed.trim() === "") {
               throw usageError("`--proposed <file>` requires a non-empty file path.", { mode: "impact", action: "run", option: "proposed" });
             }
-            const loaded = readProposed(ctx, ctx.options.proposed.trim());
+            const loaded = readProposed(ctx, ctx.options.proposed.trim(), deps);
             if ("refusal" in loaded) return refused(loaded.refusal);
             proposed = loaded.proposed;
           }
           return withImpact(ctx, deps, (run) => {
             const made = makeRunDir(deps);
             if ("refusal" in made) return refused(made.refusal);
-            return { exit: 0, json: toJson(run.result, { base: run.base, target: run.target, index: run.index, dir: made.dir }) };
+            const echo = { base: run.base, target: run.target, index: run.index, dir: made.dir };
+            if (summaryOnly) {
+              return { exit: 0, json: toSummaryJson(run.result, echo) };
+            }
+            if (limit !== undefined || offsetOpt !== undefined) {
+              return { exit: 0, json: toPagedJson(run.result, echo, { offset: offsetOpt ?? 0, limit }) };
+            }
+            return { exit: 0, json: toJson(run.result, echo) };
           }, { proposed });
         },
       },
@@ -756,10 +976,12 @@ export const MODES = {
   execute: executeMode(EXECUTE_DEFAULT_DEPS),
   tester: testerMode(TESTER_DEFAULT_DEPS),
   bug: bugMode(BUG_DEFAULT_DEPS),
+  adopt: adoptMode(ADOPT_DEFAULT_DEPS),
   codegen: codegenMode(CODEGEN_DEFAULT_DEPS),
   codefix: codefixMode(CODEFIX_DEFAULT_DEPS),
   sync: syncMode(SYNC_DEFAULT_DEPS),
   publish: publishMode(PUBLISH_DEFAULT_DEPS),
   next: nextMode(NEXT_DEFAULT_DEPS),
   conventions: conventionsMode(CONVENTIONS_DEFAULT_DEPS),
+  drift: driftMode(DRIFT_DEFAULT_DEPS),
 };

@@ -12,6 +12,7 @@ import { classifyFeaturePath, featurePathRefusal } from "./schema.mjs";
 import { readProject } from "./schema-guard.mjs";
 
 /** @import { Graph } from "./graph.mjs" */
+/** @import { ParseCache } from "./parse-cache.mjs" */
 /** @import { Project, SchemaRefusal } from "./schema-guard.mjs" */
 
 /**
@@ -22,6 +23,7 @@ import { readProject } from "./schema-guard.mjs";
  *   readFile: (path: string, encoding: "utf8") => string,
  *   readdir: (path: string, options: { withFileTypes: true }) => Array<{ name: string, isFile(): boolean, isDirectory(): boolean, isSymbolicLink?(): boolean }>,
  *   lstatSync?: (path: string) => { isSymbolicLink(): boolean },
+ *   parseCache?: ParseCache | null,
  * }} IndexDeps
  * @typedef {{ relPath: string, isSymlink: boolean, entryType: "file" | "dir" | "other" }} FeatureEntry
  * @typedef {{ side?: string, ref?: string, commit?: string }} FeatureScanMeta
@@ -40,9 +42,10 @@ const sha256 = (text) => createHash("sha256").update(text).digest("hex");
  * or missing tree gives its refusal and nothing else is read.
  * @param {string} qaRoot
  * @param {IndexDeps} [deps]
+ * @param {{ parseCache?: ParseCache | null }} [options]
  * @returns {WorkingGraph | { refusal: SchemaRefusal }}
  */
-export function loadWorkingGraph(qaRoot, deps = FS) {
+export function loadWorkingGraph(qaRoot, deps = FS, options = {}) {
   const read = readProject(readOrNull(join(qaRoot, "project.md"), deps));
   if ("refusal" in read) return read;
   const scan = scanWorkingFeatureFiles(qaRoot, deps);
@@ -57,7 +60,8 @@ export function loadWorkingGraph(qaRoot, deps = FS) {
       unreadable.push(relPath);
     }
   }
-  const graph = buildGraph(files.map(([path, text]) => parseFile(path, text)));
+  const cache = options.parseCache !== undefined ? options.parseCache : (deps.parseCache ?? null);
+  const graph = buildGraph(files.map(([path, text]) => (cache ? cache.parse(path, text) : parseFile(path, text))));
   const digest = sha256(files.map(([path, text]) => `${path}\u0000${sha256(text)}\n`).join(""));
   return {
     graph,

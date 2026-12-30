@@ -1,50 +1,72 @@
 // @ts-check
 // Automation generation `codegen` mode engine for `qa.mjs`:
-// `codegen brief <scope...> [--target <name>]` resolves target, stack/runner, matching
+// `codegen brief <scope...> [--target <name>] [--port <n>]` resolves target, stack/runner, matching
 // `@AutomationKey`s via `../code-index.mjs` + `../stack.mjs`, Case claims, and conventions;
 // `codegen write --input <file>` guards test source edits via `../edit-guard.mjs` +
 // `../secret-scan.mjs`, enforces `automates:`-only updates on `### tc_<8>` blocks, validates
 // automation keys + touched-scope graph lint, and writes `.qa/features/` via `writeQaV2`.
+// On an agent-assisted stack (ADR-0089) keys come from `../key-search.mjs`, and a new link also needs
+// its test to pass through the project's own command.
 // Uniform `noGitCommit`: zero `pr.mjs` / `pr-git.mjs` / `--pr` / `commitViaCli` usage.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { tmpdir } from "node:os";
+import { dirname, join, posix, resolve } from "node:path";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
 import { scrubText } from "../credentials.mjs";
 import { isMap, parseYaml } from "../dialect.mjs";
 import { checkEdits } from "../edit-guard.mjs";
 import { isTracked, repositoryOf, runGit } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
+import { keyReader, searchKeys } from "../key-search.mjs";
 import { parseMintRecipe, prefixRule, resolveAutomationKeyMode } from "../keys.mjs";
 import { splitFile } from "../markdown.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
-import { defaultRunnerConfig } from "../runners/descriptors.mjs";
+import { isPort } from "../port-range.mjs";
+import { newRunId } from "../run-dir.mjs";
+import { agentAssistedRunnerProblem, defaultRunnerConfig } from "../runners/descriptors.mjs";
 import { addedCredential } from "../secret-scan.mjs";
-import { resolveAdapter, testRunnerMatchesStack } from "../stack.mjs";
+import { isAgentAssisted, resolveAdapter, testRunnerMatchesStack } from "../stack.mjs";
+import { proveSelection } from "../test-proof.mjs";
 import { isUsageError, usageError } from "./args.mjs";
+import {
+  compileBindAutomatesPatches,
+  compilePatchSafely,
+  normalizeBindAutomates,
+  normalizeExpectHashes,
+} from "./block-patch.mjs";
 import { createConventionsScrubber, readConventionsTopics } from "./conventions.mjs";
-import { lintModifiedFeatures } from "./feature.mjs";
+import { lintModifiedFeatures, makeReadQaText } from "./feature.mjs";
 import { byCodeUnit, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
+import { agentAssistedFacts, failedProofText, proveKeys, selectFoundKeys, testCommand } from "./key-proof.mjs";
+import { repeatTable } from "./repeat-table.mjs";
+import { rowNamesByKey } from "./row-results.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { normalizeText, parseFile } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
 import { LINT_CODES, PASSTHROUGH_WRITE_CODES, featurePathRefusal, fileKind, toPosix } from "./schema.mjs";
 import { checkAutomationKeys } from "./schema-guard.mjs";
+import { PORT_FIELD_HINT, readPortOption, resolveTarget } from "./target-instance.mjs";
 import { canonicalScenarioWithoutAutomates } from "./tracker-schema.mjs";
-import { writeQaV2 } from "./write-qa.mjs";
+import { verifyExpectHashes, writeQaV2 } from "./write-qa.mjs";
 
 /** @import { CodeIndex, KeyPatterns } from "../code-index.mjs" */
 /** @import { ConventionsSection, ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
-/** @import { GuardEdit, GuardRefusal } from "../edit-guard.mjs" */
+/** @import { FirstKey, GuardEdit, GuardRefusal, TextKeys } from "../edit-guard.mjs" */
+/** @import { FoundKey } from "../key-search.mjs" */
 /** @import { MintRecipe } from "../keys.mjs" */
 /** @import { TestRunner } from "../runners/descriptors.mjs" */
+/** @import { RunnerOptions } from "../runners/index.mjs" */
 /** @import { ScannedEdit } from "../secret-scan.mjs" */
 /** @import { StackAdapter } from "../stack.mjs" */
+/** @import { NormalizedBindPatch, PatchError } from "./block-patch.mjs" */
 /** @import { IndexDeps, WorkingGraph } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { KeyProof, KeyProofDeps } from "./key-proof.mjs" */
 /** @import { CaseNode, Fragment, RuleNode } from "./parse.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
+/** @import { TargetRequest } from "./target-instance.mjs" */
 
 /**
  * Refusal codes owned by `codegen` mode.
@@ -54,10 +76,12 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
   "scope_required",
   "target_required",
   "target_unknown",
+  "target_port_undeclared",
   "stack_unconfigured",
   "automation_key_invalid",
   "edit_guard_blocked",
   "secret_detected",
+  "proof_failed",
   "write_failed",
   "reserved_rules_filename",
   "feature_rules_missing",
@@ -121,7 +145,12 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  *   mkdir: (path: string, options: { recursive: boolean }) => string | undefined,
  *   writeFile: (path: string, content: string) => void,
  *   rm: (path: string, options?: { force?: boolean, recursive?: boolean }) => void,
- *   writeQa: (input: { root: string, writes: readonly FeatureWriteEntry[], deletes?: readonly string[] }) => CodegenWriteResult,
+ *   writeQa: (input: {
+ *     root: string,
+ *     writes: readonly FeatureWriteEntry[],
+ *     deletes?: readonly string[],
+ *     expect_hashes?: Readonly<Record<string, string | null>>,
+ *   }) => CodegenWriteResult,
  * }} CodegenFsDeps
  */
 
@@ -130,7 +159,7 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  * @typedef {{
  *   adapter: unknown,
  *   version: string | null,
- *   unavailable: { message?: string } | null,
+ *   unavailable: { reason?: string, message?: string, fix?: string } | null,
  * }} ShallowResolvedStack
  */
 
@@ -143,6 +172,8 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  *   adapter: unknown,
  *   patterns: unknown,
  *   edits: readonly GuardEdit[],
+ *   firstKeys?: readonly FirstKey[],
+ *   textKeys?: TextKeys | null,
  * }} ShallowGuardInput
  */
 
@@ -166,6 +197,19 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  */
 
 /**
+ * The project's test stack once its settings are complete: its adapter, or `agentAssisted` when no
+ * adapter reads it.
+ * @typedef {{
+ *   ok: true,
+ *   stack: ProjectStackConfig,
+ *   stackLabel: string,
+ *   runner: TestRunner,
+ *   adapter: unknown,
+ *   agentAssisted: boolean,
+ * }} ConfiguredStack
+ */
+
+/**
  * Injectable dependencies for `codegenMode`.
  * @typedef {{
  *   fs: CodegenFsDeps,
@@ -177,8 +221,13 @@ export const CODEGEN_REFUSAL_CODES = Object.freeze([...new Set([
  *   loadWorkingGraph: typeof loadWorkingGraph,
  *   resolveAdapter: (stack: ProjectStackConfig | null, repo: string) => ShallowResolvedStack,
  *   buildCodeIndex: (repo: string, modulePaths: readonly string[], annotationMap: Record<string, string[]>, adapter: unknown, patterns: KeyPatterns) => ShallowCodeIndex,
+ *   searchKeys: typeof searchKeys,
  *   checkEdits: (input: ShallowGuardInput) => ShallowGuardResult,
  *   addedCredential: (edits: readonly ScannedEdit[], knownSecrets?: readonly KnownSecretInput[]) => { path: string, at_line: number } | null,
+ *   tmpdir: KeyProofDeps["tmpdir"],
+ *   newRunId: KeyProofDeps["newRunId"],
+ *   proveSelection: KeyProofDeps["proveSelection"],
+ *   platformContext?: KeyProofDeps["platformContext"],
  * }} CodegenDeps
  */
 
@@ -200,9 +249,14 @@ export const CODEGEN_DEFAULT_DEPS = {
   resolveAdapter,
   buildCodeIndex: (repo, modulePaths, annotationMap, adapter, patterns) =>
     buildCodeIndex(repo, modulePaths, annotationMap, /** @type {StackAdapter} */ (adapter), patterns),
+  searchKeys,
   checkEdits: (input) =>
     checkEdits(/** @type {import("../edit-guard.mjs").GuardInput} */ (input)),
   addedCredential,
+  tmpdir,
+  newRunId,
+  proveSelection: (options, repeats) =>
+    proveSelection(/** @type {RunnerOptions & { knownSecrets?: readonly KnownSecretInput[] }} */ (options), repeats),
 };
 
 const CODEGEN_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ ([
@@ -650,8 +704,36 @@ export function parseSourceEditsPayload(rawEdits) {
 }
 
 /**
- * Runs `addedCredential` (secret scan) and `checkEdits` (scope + identity edit guard) on
- * `source_edits`. Returns `null` when all edits pass, or a structured refusal.
+ * Every Automation key in the test files, by text search, for an agent-assisted stack.
+ * @param {{ searchKeys: CodegenDeps["searchKeys"] }} deps
+ * @param {{ repoTop: string, qaRoot: string, config: AutomationProjectConfig, project: Project, known: readonly string[] }} input
+ *   `known` are keys to look for as written, besides those that match the project's pattern.
+ * @returns {TextKeys}
+ */
+export function readTextKeys(deps, { repoTop, qaRoot, config, project, known }) {
+  const pattern = keyPatterns({ autPattern: project.automationKey, autRecipe: config.aut_recipe }).automation_key;
+  return {
+    read: keyReader({ pattern, known }),
+    found: deps.searchKeys(repoTop, config.module_paths, { pattern, known, qaRoot }).found,
+  };
+}
+
+/**
+ * What an edit check refused, in words; the checks that are not here have only their facts.
+ * @type {Readonly<Record<string, (refusal: GuardRefusal) => string>>}
+ */
+const GUARD_HINTS = {
+  test_expects_failure: ({ fn, path }) => `The edit to \`${path}\` marks "${fn}" with \`test.fail\`, so a failure would count as a pass. Write a test that passes when the application is right.`,
+  test_focused: ({ fn, path }) => `The edit to \`${path}\` marks "${fn}" with \`.only\`, which stops every other test from running. Remove it.`,
+  key_removed: ({ key, path }) => `The edit removes the Automation key \`${key}\` from \`${path}\`, and every key in an edited file must stay. If \`${key}\` is not a key, make \`automation_key_pattern\` narrower with \`/qa-init\`.`,
+  key_duplicated: ({ key, path }) => `The edit to \`${path}\` leaves the Automation key \`${key}\` in one more place in the test files, and each key belongs to one test. If \`${key}\` is not a key, make \`automation_key_pattern\` narrower with \`/qa-init\`.`,
+  not_utf8: ({ path }) => `\`${path}\` is not UTF-8 text, so an edit could not be undone exactly. Edit it by hand, or convert it to UTF-8 first.`,
+};
+
+/**
+ * Runs `addedCredential` (secret scan) and `checkEdits` (scope + identity edit guard, or scope + keys
+ * with `textKeys` on an agent-assisted stack) on `source_edits`. Returns `null` when all edits pass,
+ * or a structured refusal.
  * @param {{
  *   addedCredential: CodegenDeps["addedCredential"],
  *   checkEdits: CodegenDeps["checkEdits"],
@@ -660,13 +742,14 @@ export function parseSourceEditsPayload(rawEdits) {
  *   repoTop: string,
  *   config: AutomationProjectConfig,
  *   adapter: unknown,
+ *   textKeys?: TextKeys | null,
  *   project: Project,
  *   edits: readonly SourceEditEntry[],
  *   knownSecrets: readonly KnownSecretInput[],
  * }} input
  * @returns {CodegenRefusal | null}
  */
-export function guardSourceEdits(deps, { repoTop, config, adapter, project, edits, knownSecrets }) {
+export function guardSourceEdits(deps, { repoTop, config, adapter, textKeys = null, project, edits, knownSecrets }) {
   if (edits.length === 0) return null;
 
   const secretHit = deps.addedCredential(edits, knownSecrets);
@@ -690,6 +773,7 @@ export function guardSourceEdits(deps, { repoTop, config, adapter, project, edit
     adapter,
     patterns,
     edits: /** @type {readonly GuardEdit[]} */ (edits),
+    textKeys,
   });
   if (!guard.ok) {
     const first = guard.refusals[0];
@@ -698,7 +782,7 @@ export function guardSourceEdits(deps, { repoTop, config, adapter, project, edit
       refusals: guard.refusals,
       ...(first?.path && { path: first.path }),
       hint: first
-        ? `Edit guard blocked \`${first.path ?? "source edit"}\` (${first.code}${first.what ? `: ${first.what}` : ""}).`
+        ? GUARD_HINTS[first.code]?.(first) ?? `Edit guard blocked \`${first.path ?? "source edit"}\` (${first.code}${first.what ? `: ${first.what}` : ""}).`
         : "Edit guard blocked one or more source edits.",
     };
   }
@@ -798,7 +882,7 @@ export function resolveSourceEdits(deps, repoTop, edits, options = {}) {
       };
     }
 
-    const relPath = toPosix(edit.path).replace(/^\.\//, "");
+    const relPath = posix.normalize(toPosix(edit.path));
     const key = relPath.toLowerCase();
     let state = stateByPath.get(key);
     if (state && state.path !== relPath) {
@@ -1110,11 +1194,12 @@ export function rollbackSourceEdits(deps, snapshots) {
 }
 
 /**
- * Resolves stack adapter and checks `stack`, `test_runner`, and `module_paths` configuration.
+ * Resolves stack adapter and checks `stack`, `test_runner`, and `module_paths` configuration. A stack
+ * no adapter reads is agent-assisted, and needs the project's own test command.
  * @param {{ resolveAdapter: CodegenDeps["resolveAdapter"] }} deps
  * @param {AutomationProjectConfig} config
  * @param {string} repoTop
- * @returns {{ ok: true, stackLabel: string, runnerTool: string, adapter: unknown } | { ok: false, refusal: CodegenRefusal }}
+ * @returns {ConfiguredStack | { ok: false, refusal: CodegenRefusal }}
  */
 export function resolveConfiguredStack(deps, config, repoTop) {
   if (!config.stack || !config.test_runner || config.module_paths.length === 0) {
@@ -1126,128 +1211,57 @@ export function resolveConfiguredStack(deps, config, repoTop) {
       },
     };
   }
+  const stackLabel = `${config.stack.language}/${config.stack.framework}`;
+  const resolved = deps.resolveAdapter(config.stack, repoTop);
+  const agentAssisted = isAgentAssisted(config, resolved);
+  if (agentAssisted) {
+    const problem = agentAssistedRunnerProblem(config.test_runner);
+    if (problem !== null) {
+      return { ok: false, refusal: { code: "stack_unconfigured", stack: stackLabel, runner: config.test_runner.tool, hint: problem } };
+    }
+    return { ok: true, stack: config.stack, stackLabel, runner: config.test_runner, adapter: null, agentAssisted };
+  }
   if (!testRunnerMatchesStack(config.test_runner.tool, config.stack)) {
     return {
       ok: false,
       refusal: {
         code: "stack_unconfigured",
-        stack: `${config.stack.language}/${config.stack.framework}`,
+        stack: stackLabel,
         runner: config.test_runner.tool,
-        hint: `Configured \`test_runner.tool\` (\`${config.test_runner.tool}\`) does not match stack \`${config.stack.language}/${config.stack.framework}\`.`,
+        hint: `Configured \`test_runner.tool\` (\`${config.test_runner.tool}\`) does not match stack \`${stackLabel}\`.`,
       },
     };
   }
-  const resolved = deps.resolveAdapter(config.stack, repoTop);
   if (!resolved.adapter) {
     return {
       ok: false,
       refusal: {
         code: "stack_unconfigured",
-        stack: `${config.stack.language}/${config.stack.framework}`,
+        stack: stackLabel,
         ...(resolved.unavailable && { unavailable: resolved.unavailable }),
-        hint: resolved.unavailable?.message ?? `No stack adapter available for \`${config.stack.language}/${config.stack.framework}\`.`,
+        hint: resolved.unavailable?.message ?? `No stack adapter available for \`${stackLabel}\`.`,
       },
     };
   }
-  return {
-    ok: true,
-    stackLabel: `${config.stack.language}/${config.stack.framework}`,
-    runnerTool: config.test_runner.tool,
-    adapter: resolved.adapter,
-  };
+  return { ok: true, stack: config.stack, stackLabel, runner: config.test_runner, adapter: resolved.adapter, agentAssisted };
 }
 
 /**
- * Resolves target slug for `codegen brief`.
- * @param {V2Context} ctx
+ * What `codegen` and `adopt` ask the shared Target resolver for, from the project's settings.
  * @param {AutomationProjectConfig} config
  * @param {readonly string[]} features
- * @param {string | undefined} explicitTarget
- * @returns {{ ok: true, slug: string, origin: string } | { ok: false, refusal: CodegenRefusal }}
+ * @param {{ target?: string | undefined, port?: number | undefined }} chosen
+ * @param {string} [howToPass] how the caller names a target
+ * @returns {TargetRequest}
  */
-function resolveCodegenTarget(ctx, config, features, explicitTarget) {
-  const targets = ctx.project.targets;
-  const known = Object.keys(targets).sort(byCodeUnit);
-
-  if (explicitTarget !== undefined) {
-    if (!Object.hasOwn(targets, explicitTarget)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_unknown",
-          target: explicitTarget,
-          known_targets: known,
-          hint: `Unknown target \`${explicitTarget}\`; configured targets: ${known.length ? known.join(", ") : "none"}.`,
-        },
-      };
-    }
-    return { ok: true, slug: explicitTarget, origin: new URL(targets[explicitTarget]).origin };
-  }
-
-  /** @type {Set<string>} */
-  const mapped = new Set();
-  for (const feat of new Set(features)) {
-    const t = config.codegen.feature_targets[feat];
-    if (t !== undefined) {
-      if (!Object.hasOwn(targets, t)) {
-        return {
-          ok: false,
-          refusal: {
-            code: "target_unknown",
-            target: t,
-            feature: feat,
-            known_targets: known,
-            hint: `Feature target \`${t}\` for \`${feat}\` is not configured in \`.qa/project.md\`.`,
-          },
-        };
-      }
-      mapped.add(t);
-    }
-  }
-  if (mapped.size > 1) {
-    return {
-      ok: false,
-      refusal: {
-        code: "target_required",
-        targets: [...mapped].sort(byCodeUnit),
-        hint: `Scoped features span multiple targets (${[...mapped].sort(byCodeUnit).join(", ")}); pass \`--target <name>\`.`,
-      },
-    };
-  }
-  if (mapped.size === 1) {
-    const [only] = mapped;
-    return { ok: true, slug: only, origin: new URL(targets[only]).origin };
-  }
-
-  const def = config.codegen.default_target ?? config.default_target;
-  if (def !== null) {
-    if (!Object.hasOwn(targets, def)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_unknown",
-          target: def,
-          known_targets: known,
-          hint: `Configured default target \`${def}\` is not in \`targets\`.`,
-        },
-      };
-    }
-    return { ok: true, slug: def, origin: new URL(targets[def]).origin };
-  }
-
-  if (known.length === 1) {
-    return { ok: true, slug: known[0], origin: new URL(targets[known[0]]).origin };
-  }
-
+export function codegenTargetRequest(config, features, { target, port }, howToPass) {
   return {
-    ok: false,
-    refusal: {
-      code: "target_required",
-      known_targets: known,
-      hint: known.length === 0
-        ? "No `targets` are configured in `.qa/project.md`; configure one with `/qa-init`."
-        : `Multiple targets are configured (${known.join(", ")}); pass \`--target <name>\`.`,
-    },
+    ...(target !== undefined && { target }),
+    ...(port !== undefined && { port }),
+    features,
+    featureTargets: config.codegen.feature_targets,
+    defaultTarget: config.codegen.default_target ?? config.default_target,
+    ...(howToPass !== undefined && { howToPass }),
   };
 }
 
@@ -1307,7 +1321,24 @@ function sameAutomates(a, b) {
 }
 
 /**
- * Executes `qa.mjs codegen brief <scope...> [--target <name>]`.
+ * The table a brief gives a Case's one parameterised test: each row's name, values, outcome and
+ * Rules, and what each outcome means. Nothing for a Case that runs once.
+ * @param {CaseNode} node
+ * @param {number} version
+ */
+function repeatOf(node, version) {
+  const table = repeatTable(node, version);
+  return table && {
+    repeat: {
+      columns: table.columns,
+      rows: table.rows.map(({ name, values, outcome, rules }) => ({ name, values, outcome, rules })),
+      outcomes: table.outcomes.map(({ name, text }) => ({ name, text })),
+    },
+  };
+}
+
+/**
+ * Executes `qa.mjs codegen brief <scope...> [--target <name>] [--port <n>]`.
  * @param {CodegenDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -1338,6 +1369,7 @@ function runBrief(deps, args, ctx) {
     }
     explicitTarget = ctx.options.target.trim();
   }
+  const port = readPortOption(ctx.options.port, { mode: "codegen", action: "brief" });
 
   if (ctx.project.automationKey === null) {
     return refuse("brief", {
@@ -1371,40 +1403,41 @@ function runBrief(deps, args, ctx) {
       hint: `No Test Cases matched scope (${scopeTokens.join(", ")}); specify an existing \`tc_<8>\`, \`rule_<8>\`, \`<feature>\`, or scenario path.`,
     });
   }
-  const targetRes = resolveCodegenTarget(
-    ctx,
-    config,
-    scopedCases.map((c) => c.feature),
-    explicitTarget,
-  );
+  const targetRes = resolveTarget(ctx, codegenTargetRequest(config, scopedCases.map((c) => c.feature), { target: explicitTarget, port }));
   if (!targetRes.ok) return refuse("brief", targetRes.refusal);
+  const { target } = targetRes;
 
   const patterns = keyPatterns({
     autPattern: ctx.project.automationKey,
     autRecipe: config.aut_recipe,
   });
-  const codeIndex = deps.buildCodeIndex(
-    repoTop,
-    config.module_paths,
-    config.annotation_map,
-    stackRes.adapter,
-    patterns,
-  );
+  /** @type {readonly FoundKey[]} */
+  let foundKeys = [];
+  /** @type {ShallowCodeIndex} */
+  let codeIndex = { files: 0, functions: [] };
+  if (stackRes.agentAssisted) {
+    const known = working.graph.nodes.flatMap((n) => (n.kind === "case" ? n.automates : []));
+    foundKeys = readTextKeys(deps, { repoTop, qaRoot: ctx.root, config, project: ctx.project, known }).found;
+  } else {
+    codeIndex = deps.buildCodeIndex(repoTop, config.module_paths, config.annotation_map, stackRes.adapter, patterns);
+  }
 
-  /** @type {Map<string, Array<{ file: string, line: number, name: string, class: string }>>} */
+  /** @type {Map<string, Array<{ file: string, line: number, name?: string, class?: string }>>} */
   const functionsByKey = new Map();
   /** @type {Set<string>} */
   const existingKeySet = new Set();
-  for (const fn of codeIndex.functions) {
-    for (const k of fn.automationKeys) {
-      existingKeySet.add(k.key);
-      let list = functionsByKey.get(k.key);
-      if (!list) {
-        list = [];
-        functionsByKey.set(k.key, list);
-      }
-      list.push({ file: fn.file, line: fn.line, name: fn.name, class: fn.class });
+  const keyPlaces = [
+    ...foundKeys.map(({ key, file, line }) => ({ key, place: { file, line } })),
+    ...codeIndex.functions.flatMap((fn) => fn.automationKeys.map(({ key }) => ({ key, place: { file: fn.file, line: fn.line, name: fn.name, class: fn.class } }))),
+  ];
+  for (const { key, place } of keyPlaces) {
+    existingKeySet.add(key);
+    let list = functionsByKey.get(key);
+    if (!list) {
+      list = [];
+      functionsByKey.set(key, list);
     }
+    list.push(place);
   }
 
   /** @type {Map<string, Map<string, { rawBlock: string }>>} */
@@ -1427,7 +1460,10 @@ function runBrief(deps, args, ctx) {
   const { scrubConventions } = createScrubber(deps, ctx.root);
   const conventions = readConventionsTopics(deps, ctx.root, CODEGEN_CONVENTIONS_TOPICS, scrubConventions);
 
-  const cases = scopedCases.map((c) => {
+  // A case marked `automation: never` stays manual, so it gets no test.
+  const skippedNever = scopedCases.filter((c) => c.automation === "never")
+    .map((c) => ({ id: c.id, feature: c.feature, path: c.path, title: c.title }));
+  const cases = scopedCases.filter((c) => c.automation !== "never").map((c) => {
     const verifiesIds = outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit);
     const requiresIds = outbound(working.graph, c.id, "requires").map((e) => e.to).sort(byCodeUnit);
     const observedViaIds = outbound(working.graph, c.id, "observed_via").map((e) => e.to).sort(byCodeUnit);
@@ -1458,6 +1494,7 @@ function runBrief(deps, args, ctx) {
       observed_via: observedViaIds,
       rules,
       raw_block: getRawBlock(c.path, c.id),
+      ...repeatOf(c, ctx.project.version),
     };
   });
 
@@ -1502,15 +1539,131 @@ function runBrief(deps, args, ctx) {
       mode: "codegen",
       action: "brief",
       ok: true,
-      target: targetRes.slug,
+      target: target.slug,
+      ...(target.port !== null && { port: target.port }),
       stack: stackRes.stackLabel,
-      runner: stackRes.runnerTool,
+      runner: stackRes.runner.tool,
+      ...(stackRes.agentAssisted && {
+        ...agentAssistedFacts(stackRes.stack),
+        test_command: testCommand(stackRes.runner, target.origin),
+      }),
       cases,
+      ...(skippedNever.length > 0 && { skipped_never: skippedNever }),
       conventions,
       existing_keys: [...existingKeySet].sort(byCodeUnit),
       ...(recipeBrief !== undefined && { automation_key_mint: recipeBrief }),
     },
   };
+}
+
+/**
+ * Maps a `block-patch.mjs` `PatchError` into a `CodegenRefusal`.
+ * @param {PatchError} error
+ * @returns {CodegenRefusal}
+ */
+function mapCodegenPatchError(error) {
+  const code = error.kind === "layout" && CODEGEN_REFUSAL_CODES.includes(error.code)
+    ? error.code
+    : "write_failed";
+  return {
+    code,
+    hint: error.hint,
+    ...(error.field !== undefined && { field: error.field }),
+    ...(error.path !== undefined && { path: error.path }),
+    ...(error.paths !== undefined && { paths: error.paths }),
+    ...(error.id !== undefined && { id: error.id }),
+    ...(error.ids !== undefined && { ids: error.ids }),
+    ...(error.diagnostics !== undefined && { diagnostics: error.diagnostics }),
+  };
+}
+
+/**
+ * Maps a `writeQaV2` / `verifyExpectHashes` refusal into `CODEGEN_REFUSAL_CODES`.
+ * @param {CodegenRefusal} refusal
+ * @returns {CodegenRefusal}
+ */
+function mapCodegenWriteRefusal(refusal) {
+  const code = CODEGEN_REFUSAL_CODES.includes(refusal.code) ? refusal.code : "write_failed";
+  return { ...refusal, code };
+}
+
+/**
+ * Validates one staged scenario write (`feature_writes` or compiled `bind_automates`) against
+ * `automates:`-only invariance and `checkAutomationKeys`, collecting its `Fragment` and modified
+ * `tc_<8>` IDs.
+ * @param {{
+ *   relPath: string,
+ *   existingContent: string,
+ *   nextContent: string,
+ *   project: Project,
+ *   featureWrites: FeatureWriteEntry[],
+ *   nextFragments: Fragment[],
+ *   boundCases: Set<string>,
+ * }} input
+ * @returns {CodegenRefusal | null}
+ */
+function validateAndStageScenarioWrite({
+  relPath,
+  existingContent,
+  nextContent,
+  project,
+  featureWrites,
+  nextFragments,
+  boundCases,
+}) {
+  const existingFragment = parseFile(relPath, existingContent);
+  const nextFragment = parseFile(relPath, nextContent);
+
+  const parseErrors = nextFragment.diagnostics.filter((d) => d.severity === "error");
+  if (parseErrors.length > 0) {
+    return {
+      code: "write_failed",
+      path: relPath,
+      diagnostics: parseErrors,
+      hint: LINT_CODES[parseErrors[0].code]?.hint ?? "Invalid scenario file syntax.",
+    };
+  }
+
+  const existingCanonical = canonicalScenarioWithoutAutomates(relPath, existingContent);
+  const nextCanonical = canonicalScenarioWithoutAutomates(relPath, nextContent);
+  if (
+    existingCanonical.caseIds.length !== nextCanonical.caseIds.length ||
+    !existingCanonical.caseIds.every((id, idx) => id === nextCanonical.caseIds[idx]) ||
+    existingCanonical.skeleton !== nextCanonical.skeleton
+  ) {
+    return {
+      code: "write_failed",
+      path: relPath,
+      hint: `\`codegen write\` may modify ONLY \`automates:\` on \`### tc_<8>\` in \`${relPath}\`; \`verifies\`, \`requires\`, \`observed_via\`, \`priority\`, and Case prose must stay untouched.`,
+    };
+  }
+
+  const autDiagnostics = checkAutomationKeys(nextFragment.nodes, project);
+  if (autDiagnostics.length > 0) {
+    return {
+      code: "automation_key_invalid",
+      path: relPath,
+      diagnostics: autDiagnostics,
+      hint: LINT_CODES[autDiagnostics[0].code]?.hint ?? "Automation key does not match the project's pattern.",
+    };
+  }
+
+  const existingCases = new Map(
+    existingFragment.nodes
+      .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case")
+      .map((n) => [n.id, n]),
+  );
+  for (const node of nextFragment.nodes) {
+    if (node.kind !== "case") continue;
+    const prev = existingCases.get(node.id);
+    if (!prev || !sameAutomates(prev.automates, node.automates)) {
+      boundCases.add(node.id);
+    }
+  }
+
+  nextFragments.push(nextFragment);
+  featureWrites.push({ path: relPath, content: nextContent });
+  return null;
 }
 
 /**
@@ -1536,18 +1689,25 @@ function runWrite(deps, ctx) {
     if (isUsageError(error)) throw error;
     return refuse("write", {
       code: "write_failed",
-      hint: "`--input` file must contain valid JSON `{ source_edits?, feature_writes }`.",
+      hint: "`--input` file must contain valid JSON `{ source_edits?, feature_writes?, bind_automates?, expect_hashes? }`.",
     });
   }
 
   if (!isPlainObject(payload) || payload.deletes !== undefined) {
     return refuse("write", {
       code: "write_failed",
-      hint: "`--input` JSON must be an object `{ source_edits?, feature_writes }`.",
+      hint: "`--input` JSON must be an object `{ source_edits?, feature_writes?, bind_automates?, expect_hashes? }`.",
     });
   }
   for (const key of Object.keys(payload)) {
-    if (key !== "source_edits" && key !== "feature_writes") {
+    if (
+      key !== "source_edits" &&
+      key !== "feature_writes" &&
+      key !== "bind_automates" &&
+      key !== "expect_hashes" &&
+      key !== "target" &&
+      key !== "port"
+    ) {
       return refuse("write", {
         code: "write_failed",
         field: key,
@@ -1556,21 +1716,48 @@ function runWrite(deps, ctx) {
     }
   }
 
+  if (payload.target !== undefined && (typeof payload.target !== "string" || payload.target.trim() === "")) {
+    return refuse("write", {
+      code: "write_failed",
+      field: "target",
+      hint: "`target` must be a non-empty string when provided.",
+    });
+  }
+  const requestedTarget = payload.target?.trim();
+  if (payload.port !== undefined && !isPort(payload.port)) {
+    return refuse("write", { code: "write_failed", field: "port", hint: PORT_FIELD_HINT });
+  }
+  const requestedPort = payload.port;
+
   const sourceEditsRes = parseSourceEditsPayload(payload.source_edits);
   if (!sourceEditsRes.ok) return refuse("write", sourceEditsRes.refusal);
   const sourceEdits = sourceEditsRes.edits;
 
-  if (!Array.isArray(payload.feature_writes)) {
+  if (payload.feature_writes !== undefined && !Array.isArray(payload.feature_writes)) {
     return refuse("write", {
       code: "write_failed",
       field: "feature_writes",
       hint: "`feature_writes` must be an array of `{ path, content }` entries.",
     });
   }
-  if (sourceEdits.length === 0 && payload.feature_writes.length === 0) {
+  const rawFeatureWrites = payload.feature_writes ?? [];
+
+  /** @type {NormalizedBindPatch[]} */
+  let bindAutomates = [];
+  if (payload.bind_automates !== undefined) {
+    const bindRes = normalizeBindAutomates(payload.bind_automates);
+    if (!bindRes.ok) return refuse("write", mapCodegenPatchError(bindRes.error));
+    bindAutomates = bindRes.items;
+  }
+
+  const expectRes = normalizeExpectHashes(payload.expect_hashes, { stripQaPrefix: true });
+  if (!expectRes.ok) return refuse("write", mapCodegenPatchError(expectRes.error));
+  const normalizedExpectHashes = expectRes.expectHashes;
+
+  if (sourceEdits.length === 0 && rawFeatureWrites.length === 0 && bindAutomates.length === 0) {
     return refuse("write", {
       code: "write_failed",
-      hint: "Provide at least one entry in `source_edits` or `feature_writes`.",
+      hint: "Provide at least one entry in `source_edits`, `feature_writes`, or `bind_automates`.",
     });
   }
 
@@ -1595,7 +1782,29 @@ function runWrite(deps, ctx) {
   }
 
   const repoTop = resolveRepoTop(deps.repositoryOf, ctx.root);
-  const { entries: knownSecrets } = createScrubber(deps, ctx.root);
+  const { entries: knownSecrets, scrub } = createScrubber(deps, ctx.root);
+
+  /** @type {ConfiguredStack | null} */
+  let configuredStack = null;
+  if (requestedTarget !== undefined || requestedPort !== undefined) {
+    const stackRes = resolveConfiguredStack(deps, config, repoTop);
+    if (!stackRes.ok) return refuse("write", stackRes.refusal);
+    if (!stackRes.agentAssisted) {
+      return refuse("write", {
+        code: "write_failed",
+        field: requestedTarget !== undefined ? "target" : "port",
+        hint: "`target` and `port` are only for an agent-assisted stack, where `codegen write` runs the tests it links.",
+      });
+    }
+    configuredStack = stackRes;
+  }
+  /** @type {Fragment[]} */
+  const nextFragments = [];
+  /** The keys a text search looks for as written: those the cases hold and those being linked. */
+  const knownKeys = () => [...working.graph.nodes, ...nextFragments.flatMap((f) => f.nodes)].flatMap((n) => (n.kind === "case" ? n.automates : []));
+  const textKeys = () => (configuredStack?.agentAssisted
+    ? readTextKeys(deps, { repoTop, qaRoot: ctx.root, config, project: working.project, known: knownKeys() })
+    : null);
 
   const resolvedRes = resolveSourceEdits(deps, repoTop, sourceEdits, {
     allowVerifiedCreate: true,
@@ -1605,17 +1814,22 @@ function runWrite(deps, ctx) {
   const resolvedSourceEdits = resolvedRes.edits;
   const verifiedCreatePaths = resolvedRes.verifiedCreatePaths;
 
+  /** @param {ConfiguredStack} stack */
+  const guardEdits = (stack) => guardSourceEdits(deps, {
+    repoTop,
+    config,
+    adapter: stack.adapter,
+    textKeys: textKeys(),
+    project: working.project,
+    edits: resolvedSourceEdits,
+    knownSecrets,
+  });
+
   if (resolvedSourceEdits.length > 0) {
     const stackRes = resolveConfiguredStack(deps, config, repoTop);
     if (!stackRes.ok) return refuse("write", stackRes.refusal);
-    const guardRefusal = guardSourceEdits(deps, {
-      repoTop,
-      config,
-      adapter: stackRes.adapter,
-      project: working.project,
-      edits: resolvedSourceEdits,
-      knownSecrets,
-    });
+    configuredStack = stackRes;
+    const guardRefusal = stackRes.agentAssisted ? null : guardEdits(stackRes);
     if (guardRefusal !== null) return refuse("write", guardRefusal);
   }
 
@@ -1623,13 +1837,11 @@ function runWrite(deps, ctx) {
   const seenFeatureLower = new Set();
   /** @type {FeatureWriteEntry[]} */
   const featureWrites = [];
-  /** @type {Fragment[]} */
-  const nextFragments = [];
   /** @type {Set<string>} */
   const boundCases = new Set();
 
-  for (let i = 0; i < payload.feature_writes.length; i++) {
-    const rawEntry = payload.feature_writes[i];
+  for (let i = 0; i < rawFeatureWrites.length; i++) {
+    const rawEntry = rawFeatureWrites[i];
     if (!isPlainObject(rawEntry) || typeof rawEntry.path !== "string" || typeof rawEntry.content !== "string") {
       return refuse("write", {
         code: "write_failed",
@@ -1683,58 +1895,50 @@ function runWrite(deps, ctx) {
     }
 
     const existingContent = deps.fs.readFile(absFeature, "utf8");
-    const existingFragment = parseFile(relPath, existingContent);
-    const nextFragment = parseFile(relPath, rawEntry.content);
+    const stageRefusal = validateAndStageScenarioWrite({
+      relPath,
+      existingContent,
+      nextContent: rawEntry.content,
+      project: working.project,
+      featureWrites,
+      nextFragments,
+      boundCases,
+    });
+    if (stageRefusal !== null) return refuse("write", stageRefusal);
+  }
 
-    const parseErrors = nextFragment.diagnostics.filter((d) => d.severity === "error");
-    if (parseErrors.length > 0) {
-      return refuse("write", {
-        code: "write_failed",
-        path: relPath,
-        diagnostics: parseErrors,
-        hint: LINT_CODES[parseErrors[0].code]?.hint ?? "Invalid scenario file syntax.",
-      });
-    }
-
-    const existingCanonical = canonicalScenarioWithoutAutomates(relPath, existingContent);
-    const nextCanonical = canonicalScenarioWithoutAutomates(relPath, rawEntry.content);
-    if (
-      existingCanonical.caseIds.length !== nextCanonical.caseIds.length ||
-      !existingCanonical.caseIds.every((id, idx) => id === nextCanonical.caseIds[idx]) ||
-      existingCanonical.skeleton !== nextCanonical.skeleton
-    ) {
-      return refuse("write", {
-        code: "write_failed",
-        path: relPath,
-        hint: `\`codegen write\` may modify ONLY \`automates:\` on \`### tc_<8>\` in \`${relPath}\`; \`verifies\`, \`requires\`, \`observed_via\`, \`priority\`, and Case prose must stay untouched.`,
-      });
-    }
-
-    const autDiagnostics = checkAutomationKeys(nextFragment.nodes, working.project);
-    if (autDiagnostics.length > 0) {
-      return refuse("write", {
-        code: "automation_key_invalid",
-        path: relPath,
-        diagnostics: autDiagnostics,
-        hint: LINT_CODES[autDiagnostics[0].code]?.hint ?? "Automation key does not match the project's pattern.",
-      });
-    }
-
-    const existingCases = new Map(
-      existingFragment.nodes
-        .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case")
-        .map((n) => [n.id, n]),
+  if (bindAutomates.length > 0) {
+    const safeCompiled = compilePatchSafely(
+      () =>
+        compileBindAutomatesPatches({
+          bindAutomates,
+          graph: working.graph,
+          readText: makeReadQaText(ctx.root, deps.fs),
+          wholeFilePaths: featureWrites.map((w) => w.path),
+        }),
+      "scenario",
     );
-    for (const node of nextFragment.nodes) {
-      if (node.kind !== "case") continue;
-      const prev = existingCases.get(node.id);
-      if (!prev || !sameAutomates(prev.automates, node.automates)) {
-        boundCases.add(node.id);
-      }
+    if (!safeCompiled.ok) return refuse("write", safeCompiled.refusal);
+    const compileRes = safeCompiled.value;
+    if (!compileRes.ok) {
+      return refuse("write", mapCodegenPatchError(compileRes.error));
     }
-
-    nextFragments.push(nextFragment);
-    featureWrites.push({ path: relPath, content: rawEntry.content });
+    for (const compiledWrite of compileRes.writes) {
+      const absFeature = join(ctx.root, ...compiledWrite.path.split("/"));
+      const existingRes = compilePatchSafely(() => deps.fs.readFile(absFeature, "utf8"), "scenario");
+      if (!existingRes.ok) return refuse("write", existingRes.refusal);
+      const existingContent = existingRes.value;
+      const stageRefusal = validateAndStageScenarioWrite({
+        relPath: compiledWrite.path,
+        existingContent,
+        nextContent: compiledWrite.content,
+        project: working.project,
+        featureWrites,
+        nextFragments,
+        boundCases,
+      });
+      if (stageRefusal !== null) return refuse("write", stageRefusal);
+    }
   }
 
   if (featureWrites.length > 0) {
@@ -1757,6 +1961,19 @@ function runWrite(deps, ctx) {
         diagnostics: blocking,
         hint: LINT_CODES[blocking[0].code]?.hint ?? "Scenario write failed graph lint.",
       });
+    }
+  }
+
+  // A text search must know the keys being linked to see each of them, so its guard runs only now.
+  if (configuredStack?.agentAssisted && resolvedSourceEdits.length > 0) {
+    const guardRefusal = guardEdits(configuredStack);
+    if (guardRefusal !== null) return refuse("write", guardRefusal);
+  }
+
+  if (normalizedExpectHashes !== undefined && Object.keys(normalizedExpectHashes).length > 0) {
+    const expectCheck = verifyExpectHashes(ctx.root, normalizedExpectHashes);
+    if (!expectCheck.ok) {
+      return refuse("write", mapCodegenWriteRefusal(expectCheck.refusal));
     }
   }
 
@@ -1803,14 +2020,12 @@ function runWrite(deps, ctx) {
   }
 
   if (newlyBoundEntries.length > 0) {
-    if (resolvedSourceEdits.length === 0) {
+    if (configuredStack === null) {
       const stackRes = resolveConfiguredStack(deps, config, repoTop);
-      if (!stackRes.ok) {
-        rollbackSourceEdits(deps, sourceSnapshots);
-        return refuse("write", stackRes.refusal);
-      }
+      if (!stackRes.ok) return refuse("write", stackRes.refusal);
+      configuredStack = stackRes;
     }
-    if (config.module_paths.length === 0 || (config.annotation_map.automation_key ?? []).length === 0) {
+    if (!configuredStack.agentAssisted && (config.annotation_map.automation_key ?? []).length === 0) {
       rollbackSourceEdits(deps, sourceSnapshots);
       const first = newlyBoundEntries[0];
       return refuse("write", {
@@ -1822,196 +2037,226 @@ function runWrite(deps, ctx) {
     }
   }
 
+  /** @type {KeyProof[]} */
+  let proofResults = [];
   if (
     (newlyBoundEntries.length > 0 || verifiedCreatePaths.length > 0) &&
-    config.stack &&
-    config.module_paths.length > 0 &&
-    (config.annotation_map.automation_key ?? []).length > 0
+    configuredStack !== null &&
+    (configuredStack.agentAssisted || (config.annotation_map.automation_key ?? []).length > 0)
   ) {
     try {
-      const stackLoaded = deps.resolveAdapter(config.stack, repoTop);
-      if (stackLoaded.adapter) {
-        const patterns = keyPatterns({
-          autPattern: working.project.automationKey,
-          autRecipe: config.aut_recipe,
-        });
-        const codeIndex = deps.buildCodeIndex(
-          repoTop,
-          config.module_paths,
-          config.annotation_map,
-          stackLoaded.adapter,
-          patterns,
-        );
-        const indexedKeys = new Set(codeIndex.functions.flatMap((fn) => fn.automationKeys.map((k) => k.key)));
-        const inGitRepo = deps.repositoryOf(repoTop) !== null;
-        const useCustomGitDeps = hasCustomGitDeps(deps);
-        if (verifiedCreatePaths.length > 0) {
+      const writtenKeys = textKeys();
+      /** @type {Array<{ key: string, file: string }>} */
+      const keysInCode = writtenKeys
+        ? [...writtenKeys.found]
+        : deps.buildCodeIndex(
+            repoTop,
+            config.module_paths,
+            config.annotation_map,
+            configuredStack.adapter,
+            keyPatterns({ autPattern: working.project.automationKey, autRecipe: config.aut_recipe }),
+          ).functions.flatMap((fn) => fn.automationKeys.map(({ key }) => ({ key, file: fn.file })));
+      const where = writtenKeys
+        ? "the test files under `module_paths`"
+        : "test code under `module_paths` / `annotation_map`";
+      const indexedKeys = new Set(keysInCode.map(({ key }) => key));
+      const inGitRepo = deps.repositoryOf(repoTop) !== null;
+      const useCustomGitDeps = hasCustomGitDeps(deps);
+      if (verifiedCreatePaths.length > 0) {
+        /** @type {Map<string, Set<string>>} */
+        const postAutomatesByCase = new Map();
+        for (const [caseId, prevSet] of prevAutomatesByCase) {
+          postAutomatesByCase.set(caseId, new Set(prevSet));
+        }
+        for (const frag of nextFragments) {
+          for (const node of frag.nodes) {
+            if (node.kind === "case") postAutomatesByCase.set(node.id, new Set(node.automates));
+          }
+        }
+        const qaRepo = (inGitRepo && !useCustomGitDeps) ? deps.repositoryOf(ctx.root) : null;
+        /** @type {Map<string, Map<string, Set<string>> | null>} */
+        const headCaseAutomatesCache = new Map();
+        /** @param {string} caseId @returns {Map<string, Set<string>> | null} */
+        const readHeadAutomatesForCaseFile = (caseId) => {
+          if (!qaRepo) return null;
+          const caseFile = caseFileById.get(caseId);
+          if (!caseFile) return null;
+          if (headCaseAutomatesCache.has(caseFile)) {
+            return headCaseAutomatesCache.get(caseFile) ?? null;
+          }
+          const rawPrefix = qaRepo.prefix
+            ? toPosix(qaRepo.prefix).replace(/\r$/g, "").replace(/\/+$/, "")
+            : "";
+          const gitRelPath = rawPrefix ? `${rawPrefix}/${caseFile}` : caseFile;
+          const showRes = runGit(qaRepo.top, ["show", `HEAD:${gitRelPath}`]);
+          if (showRes.status !== 0 || typeof showRes.stdout !== "string") {
+            headCaseAutomatesCache.set(caseFile, null);
+            return null;
+          }
+          const parsedHead = parseFile(caseFile, showRes.stdout);
           /** @type {Map<string, Set<string>>} */
-          const postAutomatesByCase = new Map();
-          for (const [caseId, prevSet] of prevAutomatesByCase) {
-            postAutomatesByCase.set(caseId, new Set(prevSet));
+          const byCase = new Map();
+          for (const node of parsedHead.nodes) {
+            if (node.kind === "case") byCase.set(node.id, new Set(node.automates));
           }
-          for (const frag of nextFragments) {
-            for (const node of frag.nodes) {
-              if (node.kind === "case") postAutomatesByCase.set(node.id, new Set(node.automates));
+          headCaseAutomatesCache.set(caseFile, byCase);
+          return byCase;
+        };
+        for (const caseId of [...prevAutomatesByCase.keys()].sort(byCodeUnit)) {
+          const prevSet = prevAutomatesByCase.get(caseId) ?? new Set();
+          const postSet = postAutomatesByCase.get(caseId) ?? new Set();
+          for (const key of [...prevSet].sort(byCodeUnit)) {
+            if (postSet.has(key) && !indexedKeys.has(key)) {
+              // Allow pre-existing committed `HEAD` `dead_automates` drift on untouched Cases so
+              // unrelated brownfield drift does not deadlock new Step 4 verified-create writes.
+              if (!boundCases.has(caseId) && readHeadAutomatesForCaseFile(caseId)?.get(caseId)?.has(key)) {
+                continue;
+              }
+              rollbackSourceEdits(deps, sourceSnapshots);
+              return refuse("write", {
+                code: "edit_guard_blocked",
+                reason: "bound_key_missing",
+                case_id: caseId,
+                key,
+                hint: `Verified-create source edit leaves bound automation key \`${key}\` on \`${caseId}\` missing from ${where}.`,
+              });
             }
           }
-          const qaRepo = (inGitRepo && !useCustomGitDeps) ? deps.repositoryOf(ctx.root) : null;
-          /** @type {Map<string, Map<string, Set<string>> | null>} */
-          const headCaseAutomatesCache = new Map();
-          /** @param {string} caseId @returns {Map<string, Set<string>> | null} */
-          const readHeadAutomatesForCaseFile = (caseId) => {
-            if (!qaRepo) return null;
-            const caseFile = caseFileById.get(caseId);
-            if (!caseFile) return null;
-            if (headCaseAutomatesCache.has(caseFile)) {
-              return headCaseAutomatesCache.get(caseFile) ?? null;
-            }
-            const rawPrefix = qaRepo.prefix
-              ? toPosix(qaRepo.prefix).replace(/\r$/g, "").replace(/\/+$/, "")
-              : "";
-            const gitRelPath = rawPrefix ? `${rawPrefix}/${caseFile}` : caseFile;
-            const showRes = runGit(qaRepo.top, ["show", `HEAD:${gitRelPath}`]);
-            if (showRes.status !== 0 || typeof showRes.stdout !== "string") {
-              headCaseAutomatesCache.set(caseFile, null);
-              return null;
-            }
-            const parsedHead = parseFile(caseFile, showRes.stdout);
-            /** @type {Map<string, Set<string>>} */
-            const byCase = new Map();
-            for (const node of parsedHead.nodes) {
-              if (node.kind === "case") byCase.set(node.id, new Set(node.automates));
-            }
-            headCaseAutomatesCache.set(caseFile, byCase);
-            return byCase;
-          };
-          for (const caseId of [...prevAutomatesByCase.keys()].sort(byCodeUnit)) {
-            const prevSet = prevAutomatesByCase.get(caseId) ?? new Set();
-            const postSet = postAutomatesByCase.get(caseId) ?? new Set();
-            for (const key of [...prevSet].sort(byCodeUnit)) {
-              if (postSet.has(key) && !indexedKeys.has(key)) {
-                // Allow pre-existing committed `HEAD` `dead_automates` drift on untouched Cases so
-                // unrelated brownfield drift does not deadlock new Step 4 verified-create writes.
-                if (!boundCases.has(caseId) && readHeadAutomatesForCaseFile(caseId)?.get(caseId)?.has(key)) {
-                  continue;
-                }
+        }
+      }
+      /** @type {Map<string, Set<string>>} */
+      const carrierFilesByKey = new Map();
+      for (const { key, file } of keysInCode) {
+        let files = carrierFilesByKey.get(key);
+        if (!files) {
+          files = new Set();
+          carrierFilesByKey.set(key, files);
+        }
+        files.add(file);
+      }
+      const resolvedPathSet = new Set(resolvedSourceEdits.map((e) => e.path.toLowerCase()));
+      const checkTracked = deps.isTracked ?? isTracked;
+      const readBaselineFn = deps.readTrackedBaseline ?? readTrackedBaseline;
+      /** @type {Set<string>} */
+      const verifiedCleanCarriers = new Set();
+      if (featureWrites.length > 0 && boundCases.size > 0) {
+        for (const frag of nextFragments) {
+          for (const node of frag.nodes) {
+            if (node.kind !== "case" || !boundCases.has(node.id)) continue;
+            const prevSet = prevAutomatesByCase.get(node.id) ?? new Set();
+            for (const key of node.automates) {
+              if (!prevSet.has(key) && !indexedKeys.has(key)) {
                 rollbackSourceEdits(deps, sourceSnapshots);
                 return refuse("write", {
-                  code: "edit_guard_blocked",
-                  reason: "bound_key_missing",
-                  case_id: caseId,
+                  code: "automation_key_invalid",
+                  case_id: node.id,
                   key,
-                  hint: `Verified-create source edit leaves bound automation key \`${key}\` on \`${caseId}\` missing from test code under \`module_paths\` / \`annotation_map\`.`,
+                  hint: `Bound automation key \`${key}\` on \`${node.id}\` was not found in ${where}. ${writtenKeys ? "Add the key to its test first" : "Ensure `annotation_map` is configured"} and omit any leading \`@\` from \`automates:\` and \`automation_key_pattern\`.`,
                 });
               }
-            }
-          }
-        }
-        /** @type {Map<string, Set<string>>} */
-        const carrierFilesByKey = new Map();
-        for (const fn of codeIndex.functions) {
-          for (const k of fn.automationKeys) {
-            let files = carrierFilesByKey.get(k.key);
-            if (!files) {
-              files = new Set();
-              carrierFilesByKey.set(k.key, files);
-            }
-            files.add(fn.file);
-          }
-        }
-        const resolvedPathSet = new Set(resolvedSourceEdits.map((e) => e.path.toLowerCase()));
-        const checkTracked = deps.isTracked ?? isTracked;
-        const readBaselineFn = deps.readTrackedBaseline ?? readTrackedBaseline;
-        /** @type {Set<string>} */
-        const verifiedCleanCarriers = new Set();
-        if (featureWrites.length > 0 && boundCases.size > 0) {
-          for (const frag of nextFragments) {
-            for (const node of frag.nodes) {
-              if (node.kind !== "case" || !boundCases.has(node.id)) continue;
-              const prevSet = prevAutomatesByCase.get(node.id) ?? new Set();
-              for (const key of node.automates) {
-                if (!prevSet.has(key) && !indexedKeys.has(key)) {
+              if (!prevSet.has(key) && inGitRepo) {
+                for (const carrierFile of carrierFilesByKey.get(key) ?? []) {
+                  const lowerCarrier = carrierFile.toLowerCase();
+                  if (resolvedPathSet.has(lowerCarrier) || verifiedCleanCarriers.has(lowerCarrier)) continue;
+                  const probe = useCustomGitDeps
+                    ? /** @type {ProbeTrackedResult} */ ({
+                      ok: true,
+                      tracked: Boolean(checkTracked(repoTop, carrierFile)),
+                      submodule: false,
+                      caseConflict: null,
+                    })
+                    : probeTrackedPath(repoTop, carrierFile);
+                if (!probe.ok) {
                   rollbackSourceEdits(deps, sourceSnapshots);
                   return refuse("write", {
-                    code: "automation_key_invalid",
-                    case_id: node.id,
-                    key,
-                    hint: `Bound automation key \`${key}\` on \`${node.id}\` was not found in test code under \`module_paths\` / \`annotation_map\`. Ensure \`annotation_map\` is configured and omit any leading \`@\` from \`automates:\` and \`automation_key_pattern\`.`,
+                    code: "edit_guard_blocked",
+                    path: carrierFile,
+                    reason: "baseline_unreadable",
+                    hint: probe.hint,
                   });
                 }
-                if (!prevSet.has(key) && inGitRepo) {
-                  for (const carrierFile of carrierFilesByKey.get(key) ?? []) {
-                    const lowerCarrier = carrierFile.toLowerCase();
-                    if (resolvedPathSet.has(lowerCarrier) || verifiedCleanCarriers.has(lowerCarrier)) continue;
-                    const probe = useCustomGitDeps
-                      ? /** @type {ProbeTrackedResult} */ ({
-                        ok: true,
-                        tracked: Boolean(checkTracked(repoTop, carrierFile)),
-                        submodule: false,
-                        caseConflict: null,
-                      })
-                      : probeTrackedPath(repoTop, carrierFile);
-                  if (!probe.ok) {
+                if (probe.submodule) {
+                  rollbackSourceEdits(deps, sourceSnapshots);
+                  return refuse("write", {
+                    code: "edit_guard_blocked",
+                    path: carrierFile,
+                    reason: "submodule_unsupported",
+                    hint: `Carrier file \`${carrierFile}\` lies inside a git submodule and cannot be verified.`,
+                  });
+                }
+                if (!probe.tracked) {
+                  rollbackSourceEdits(deps, sourceSnapshots);
+                  return refuse("write", {
+                    code: "edit_guard_blocked",
+                    path: carrierFile,
+                    key,
+                    reason: "unverified_carrier",
+                    hint: `Untracked carrier file \`${carrierFile}\` for newly bound key \`${key}\` must be verified via \`source_edits\` in \`codegen write\`.`,
+                  });
+                }
+                const baseline = readBaselineFn(repoTop, carrierFile);
+                if (baseline === null) {
+                  rollbackSourceEdits(deps, sourceSnapshots);
+                  return refuse("write", {
+                    code: "edit_guard_blocked",
+                    path: carrierFile,
+                    reason: "baseline_unreadable",
+                    hint: `Unable to read git baseline for tracked file \`${carrierFile}\`.`,
+                  });
+                }
+                const diskText = deps.fs.readFile(join(repoTop, ...carrierFile.split("/")), "utf8");
+                const diskEol = diskText.includes("\r\n") ? "\r\n" : "\n";
+                const normalizedBaseline = normalizeBaselineEol(baseline, diskEol, diskText);
+                if (normalizedBaseline !== null && normalizeText(diskText) !== normalizeText(normalizedBaseline)) {
+                  const carrierGuard = guardSourceEdits(deps, {
+                    repoTop,
+                    config,
+                    adapter: configuredStack.adapter,
+                    textKeys: writtenKeys,
+                    project: working.project,
+                    edits: [{ path: carrierFile, before: normalizedBaseline, after: diskText }],
+                    knownSecrets,
+                  });
+                  if (carrierGuard !== null) {
                     rollbackSourceEdits(deps, sourceSnapshots);
-                    return refuse("write", {
-                      code: "edit_guard_blocked",
-                      path: carrierFile,
-                      reason: "baseline_unreadable",
-                      hint: probe.hint,
-                    });
+                    return refuse("write", carrierGuard);
                   }
-                  if (probe.submodule) {
-                    rollbackSourceEdits(deps, sourceSnapshots);
-                    return refuse("write", {
-                      code: "edit_guard_blocked",
-                      path: carrierFile,
-                      reason: "submodule_unsupported",
-                      hint: `Carrier file \`${carrierFile}\` lies inside a git submodule and cannot be verified.`,
-                    });
-                  }
-                  if (!probe.tracked) {
-                    rollbackSourceEdits(deps, sourceSnapshots);
-                    return refuse("write", {
-                      code: "edit_guard_blocked",
-                      path: carrierFile,
-                      key,
-                      reason: "unverified_carrier",
-                      hint: `Untracked carrier file \`${carrierFile}\` for newly bound key \`${key}\` must be verified via \`source_edits\` in \`codegen write\`.`,
-                    });
-                  }
-                  const baseline = readBaselineFn(repoTop, carrierFile);
-                  if (baseline === null) {
-                    rollbackSourceEdits(deps, sourceSnapshots);
-                    return refuse("write", {
-                      code: "edit_guard_blocked",
-                      path: carrierFile,
-                      reason: "baseline_unreadable",
-                      hint: `Unable to read git baseline for tracked file \`${carrierFile}\`.`,
-                    });
-                  }
-                  const diskText = deps.fs.readFile(join(repoTop, ...carrierFile.split("/")), "utf8");
-                  const diskEol = diskText.includes("\r\n") ? "\r\n" : "\n";
-                  const normalizedBaseline = normalizeBaselineEol(baseline, diskEol, diskText);
-                  if (normalizedBaseline !== null && normalizeText(diskText) !== normalizeText(normalizedBaseline)) {
-                    const carrierGuard = guardSourceEdits(deps, {
-                      repoTop,
-                      config,
-                      adapter: stackLoaded.adapter,
-                      project: working.project,
-                      edits: [{ path: carrierFile, before: normalizedBaseline, after: diskText }],
-                      knownSecrets,
-                    });
-                    if (carrierGuard !== null) {
-                      rollbackSourceEdits(deps, sourceSnapshots);
-                      return refuse("write", carrierGuard);
-                    }
-                  }
-                    verifiedCleanCarriers.add(lowerCarrier);
-                  }
+                }
+                  verifiedCleanCarriers.add(lowerCarrier);
                 }
               }
             }
           }
+        }
+      }
+      if (writtenKeys && newlyBoundEntries.length > 0) {
+        const newKeys = [...new Set(newlyBoundEntries.map(({ key }) => key))].sort(byCodeUnit);
+        const linkedFeatures = nextFragments.flatMap((f) => f.nodes).flatMap((n) => (n.kind === "case" && newlyBoundEntries.some((e) => e.caseId === n.id) ? [n.feature] : []));
+        const targetRes = resolveTarget(ctx, codegenTargetRequest(config, linkedFeatures, { target: requestedTarget, port: requestedPort }, "`target` in the input"));
+        if (!targetRes.ok) {
+          rollbackSourceEdits(deps, sourceSnapshots);
+          return refuse("write", targetRes.refusal);
+        }
+        proofResults = proveKeys(deps, {
+          selections: selectFoundKeys(newKeys, writtenKeys.found, configuredStack.stack.root).selections,
+          runner: configuredStack.runner,
+          root: ctx.root,
+          repo: repoTop,
+          origin: targetRes.target.origin,
+          env: ctx.env,
+          repeats: 1,
+          knownSecrets,
+          scrub,
+          rowNames: rowNamesByKey(nextFragments.flatMap((f) => f.nodes), ctx.project.version),
+        });
+        const failed = proofResults.filter((r) => !r.passed);
+        if (failed.length > 0) {
+          rollbackSourceEdits(deps, sourceSnapshots);
+          return refuse("write", {
+            code: "proof_failed",
+            proof_results: proofResults,
+            hint: `Nothing was linked, because a test must pass before its link is added. ${failedProofText(failed)}`,
+          });
         }
       }
     } catch (err) {
@@ -2025,13 +2270,11 @@ function runWrite(deps, ctx) {
       const writeRes = deps.fs.writeQa({
         root: ctx.root,
         writes: featureWrites,
+        ...(normalizedExpectHashes !== undefined && { expect_hashes: normalizedExpectHashes }),
       });
       if (!writeRes.ok) {
         rollbackSourceEdits(deps, sourceSnapshots);
-        const code = CODEGEN_REFUSAL_CODES.includes(writeRes.refusal.code)
-          ? writeRes.refusal.code
-          : "write_failed";
-        return refuse("write", { ...writeRes.refusal, code });
+        return refuse("write", mapCodegenWriteRefusal(writeRes.refusal));
       }
     } catch (err) {
       rollbackSourceEdits(deps, sourceSnapshots);
@@ -2052,6 +2295,8 @@ function runWrite(deps, ctx) {
       edited_sources: editedSources,
       written_features: featureWrites.map((w) => w.path).sort(byCodeUnit),
       bound_cases: [...boundCases].sort(byCodeUnit),
+      ...(proofResults.length > 0 && { proof_results: proofResults }),
+      ...(configuredStack?.agentAssisted && agentAssistedFacts(configuredStack.stack)),
     },
   };
 }
@@ -2063,11 +2308,11 @@ function runWrite(deps, ctx) {
  */
 export function codegenMode(deps = CODEGEN_DEFAULT_DEPS) {
   return {
-    usage: "codegen <brief <scope...> [--target <name>] | write --input <file>>",
+    usage: "codegen <brief <scope...> [--target <name>] [--port <n>] | write --input <file>>",
     actions: {
       brief: {
-        usage: "codegen brief <scope...> [--target <name>]",
-        options: { target: "value" },
+        usage: "codegen brief <scope...> [--target <name>] [--port <n>]",
+        options: { target: "value", port: "value" },
         positionals: { min: 0, max: Infinity },
         run: (args, ctx) => runBrief(deps, args, ctx),
       },

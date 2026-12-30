@@ -5,7 +5,7 @@ quickstart is the short version of this walk. Set up first: a compatible agentic
 (Claude Code, Codex, Antigravity, Cursor, or another MCP/CLI host), **Node >= 22**,
 `playwright-cli` **0.1.22 or newer**, and a repository with at least one commit — see the README's
 prerequisites and the
-[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md). The walk
+[support matrix](https://github.com/Kinasr/qa-skills/blob/v0.19.0/docs/support.md). The walk
 supports trackerless, story-only, and test-management workflows; the examples use a synthetic
 library-loans application at `https://staging.example.test`.
 
@@ -13,7 +13,7 @@ library-loans application at `https://staging.example.test`.
 
 Before you start, prepare:
 
-- **Target origins, stack, and automation pattern** for configuring `.qa/project.md` (`schema_version: 10`).
+- **Target origins, stack, and automation pattern** for configuring `.qa/project.md` (`schema_version: 11`).
 - **Intended behaviour and optional task audit inputs** for auditing in `/qa-audit` and settling Features and Rules in `/qa-deep-dive`.
 - **Accounts and access, including saved-login capture and renewal** for setting up `/qa-access`.
 - **Any setup or API-operation details execution needs** for running cases in `/qa-execute`.
@@ -21,8 +21,8 @@ Before you start, prepare:
 ## 1. Set up the project
 
 Run `/qa-skills:qa-init` in your repository. It checks or scaffolds `.qa/project.md`
-(`schema_version: 10`) along with `.qa/features/`, `.qa/audits/`, `.qa/plans/`, `.qa/executions/`,
-`.qa/bugs/`, and `.qa/tracker/`. (Upgrading from `0.16.x` `schema_version: 8`? Follow [docs/cli.md](cli.md#upgrading-qa-from-schema_version-8-to-10); upgrading from `schema_version: 9`? See [docs/cli.md](cli.md#upgrading-qa-from-schema_version-9-to-10).) You confirm the proposed configuration before `qa.mjs init apply` writes `.qa/project.md`.
+(`schema_version: 11`) along with `.qa/features/`, `.qa/audits/`, `.qa/plans/`, `.qa/executions/`,
+`.qa/bugs/`, and `.qa/tracker/`. (Upgrading from `0.16.x` `schema_version: 8`? Follow [docs/cli.md](cli.md#upgrading-qa-from-schema_version-8-to-10); upgrading from `schema_version: 9`? See [docs/cli.md](cli.md#upgrading-qa-from-schema_version-9-to-10). Moving a 9 or 10 project to 11? See [docs/cli.md](cli.md#upgrading-qa-to-schema_version-11).) You confirm the proposed configuration before `qa.mjs init apply` writes `.qa/project.md`.
 
 Because `/qa-*` commands use `disable-model-invocation: true`, `/qa-init` also offers to write or
 upgrade the **Agent pointer** in `AGENTS.md` or `CLAUDE.md` (and an `@AGENTS.md` import in
@@ -84,7 +84,7 @@ before anything opens a login or browser. After editing `.qa/` files, validate t
   configured.
 - **Test management.** Configure your tracker mapping in `.qa/project.md` so `/qa-sync` and
   `/qa-publish` can maintain per-feature `.qa/tracker/<feature>.json` sidecars (`published_digest`).
-  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md#trackers)).
+  There is no generic Xray/Zephyr claim ([Trackers row](https://github.com/Kinasr/qa-skills/blob/v0.19.0/docs/support.md#trackers)).
 
 **YAML quoting.** `.qa/` files use a restricted YAML dialect. Use double-quoted strings where
 quoting is needed, as in the Jira pattern above; a single-quoted string inside a nested flow map is
@@ -102,8 +102,9 @@ for a single-page user/password form it names the user and where the password li
 You are never asked for a credential: name the source key, environment variable, or git-ignored path.
 
 - One Access note (`### acc_<slug>: <title>`) represents one test account or role mapping in
-  `.qa/access.md`. Role resolution follows the 3-tier order: explicit `--role` → `.qa/project.md`
-  role default → unauthenticated / default note.
+  `.qa/access.md`. A Test Case logs in as each Role its `As <Role>,` leads name. For a case that
+  names none, Role resolution is `--role`, then a single Role its text or verified Rules mention,
+  then `--default-role`, `--unauthenticated`, or the one default note.
 - **Password form:** a git-ignored file such as `.qa/.auth/staging.password` or an entry in `.qa/auth`
   / `.env`. `/qa-access` prints the steps to populate it locally without exposing secrets.
 - **Saved login / SSO:** for an app with SSO, MFA, or a multi-page login, capture a saved login
@@ -138,6 +139,33 @@ Then settle normative Rules (`rule_<8>`) into `.qa/features/<slug>/rules.md` wit
 `[settled:rule_<8>]`) or Direct Mode (`qa.mjs feature write`), keeping `.qa/features/` strictly
 normative and checking the whole graph via `qa.mjs graph lint`.
 
+### If you already have automated tests
+
+Start from the tests instead of writing Rules by hand. In `/qa-skills:qa-init`, confirm the `stack`,
+`module_paths` and `annotation_map` settings for your Playwright or Kotlin JUnit 5 tests. On any other
+stack, confirm `stack`, `module_paths` and the project's own `test_runner` command. Then run:
+
+```text
+/qa-skills:qa-adopt first-feature
+```
+
+It reads up to 25 tests that have no Automation key yet and shows one table: each test, the Rule it
+implies, the Test Case, a suggested priority, and anything unclear. A test shows what the product does
+today, not always what it should do, so correct or drop rows before you confirm. After that one
+confirmation it writes the Rules and Test Cases, and adds a key to each test it links and nothing else
+in the test files. Name test files after the Feature to limit what it reads.
+
+On any other stack the agent finds the tests and writes the keys in edits that only add text, and each test
+is run once before it is linked. A passing or failing test is linked.
+
+- Tests you turn down are not remembered, so they appear again next time.
+- On Playwright and Kotlin the tests are not run. On any stack, a linked test still needs a passing result
+  (step 5) before a release plan can skip its Test Case.
+- This hasn't been proven on a real project's suite yet. See
+  [the support page](support.md#adopting-existing-automated-tests).
+
+You can add more cases for the adopted Rules in the next step.
+
 ## 4. Design the Test Cases
 
 ```text
@@ -166,7 +194,8 @@ resolved `HEAD` commit and checks non-`.qa/` clean status):
 Or pass `--plan <release-id>` after building a release plan with `/qa-skills:qa-plan`.
 `qa.mjs execute plan` verifies `targets`, `HEAD`, and `playwright-cli` (when browser mode is
 needed), expands automated and manual items into a temp Run directory, and prints the summary, Run
-dir, and `execute ingest --dir <run-dir>` recovery command. Every supported host executes the same
+dir, and `execute ingest --dir <run-dir>` recovery command. It runs no test. You confirm once, then
+`execute run` runs the linked tests, and the Testers start after that. Every supported host executes the same
 hookless CLI flow with no host-version gating or acknowledgement flags. Cases are run by
 background Testers through the CLI's cooperative `tester` wrapper (`tester do`, `tester request`,
 and `tester report`).
@@ -214,9 +243,9 @@ cookies from a `via` note, or a shared note with both `via` and `header_via`. Th
 ## 6. Review the record before committing it
 
 `/qa-execute` follows universal `noGitCommit`: it never stages or commits anything. `execute ingest`
-writes one immutable Execution record at `.qa/executions/<run-id>.md`, holding target metadata,
-Role names, `Expected`/`Seen`/`Why` prose, evidence lines, scrubbed command traces, and action
-counts. Read and review the record, then commit it yourself when ready.
+writes one immutable Execution record at `.qa/executions/<run-id>.md`, holding target metadata, the
+status of each Test Case and Automation, the Tester's texts (expected, seen, why it was blocked, evidence)
+and how many of its commands worked. Read and review the record, then commit it yourself when ready.
 
 ### After a failed first Execution
 
@@ -234,8 +263,8 @@ Everything a Tester creates in your application stays there: clean up test data 
 behind. If a Run is interrupted:
 
 1. Stop or drain any running Testers.
-2. Run `qa.mjs execute ingest --dir <run-dir>` on the same run dir to record completed/blocked
-   items, close recorded sessions, and sweep temporary auth state.
+2. Run `qa.mjs execute ingest --dir <run-dir>` on the same run dir to record what
+   finished, was blocked or never ran, close recorded sessions, and sweep temporary auth state.
 
 The record is written once (`absent: true`): a second ingest refuses with `execution_exists` rather
 than overwriting it.
@@ -248,8 +277,9 @@ Commit reviewed knowledge (`.qa/`), with login files ignored. From here:
 - `/qa-skills:qa-codegen` writes and binds `@AutomationKey` tests (`automates:`), sampling your
   existing test code and optional `.qa/conventions.md` (`## Test Code`).
 - `/qa-skills:qa-sync` reconciles code `@AutomationKey`s and `.qa/tracker/<feature>.json` sidecars.
-- On an unsupported stack, knowledge, design, audits, plans, and Tester Execution still work: see
-  [On any stack](support.md#on-any-stack).
+- On a stack other than Kotlin JUnit 5 or Playwright, knowledge, design, audits, plans, Tester
+  Execution, and linking tests that already carry keys still work, and so does running, writing and
+  repairing tests through your own command: see [On any stack](support.md#on-any-stack).
 - `/qa-skills:qa-impact` computes deterministic cross-feature impact (`logic_regression`,
   `setup_review`, `assertion_review`) from `--base <ref>`.
 - `/qa-skills:qa-plan` groups task audits, flags 3-rule Graph Collisions, verifies execution
@@ -268,7 +298,7 @@ without editing `.qa/project.md` or `.qa/access.md`, keep two git-ignored files 
 ```
 
 ```text
-# .qa/project.local.md (only `targets` for existing shared slugs)
+# .qa/project.local.md (`targets` for existing shared slugs)
 ---
 targets:
   dev: http://192.168.1.5:3000
@@ -291,19 +321,37 @@ when a linked worktree has no local files while the main checkout does (worktree
 files from the main checkout). `/qa-skills:qa-execute` prints that provenance on the pre-run Card
 before spawning Testers.
 
+When you run several copies of the app at once, such as one branch per port, list their ports in
+`.qa/project.local.md`:
+
+```text
+---
+target_ports:
+  local-ui: 4200-4210
+  local-api: 8090-8100
+---
+```
+
+The lists pair by position: `/qa-skills:qa-execute --port 4201` tests the UI on `4201` with the API on
+`8091`, and the run can't reach the other copies. Without `--port` it uses the Targets' normal ports.
+One note in `.qa/access.local.md` can cover them all with a range in its prefix
+(`url:http://localhost:4200-4210/`). `/qa-skills:qa-execute` asks which checkout the app on that port
+was started from, so that bug drafts can name its branch and commit. You can skip the question. A run on
+another port can't be used as release proof.
+
 Because credentials never bridge across origins, add a matching note in `.qa/access.local.md` when
 the local origin needs login credentials (or pass `--unauthenticated` for Cases without a required
 Role). `.qa/access.local.md` cannot be combined with legacy `.qa/train/access.md` (migrate to
-`.qa/access.md` first), and `.qa/project.local.md` rejects non-`targets` keys, unknown shared slugs,
-or URL credentials.
+`.qa/access.md` first), and `.qa/project.local.md` rejects keys other than `targets`, `target_ports` and
+`source_repos`, unknown shared slugs, or URL credentials.
 
 **Origin-redaction boundary:** committed `.qa/executions/<run-id>.md` records and generated
 `.qa/bugs/` drafts omit local-only `note_key` values, add `local_override: true` only when local
-overrides were active, and replace overridden local origins and hostnames with `<target:SLUG>`
+overrides were active, and replace overridden local origins, declared ports and hostnames with `<target:SLUG>`
 after stripping URL query parameters. Binary screenshots and traces stay in the OS temp directory,
 and freeform codegen/console output is outside the text-redaction boundary.
 
-The [support document](https://github.com/Kinasr/qa-skills/blob/v0.18.0/docs/support.md) documents
+The [support document](https://github.com/Kinasr/qa-skills/blob/v0.19.0/docs/support.md) documents
 the full data-handling statement, storage and lifecycle, and operational limits — including that
 application-data confidentiality is not guaranteed and that non-production targets with test accounts
 are the supported use.

@@ -3,13 +3,33 @@
 // the keys each block may carry, the actions each case edge maps to, and every check code. Pure:
 // no I/O. Technical Plan §1 of docs/designs/v2-wave1-schema-index-impact.md is the source.
 
+import { createHash } from "node:crypto";
 import { normalizeText } from "../markdown.mjs";
 
 /** @type {9} */
 export const MIN_V2_SCHEMA_VERSION = 9;
 
-/** @type {10} */
-export const SCHEMA_VERSION = 10;
+/** @type {11} */
+export const SCHEMA_VERSION = 11;
+
+/**
+ * The lowest `schema_version` that holds each field or feature a project may not have yet. A write
+ * needs the version of what it writes, not the newest one.
+ */
+export const FIELD_MIN_VERSIONS = Object.freeze({
+  priority: /** @type {const} */ (10),
+  automation: /** @type {const} */ (11),
+  repeat_table: /** @type {const} */ (11),
+  row_results: /** @type {const} */ (11),
+});
+
+/** @typedef {keyof typeof FIELD_MIN_VERSIONS} VersionedField */
+
+// The command that moves a schema_version 9 or 10 project to the newest version.
+export const MIGRATE_COMMAND = "node plugin/scripts/qa.mjs init migrate";
+
+/** The one value of a case's `automation:` field: the case stays manual. */
+export const CASE_AUTOMATION_VALUES = Object.freeze(["never"]);
 
 /** @typedef {"P0" | "P1" | "P2" | "P3"} CasePriority */
 
@@ -32,6 +52,24 @@ export const P0_INFLATION_MAX_RATIO = 0.25;
 
 /** @type {number} */
 export const P0_INFLATION_MIN_SUITE = 20;
+
+/** @type {number} */
+export const P0_INFLATION_SCALED_RATIO = 0.05;
+
+/**
+ * Effective maximum P0 Test Case count before `p0_baseline_inflated` warns:
+ * uses `configuredMaxCount` when a positive safe integer is configured in `.qa/project.md`,
+ * otherwise scales proportionally as `max(20, floor(totalCases * 0.05))`.
+ * @param {number} totalCases
+ * @param {number | null} [configuredMaxCount]
+ * @returns {number}
+ */
+export function effectiveP0MaxCount(totalCases, configuredMaxCount = null) {
+  if (typeof configuredMaxCount === "number" && Number.isSafeInteger(configuredMaxCount) && configuredMaxCount >= 1) {
+    return configuredMaxCount;
+  }
+  return Math.max(P0_INFLATION_MAX_COUNT, Math.floor(totalCases * P0_INFLATION_SCALED_RATIO));
+}
 
 /** The files that become graph nodes, relative to `.qa/` with `/` separators. */
 /** @type {readonly string[]} */
@@ -131,11 +169,25 @@ export const SCHEMA_AND_LAYOUT_REFUSAL_CODES = Object.freeze([
 
 /** Refusals a write mode passes through verbatim beside its own codes. */
 /** @type {readonly string[]} */
-export const PASSTHROUGH_WRITE_CODES = Object.freeze([...SCHEMA_AND_LAYOUT_REFUSAL_CODES, "path_traversal", "path_case_collision"]);
+export const PASSTHROUGH_WRITE_CODES = Object.freeze([
+  ...SCHEMA_AND_LAYOUT_REFUSAL_CODES,
+  "path_traversal",
+  "path_case_collision",
+  "concurrent_modification",
+]);
+
+/**
+ * Computes the raw 64-character lowercase hex SHA-256 digest of string or Buffer content.
+ * @param {string | Buffer} content
+ * @returns {string}
+ */
+export function computeContentHash(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
 
 /**
  * One metadata key: a block list of strings or a closed scalar enum. `target` is the node kind its
- * items name, or `null` when the items are not node IDs (`automates`, `priority`).
+ * items name, or `null` when the items are not node IDs (`automates`, `priority`, `automation`).
  * @typedef {{ required: boolean, kind: "list" | "scalar", values?: readonly string[], target: "rule" | null, edge: "dependency" | "verifies" | "requires" | "observed_via" | null }} KeySpec
  */
 
@@ -151,6 +203,7 @@ export const CASE_KEYS = Object.freeze({
   observed_via: { required: false, kind: "list", target: "rule", edge: "observed_via" },
   automates: { required: false, kind: "list", target: null, edge: null },
   priority: { required: false, kind: "scalar", values: CASE_PRIORITY_VALUES, target: null, edge: null },
+  automation: { required: false, kind: "scalar", values: CASE_AUTOMATION_VALUES, target: null, edge: null },
 });
 
 // The v1 Feature and case keys v2 does not use. `review` is absent on purpose: it is an unknown key
@@ -177,7 +230,7 @@ export const EDGE_ACTION = Object.freeze({ verifies: "logic_regression", require
 export const LINT_CODES = Object.freeze({
   metadata_invalid: { severity: "error", layer: "local", hint: "Fix the fenced yaml block: block lists and plain or quoted values only, with no comments." },
   key_missing: { severity: "error", layer: "local", hint: "Add the missing yaml block or key; every case needs at least one `verifies` Rule." },
-  key_unknown: { severity: "error", layer: "local", hint: "Remove the key; v2 Rules take only `depends_on`, and cases `verifies`, `requires`, `observed_via`, `automates` and `priority`." },
+  key_unknown: { severity: "error", layer: "local", hint: "Remove the key; v2 Rules take only `depends_on`, and cases `verifies`, `requires`, `observed_via`, `automates`, `priority` and `automation`." },
   v1_key_present: { severity: "error", layer: "local", hint: "Remove the v1 key; v2 does not use it." },
   id_malformed: { severity: "error", layer: "local", hint: "Start the heading with a minted ID: `rule_` or `tc_` plus 8 characters from the ID alphabet." },
   id_duplicate_in_file: { severity: "error", layer: "local", hint: "Give the second block its own minted ID." },
@@ -186,6 +239,7 @@ export const LINT_CODES = Object.freeze({
   edge_target_malformed: { severity: "error", layer: "local", hint: "Point the edge at a Rule ID (`rule_` plus 8 characters)." },
   block_kind_mismatch: { severity: "error", layer: "local", hint: "Rules go in `features/<feature>/rules.md`, cases in `features/<feature>/<scenario>.md`; `rules.md` (any case) is reserved for Feature Rules." },
   statement_missing: { severity: "error", layer: "local", hint: "Write the Rule's statement as the first paragraph after its yaml block." },
+  statement_multiple: { severity: "error", layer: "local", hint: "Keep the Rule's statement to one paragraph: join the paragraphs, move the rest under `#### Elaboration`, or split it into another Rule." },
   automation_key_pattern_invalid: { severity: "error", layer: "project", hint: "Fix `automation_key_pattern` in project.md: it must be a regex that compiles." },
   automation_key_malformed: { severity: "error", layer: "project", hint: "Use an automation key that matches the project's automation-key pattern." },
   id_duplicate: { severity: "error", layer: "relational", hint: "Give one of the blocks its own minted ID." },
@@ -196,6 +250,16 @@ export const LINT_CODES = Object.freeze({
   case_priority_missing: { severity: "warning", layer: "local", hint: "Classify this Test Case with `priority: P0 | P1 | P2 | P3` via `/qa-design`." },
   case_priority_invalid: { severity: "error", layer: "local", hint: "Set `priority` to one uppercase scalar value: P0, P1, P2, or P3." },
   p0_baseline_inflated: { severity: "warning", layer: "relational", hint: "Keep P0 scarce for release-blocking critical paths; promote secondary paths to P1 via `/qa-design`." },
+  case_automation_invalid: { severity: "error", layer: "local", hint: "`automation` takes one value, `never`; remove the field while the case still waits for a test." },
+  case_automation_conflict: { severity: "error", layer: "local", hint: "A case marked `automation: never` stays manual, so no test can be linked to it. Remove `automation:` or `automates:`." },
+  case_automation_unsupported: { severity: "error", layer: "project", hint: `\`automation: never\` needs schema_version ${FIELD_MIN_VERSIONS.automation}. Run \`${MIGRATE_COMMAND}\` to move the project, or remove the field.` },
+  case_repeat_table_invalid: { severity: "error", layer: "project", hint: "A `**Repeat for.**` section holds one table: a header row of unique, non-empty column names, a `---` row, and at least one row with as many cells as the header." },
+  case_repeat_row_name_invalid: { severity: "error", layer: "project", hint: "The first column names each row: fill it in and keep every name different." },
+  case_repeat_column_unknown: { severity: "error", layer: "project", hint: "Point `<Name>` at a column of the `**Repeat for.**` table, or add that column." },
+  case_repeat_outcome_undefined: { severity: "error", layer: "project", hint: "Give every `Expected` cell an outcome, and define each one once under Expected result as `- <outcome>: <what happens>`." },
+  case_repeat_outcome_duplicate: { severity: "error", layer: "project", hint: "Define each outcome once under Expected result." },
+  case_repeat_outcome_uniform: { severity: "error", layer: "project", hint: "Every row has the same outcome: remove the `Expected` column and state the result under Expected result." },
+  case_repeat_rule_unverified: { severity: "error", layer: "project", hint: "Each Rule in the `Rule` column must be in the case's `verifies`." },
 });
 
 /**

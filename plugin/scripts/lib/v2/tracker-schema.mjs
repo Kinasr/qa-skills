@@ -150,7 +150,7 @@ export function stripAutomatesFromRawBlock(rawBlock) {
  * @returns {string}
  */
 export function computePublishedDigest(rawBlock) {
-  const stripped = stripCaseYamlKeys(rawBlock, ["automates", "priority"]);
+  const stripped = stripCaseYamlKeys(rawBlock, ["automates", "priority", "automation"]);
   return createHash("sha256").update(stripped, "utf8").digest("hex");
 }
 

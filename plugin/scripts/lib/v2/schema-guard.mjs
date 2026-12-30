@@ -1,11 +1,14 @@
 // @ts-check
 // The one v2 reader of `.qa/project.md` and the schema check (ADR-0077). v2 keeps v1's `---` front
-// matter, reads only `schema_version`, `automation_key_pattern` and `automation_key_mint`, and
-// ignores every other key. Pure: the caller reads the file.
+// matter, reads only the settings in the `Project` type below, and ignores every other key. Pure:
+// the caller reads the file.
 import { LINE_BREAK, isMap, parseYaml } from "../dialect.mjs";
 import { automationKeyPattern, compileKeyPattern } from "../keys.mjs";
-import { MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION } from "./schema.mjs";
+import { RUNNER_DESCRIPTORS, commandProblem, timeoutProblem } from "../runners/descriptors.mjs";
+import { FIELD_MIN_VERSIONS, MIGRATE_COMMAND, MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION } from "./schema.mjs";
+import { repeatSection } from "./repeat-table.mjs";
 import { diagnostic, normalizeText } from "./parse.mjs";
+import { overlayTargetPorts } from "./target-instance.mjs";
 
 /** @import { Diagnostic } from "./parse.mjs" */
 
@@ -79,15 +82,23 @@ const FORBIDDEN_LOCAL_PATH_KEYS = new Set(["path", "local_path", "root"]);
 
 /**
  * What v2 reads from `project.md`. `automationKey` is `null` when `automation_key_pattern` is set
- * but does not compile; the `automates` check is then skipped.
+ * but does not compile; the `automates` check is then skipped. `qaDefaultBranch`,
+ * `qaDefaultBranchPattern` and `ticketKeyPattern` are the optional `drift` branch settings (ADR-0087);
+ * the two patterns are kept as written, since one matches a whole branch name and the other part of one.
+ * `targetPorts` comes from `.qa/project.local.md` alone; read it through `target-instance.mjs`.
  * @typedef {{
  *   version: number,
  *   automationKey: RegExp | null,
  *   targets: Record<string, string>,
+ *   targetPorts?: Record<string, number[]>,
  *   invalidTargets: Array<{ key: string, reason: string }>,
  *   sourceRepos: SourceRepoDecl[],
  *   sourceRepoPaths: Record<string, string>,
  *   invalidSourceRepos: InvalidSourceRepo[],
+ *   p0InflationMaxCount?: number | null,
+ *   qaDefaultBranch?: string | null,
+ *   qaDefaultBranchPattern?: string | null,
+ *   ticketKeyPattern?: string | null,
  *   diagnostics: Diagnostic[],
  * }} Project
  */
@@ -99,7 +110,7 @@ const FORBIDDEN_LOCAL_PATH_KEYS = new Set(["path", "local_path", "root"]);
  */
 export function readProject(projectText) {
   if (projectText === null) {
-    return { refusal: { code: "qa_missing", hint: "Run inside a v2 `.qa/` folder, or pass `--root <dir>`; no project.md was found." } };
+    return { refusal: { code: "qa_missing", hint: "No project.md was found, so `.qa/` is not set up here. `/qa-init` sets it up; if you ran this in the wrong folder, pass `--root <dir>`." } };
   }
   const lines = normalizeText(projectText).split("\n");
   const close = lines[0] === "---" ? lines.indexOf("---", 1) : -1;
@@ -124,7 +135,16 @@ export function readProject(projectText) {
     automationKey = null;
     diagnostics.push(diagnostic("automation_key_pattern_invalid", "project.md", 1));
   }
+  const rawMaxCount = data.p0_inflation_max_count;
+  if (rawMaxCount !== undefined && (typeof rawMaxCount !== "number" || !Number.isSafeInteger(rawMaxCount) || rawMaxCount < 1)) {
+    return { refusal: malformed(rawMaxCount, "`p0_inflation_max_count` must be a positive whole number.") };
+  }
+  const branchSettings = readBranchSettings(data);
+  if ("refusal" in branchSettings) return branchSettings;
   const { targets, invalidTargets } = parseTargets(data.targets);
+  if (data.target_ports !== undefined) {
+    invalidTargets.push({ key: "target_ports", reason: "Ports are each engineer's own: declare `target_ports` in the git-ignored `.qa/project.local.md`." });
+  }
   const { sourceRepos, invalidSourceRepos } = parseSourceRepos(data.source_repos);
   return {
     project: {
@@ -135,8 +155,33 @@ export function readProject(projectText) {
       sourceRepos,
       sourceRepoPaths: {},
       invalidSourceRepos,
+      p0InflationMaxCount: rawMaxCount ?? null,
+      ...branchSettings,
       diagnostics,
     },
+  };
+}
+
+/**
+ * Reads the optional `drift` branch settings, refusing an invalid branch name or a pattern that
+ * does not compile.
+ * @param {Record<string, unknown>} data
+ * @returns {{ qaDefaultBranch: string | null, qaDefaultBranchPattern: string | null, ticketKeyPattern: string | null } | { refusal: SchemaRefusal }}
+ */
+function readBranchSettings(data) {
+  const branch = data.qa_default_branch;
+  if (branch !== undefined && !isValidBranchName(branch)) {
+    return { refusal: malformed(branch, "`qa_default_branch` must be a git branch name without a remote prefix, for example `qa_default_branch: main`.") };
+  }
+  for (const [key, example] of [["qa_default_branch_pattern", "release/[0-9]+[.][0-9]+"], ["ticket_key_pattern", "[A-Z]+-[0-9]+"]]) {
+    if (data[key] !== undefined && !compileKeyPattern(data[key])) {
+      return { refusal: malformed(data[key], `\`${key}\` must be a regular expression that compiles, for example \`${key}: "${example}"\`.`) };
+    }
+  }
+  return {
+    qaDefaultBranch: branch ?? null,
+    qaDefaultBranchPattern: /** @type {string | undefined} */ (data.qa_default_branch_pattern) ?? null,
+    ticketKeyPattern: /** @type {string | undefined} */ (data.ticket_key_pattern) ?? null,
   };
 }
 
@@ -220,11 +265,12 @@ function isValidSourceRepoRemote(value) {
 }
 
 /**
- * Validates whether `value` is a safe single-line git branch name for `default_branch`.
+ * Validates whether `value` is a safe single-line git branch name (`default_branch`,
+ * `qa_default_branch` and `drift --source-branch`).
  * @param {unknown} value
  * @returns {value is string}
  */
-function isValidBranchName(value) {
+export function isValidBranchName(value) {
   if (typeof value !== "string" || value.length === 0) return false;
   if (/[\s\u0000-\u001f\u007f]/.test(value)) return false;
   if (value.startsWith("-") || value.startsWith("/") || value.endsWith("/") || value.endsWith(".lock")) return false;
@@ -377,20 +423,54 @@ export function checkAutomationKeys(nodes, project) {
 }
 
 /**
- * Enforces `project.version === SCHEMA_VERSION` for operations that author or mutate
- * `schema_version: 10` fields (such as Test Case `priority`). Never auto-edits `.qa/project.md`.
+ * The case fields and tables that depend on the project's version (layer `project`): below
+ * schema_version 11, `automation: never` is refused and a "Repeat for" table stays plain text;
+ * from 11, each broken table rule is reported.
+ * @param {readonly import("./parse.mjs").GraphNode[]} nodes
  * @param {Project} project
+ * @returns {Diagnostic[]}
+ */
+export function checkCaseFields(nodes, project) {
+  return nodes.flatMap((node) => {
+    if (node.kind !== "case") return [];
+    const automation = node.automation && project.version < FIELD_MIN_VERSIONS.automation
+      ? [diagnostic("case_automation_unsupported", node.path, node.line, [node.id])]
+      : [];
+    const tables = project.version < FIELD_MIN_VERSIONS.repeat_table
+      ? []
+      : (repeatSection(node)?.problems ?? []).map((p) => diagnostic(p.code, node.path, p.line, [node.id, p.detail]));
+    return [...automation, ...tables];
+  });
+}
+
+/** What a refused write of each versioned field calls itself. */
+const VERSIONED_WRITES = Object.freeze({
+  priority: "Test Case `priority` writes",
+  automation: "`automation:` writes",
+  repeat_table: "\"Repeat for\" table checks",
+  row_results: "Row results",
+});
+
+/**
+ * Enforces that the project's version holds `field` before an operation writes it: a write needs
+ * the version of its field, not the newest one. Never auto-edits `.qa/project.md`.
+ * @param {Project} project
+ * @param {import("./schema.mjs").VersionedField} [field]
  * @returns {{ ok: true } | { ok: false, refusal: SchemaRefusal }}
  */
-export function requireWriteSchemaVersion(project) {
-  if (project.version >= SCHEMA_VERSION) return { ok: true };
+export function requireWriteSchemaVersion(project, field = "priority") {
+  const needed = FIELD_MIN_VERSIONS[field];
+  if (project.version >= needed) return { ok: true };
+  const upgrade = needed === SCHEMA_VERSION
+    ? `Run \`${MIGRATE_COMMAND}\` (or \`/qa-init\`) to move the project.`
+    : `Set \`schema_version: ${needed}\` in \`.qa/project.md\` and run \`node plugin/scripts/qa.mjs graph lint\` to upgrade, or move to ${SCHEMA_VERSION} with \`${MIGRATE_COMMAND}\`.`;
   return {
     ok: false,
     refusal: {
       code: "schema_upgrade_required",
       declared: project.version,
-      supported: SCHEMA_VERSION,
-      hint: `This .qa/ uses schema_version ${project.version}; Test Case \`priority\` writes require schema_version ${SCHEMA_VERSION}. Set \`schema_version: ${SCHEMA_VERSION}\` in \`.qa/project.md\` and run \`node plugin/scripts/qa.mjs graph lint\` to upgrade.`,
+      supported: needed,
+      hint: `This .qa/ uses schema_version ${project.version}; ${VERSIONED_WRITES[field]} require schema_version ${needed}. ${upgrade}`,
     },
   };
 }
@@ -421,8 +501,9 @@ function upgradeRequired(declared) {
   const steps = [
     "Rename any existing `.qa/features/<slug>/rules.md` (any case) that is a Test Scenario file, so the next step does not overwrite it.",
     "For each Feature run `mkdir -p .qa/features/<slug>` and `git mv .qa/features/<slug>.md .qa/features/<slug>/rules.md`.",
-    `Set \`schema_version: ${SCHEMA_VERSION}\` in \`.qa/project.md\`.`,
+    `Set \`schema_version: ${FIELD_MIN_VERSIONS.priority}\` in \`.qa/project.md\`.`,
     "Run `node plugin/scripts/qa.mjs graph lint` to verify.",
+    `Optionally run \`${MIGRATE_COMMAND}\` to move on to schema_version ${SCHEMA_VERSION}.`,
     `Commit the cutover before running \`impact\` or \`plan\`, or stay on qa-skills ${LAST_V8_RELEASE}.x with schema_version 8.`,
   ];
   return {
@@ -443,10 +524,22 @@ function malformed(declared, hint) {
 }
 
 /**
- * Parses `.qa/project.local.md` front matter. Accepts only `targets` and/or `source_repos`
- * (at least one key present; no `schema_version` or other keys). Missing keys default to `{}`.
+ * The maps `.qa/project.local.md` may hold, unvalidated.
+ * @typedef {{ targets: Record<string, unknown>, target_ports: Record<string, unknown>, source_repos: Record<string, unknown> }} LocalProject
+ */
+
+/** What each key of `.qa/project.local.md` maps. */
+const LOCAL_PROJECT_KEYS = Object.freeze({
+  targets: "Target slug to HTTP(S) URL",
+  target_ports: "Target slug to a port, a list of ports or a range like `4200-4210`",
+  source_repos: "source repo slug to local checkout path",
+});
+
+/**
+ * Parses `.qa/project.local.md` front matter. Accepts only the keys of `LOCAL_PROJECT_KEYS`
+ * (at least one present; no `schema_version` or other keys). Missing keys default to `{}`.
  * @param {string} text
- * @returns {{ targets: Record<string, unknown>, source_repos: Record<string, unknown> } | { refusal: SchemaRefusal }}
+ * @returns {LocalProject | { refusal: SchemaRefusal }}
  */
 export function parseLocalProject(text) {
   const lines = normalizeText(text).split("\n");
@@ -472,14 +565,14 @@ export function parseLocalProject(text) {
     };
   }
   const keys = Object.keys(data);
-  const forbidden = keys.filter((k) => k !== "targets" && k !== "source_repos");
+  const forbidden = keys.filter((k) => !Object.hasOwn(LOCAL_PROJECT_KEYS, k));
   if (forbidden.length > 0) {
     return {
       refusal: {
         code: "project_local_key_forbidden",
         path: "project.local.md",
         keys: forbidden,
-        hint: `\`.qa/project.local.md\` may declare only \`targets\` and/or \`source_repos\`; disallowed key(s): ${forbidden.join(", ")}.`,
+        hint: `\`.qa/project.local.md\` may declare only \`targets\`, \`target_ports\` and \`source_repos\`; disallowed key(s): ${forbidden.join(", ")}.`,
       },
     };
   }
@@ -488,34 +581,41 @@ export function parseLocalProject(text) {
       refusal: {
         code: "project_local_invalid",
         path: "project.local.md",
-        hint: "`.qa/project.local.md` must define `targets` and/or `source_repos`.",
+        hint: "`.qa/project.local.md` must define `targets`, `target_ports` or `source_repos`.",
       },
     };
   }
-  if (Object.hasOwn(data, "targets") && !isMap(data.targets)) {
-    return {
-      refusal: {
-        code: "project_local_invalid",
-        path: "project.local.md",
-        field: "targets",
-        hint: "`.qa/project.local.md` `targets` must be a map of Target slug to HTTP(S) URL.",
-      },
-    };
+  for (const [field, holds] of Object.entries(LOCAL_PROJECT_KEYS)) {
+    if (Object.hasOwn(data, field) && !isMap(data[field])) {
+      return {
+        refusal: {
+          code: "project_local_invalid",
+          path: "project.local.md",
+          field,
+          hint: `\`.qa/project.local.md\` \`${field}\` must be a map of ${holds}.`,
+        },
+      };
+    }
   }
-  if (Object.hasOwn(data, "source_repos") && !isMap(data.source_repos)) {
-    return {
-      refusal: {
-        code: "project_local_invalid",
-        path: "project.local.md",
-        field: "source_repos",
-        hint: "`.qa/project.local.md` `source_repos` must be a map of source repo slug to local checkout path.",
-      },
-    };
-  }
-  return {
-    targets: Object.hasOwn(data, "targets") ? /** @type {Record<string, unknown>} */ (data.targets) : {},
-    source_repos: Object.hasOwn(data, "source_repos") ? /** @type {Record<string, unknown>} */ (data.source_repos) : {},
-  };
+  /** @param {keyof LocalProject} field */
+  const mapOf = (field) => (Object.hasOwn(data, field) ? /** @type {Record<string, unknown>} */ (data[field]) : {});
+  return { targets: mapOf("targets"), target_ports: mapOf("target_ports"), source_repos: mapOf("source_repos") };
+}
+
+/**
+ * Validates everything `.qa/project.local.md` holds and merges it into the shared project.
+ * @param {Project} sharedProject
+ * @param {LocalProject} local
+ * @returns {{ project: Project, targetSources: Record<string, "shared" | "local">, sourceRepoSources: Record<string, "shared-same-repo" | "local" | "unmapped"> } | { refusal: SchemaRefusal }}
+ */
+export function overlayLocalProject(sharedProject, local) {
+  const targets = overlayTargets(sharedProject, local.targets);
+  if ("refusal" in targets) return targets;
+  const ports = overlayTargetPorts(targets.project, local.target_ports);
+  if ("refusal" in ports) return ports;
+  const repos = overlaySourceRepos(ports.project, local.source_repos);
+  if ("refusal" in repos) return repos;
+  return { project: repos.project, targetSources: targets.sources, sourceRepoSources: repos.sources };
 }
 
 /**
@@ -699,6 +799,10 @@ export function validateAutomationFrontmatter(fmData) {
         hint: "Invalid `test_runner` in `project.md`: expected a map with a non-empty `tool` string and array fields (`launcher`, `args`, `target_env`) where declared (for example `test_runner: {tool: playwright, dir: ., target_env: []}`).",
       };
     }
+    const problem = commandProblem(r) ?? timeoutProblem(r);
+    if (problem !== null) {
+      return { code: "schema_malformed", path: "project.md", field: "test_runner", hint: `Invalid \`test_runner\` in \`project.md\`: ${problem}` };
+    }
   }
   if (fmData.annotation_map !== undefined) {
     const am = fmData.annotation_map;
@@ -712,6 +816,109 @@ export function validateAutomationFrontmatter(fmData) {
         hint: "Invalid `annotation_map` in `project.md`: expected a map whose values are lists of non-empty carrier strings (for example `annotation_map: { automation_key: [tag] }`).",
       };
     }
+  }
+  return null;
+}
+
+/**
+ * One setting `execute` reads from `.qa/project.md`: its dotted name, what it may hold in words, and
+ * the check. `entries` is for a map: the check of one entry, whose own name is then the one refused.
+ * @typedef {{
+ *   name: string,
+ *   allowed: string,
+ *   valid: (value: unknown) => boolean,
+ *   entries?: (key: string, value: unknown, targets: readonly string[]) => boolean,
+ * }} ExecutionSetting
+ */
+
+/** @type {(name: string, least: number) => ExecutionSetting} */
+const wholeNumber = (name, least) => ({
+  name,
+  allowed: `a whole number, ${least} or more`,
+  valid: (value) => typeof value === "number" && Number.isSafeInteger(value) && value >= least,
+});
+
+/** @type {(name: string) => ExecutionSetting} */
+const defaultTarget = (name) => ({ name, allowed: "the name of one of `targets`", valid: isNonEmptyText });
+
+/** @type {(name: string) => ExecutionSetting} */
+const targetModes = (name) => ({
+  name,
+  allowed: "a map from the name of one of `targets` to `browser` or `api`",
+  valid: isPlainMap,
+  entries: (key, value, targets) => (value === "browser" || value === "api") && targets.includes(key),
+});
+
+/** @type {(name: string) => ExecutionSetting} */
+const featureTargets = (name) => ({
+  name,
+  allowed: "a map from a Feature to the name of one of `targets`",
+  valid: isPlainMap,
+  entries: (_key, value) => isNonEmptyText(value),
+});
+
+// A map inside `execute` is outside the yaml dialect, so the two maps are written beside it.
+/** @type {(name: string) => ExecutionSetting} */
+const besideExecute = (name) => ({ name: `execute.${name}`, allowed: `written outside \`execute\`, as \`${name}\``, valid: () => false });
+
+/**
+ * How many Testers a Run has at work at once when `concurrency_cap` is left out.
+ * @type {number}
+ */
+export const DEFAULT_CONCURRENCY_CAP = 1;
+
+/**
+ * The execution settings, in the order they are checked: a map comes before what it holds. A new
+ * setting is one entry here. `stack`, `test_runner` and `annotation_map` are first checked by
+ * `validateAutomationFrontmatter`, and that a named target exists by the target's resolution.
+ * @type {readonly ExecutionSetting[]}
+ */
+const EXECUTION_SETTINGS = Object.freeze([
+  wholeNumber("concurrency_cap", 1),
+  defaultTarget("default_target"),
+  targetModes("target_modes"),
+  targetModes("execute_target_modes"),
+  featureTargets("feature_targets"),
+  featureTargets("execute_feature_targets"),
+  { name: "execute", allowed: "a map of execution settings", valid: isPlainMap },
+  wholeNumber("execute.automation_retries", 0),
+  defaultTarget("execute.default_target"),
+  besideExecute("target_modes"),
+  besideExecute("feature_targets"),
+  { name: "module_paths", allowed: "a list of non-empty paths", valid: (value) => Array.isArray(value) && value.every(isNonEmptyText) },
+  {
+    name: "test_runner.tool",
+    allowed: `one of ${Object.keys(RUNNER_DESCRIPTORS).map((tool) => `\`${tool}\``).join(", ")}`,
+    valid: (value) => typeof value === "string" && Object.hasOwn(RUNNER_DESCRIPTORS, value),
+  },
+]);
+
+/**
+ * The first setting in `.qa/project.md` that `execute` can't use, or `null`. Checked by
+ * `execute plan`, `init apply`, and `writeQaV2` (covering `init migrate`). A setting left out, or
+ * set to `null`, is not a problem: it has its default.
+ * @param {Record<string, unknown>} fmData
+ * @returns {{ code: string, path: string, field: string, hint: string } | null}
+ */
+export function validateExecutionSettings(fmData) {
+  const given = Object.fromEntries(Object.entries(fmData).filter(([, value]) => value !== null));
+  const malformedAutomation = validateAutomationFrontmatter(given);
+  if (malformedAutomation !== null) return malformedAutomation;
+  const targets = isPlainMap(given.targets) ? Object.keys(given.targets) : [];
+  /** @param {string} field @param {string} rule */
+  const refusal = (field, rule) => ({
+    code: "schema_malformed",
+    path: "project.md",
+    field,
+    hint: `Invalid \`${field}\` in \`project.md\`: ${rule}. Correct it or remove it.`,
+  });
+  for (const { name, allowed, valid, entries } of EXECUTION_SETTINGS) {
+    const value = name.split(".").reduce((/** @type {unknown} */ at, key) => (isPlainMap(at) && Object.hasOwn(at, key) ? at[key] : undefined), given);
+    if (value === undefined || value === null) continue;
+    const rule = `\`${name}\` must be ${allowed}`;
+    if (!valid(value)) return refusal(name, rule);
+    const wrong = entries && Object.entries(/** @type {Record<string, unknown>} */ (value)).find(([key, entry]) => entry !== null && !entries(key, entry, targets));
+    if (wrong) return refusal(`${name}.${wrong[0]}`, `${rule} (\`targets\` has: ${targets.join(", ") || "none"})`);
   }
   return null;
 }

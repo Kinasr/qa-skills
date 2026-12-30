@@ -8,8 +8,9 @@
 //
 // `--root` names the `.qa/` folder; by default it is the nearest `.qa/` above the current folder.
 // project.md is read with readProject before any action runs, so a v1 or malformed tree is
-// refused up front. It does not use v1 cli.mjs `runCommand`, which attaches v1 migration status and
-// the v1 schema guard.
+// refused up front. Before that, a `.qa/` write that an earlier command left unfinished is repaired
+// and reported, whatever this command does (ADR-0094). It does not use v1 cli.mjs `runCommand`,
+// which attaches v1 migration status and the v1 schema guard.
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { isUsageError, parseCall, usageError } from "./lib/v2/args.mjs";
@@ -19,8 +20,10 @@ import { MODES } from "./lib/v2/modes.mjs";
 import { normalizeText } from "./lib/v2/parse.mjs";
 import { readProject } from "./lib/v2/schema-guard.mjs";
 import { scrubHint } from "./lib/v2/scrub.mjs";
+import { recoverQaV2 } from "./lib/v2/write-qa.mjs";
 
 /** @import { V2OptionalProjectAction, V2Result } from "./lib/v2/modes.mjs" */
+/** @import { QaRecoveryNotes } from "./lib/v2/write-qa.mjs" */
 
 const cwd = process.cwd();
 
@@ -49,6 +52,10 @@ function readOrNull(path) {
   }
 }
 
+// What the repair of an interrupted `.qa/` write found: printed with any result, a refusal included.
+/** @type {QaRecoveryNotes} */
+let recoveryNotes = {};
+
 /**
  * @param {readonly string[]} argv
  * @returns {Promise<V2Result>}
@@ -69,6 +76,12 @@ async function main(argv) {
     root = call.root === undefined
       ? (findRoot(cwd) ?? (projectPolicy === "optional" ? resolveDefaultQaRoot(cwd) : null))
       : resolve(cwd, call.root);
+    if (root !== null) {
+      // The commands that skip the overlay run inside a Run or a probe: a Tester has no use for leftovers.
+      const recovered = recoverQaV2(root, { listLeftovers: localOverlayPolicy !== "skip" });
+      if (!recovered.ok) return { exit: 1, json: { mode, ...(action && { action }), ok: false, refusals: [recovered.refusal] } };
+      recoveryNotes = recovered.notes;
+    }
     const read = readProject(root === null ? null : readOrNull(join(root, "project.md")));
     if ("refusal" in read && !(projectPolicy === "optional" && read.refusal.code === "qa_missing")) {
       return { exit: 1, json: { mode, ...(action && { action }), ok: false, refusals: [read.refusal] } };
@@ -150,6 +163,8 @@ async function main(argv) {
 }
 
 const { exit, json } = await main(process.argv.slice(2));
+const { mode, action, ...fields } = json;
+const output = { mode, ...(action !== undefined && { action }), ...recoveryNotes, ...fields };
 const indent = process.env.QA_PRETTY === "1" ? 2 : undefined;
-process.stdout.write(`${JSON.stringify(json, null, indent)}\n`);
+process.stdout.write(`${JSON.stringify(output, null, indent)}\n`);
 process.exitCode = exit;

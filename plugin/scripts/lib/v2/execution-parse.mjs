@@ -3,17 +3,25 @@
 // Reuses `dialect.mjs:parseYaml`, `render.mjs:quote`, `markdown.mjs:splitFile`, and
 // `parse.mjs:normalizeText`. Escapes fence/heading injection inside `## Automations` and
 // `## Cases` blocks and validates every field fail-closed. Pure: no I/O.
-import { parseYaml } from "../dialect.mjs";
+import { isMap, parseYaml } from "../dialect.mjs";
 import { splitFile } from "../markdown.mjs";
 import { quote, stripAnsi } from "../render.mjs";
 import { isValidTaskId } from "./audit-schema.mjs";
+import { isCaseDigest } from "./case-digest.mjs";
+import { instanceFrontmatter, readInstanceFrontmatter } from "./execution-instance.mjs";
 import { byCodeUnit } from "./graph.mjs";
 import { normalizeText } from "./parse.mjs";
 import {
   ALL_EXECUTION_FRONTMATTER_KEYS,
+  EXECUTION_AUTOMATION_KEYS,
+  EXECUTION_AUTOMATION_ROW_KEYS,
+  EXECUTION_CASE_KEYS,
+  EXECUTION_CASE_ROW_KEYS,
+  EXECUTION_MOCK_KEYS,
   EXECUTION_SECTIONS,
   REQUIRED_EXECUTION_FRONTMATTER_KEYS,
   isFullCommitSha,
+  isAutomationResultStatus,
   isValidAutomationExecutionStatus,
   isValidCaseExecutionStatus,
   isValidExecutionCaseId,
@@ -21,13 +29,18 @@ import {
   isValidRunId,
 } from "./execution-schema.mjs";
 
+/** @import { ExecutionInstance } from "./execution-instance.mjs" */
 /**
  * @import {
  *   AutomationExecutionStatus,
+ *   AutomationResultStatus,
  *   CaseExecutionStatus,
  *   ExecutionAutomationEntry,
+ *   ExecutionAutomationRow,
  *   ExecutionCaseEntry,
+ *   ExecutionCaseRow,
  *   ExecutionDoc,
+ *   ExecutionMock,
  *   ExecutionMode,
  *   ExecutionRefusal,
  *   ExecutionSection,
@@ -46,19 +59,28 @@ import {
  *   plan_id?: string | null,
  *   task_id?: string | null,
  *   local_override?: boolean,
+ *   instance?: ExecutionInstance | null,
  *   automations?: readonly {
  *     key: string,
  *     status: AutomationExecutionStatus,
  *     finished_at: string,
  *     diagnostics?: readonly string[],
+ *     rows?: readonly { name: string, status: AutomationResultStatus, diagnostics?: readonly string[] }[],
+ *     rows_not_reported?: boolean,
  *   }[],
  *   cases?: readonly {
  *     id: string,
  *     status: CaseExecutionStatus,
  *     finished_at: string,
+ *     case_digest?: string,
+ *     actions?: number,
  *     note_key?: string | null,
+ *     expected?: string | null,
  *     seen?: string | null,
  *     actual?: string | null,
+ *     evidence?: string | null,
+ *     routes?: readonly ExecutionMock[],
+ *     rows?: readonly { name: string, status: CaseExecutionStatus, note_key?: string | null, expected?: string | null, seen?: string | null, actual?: string | null }[],
  *   }[],
  * }} ExecutionDocInput
  */
@@ -196,6 +218,9 @@ export function renderExecution(doc) {
     });
   }
   const localOverride = doc.local_override === true;
+  const instanceFields = instanceFrontmatter(doc.instance);
+  const instance = readInstanceFrontmatter({ ...instanceFields, ...(localOverride && { local_override: true }) });
+  if (!instance.ok) return fail("execution_invalid_frontmatter", instance.hint, { field: instance.field });
 
   /** @type {Record<string, unknown>} */
   const expectedFm = {
@@ -208,6 +233,7 @@ export function renderExecution(doc) {
     ...(planId !== null && { plan_id: planId }),
     ...(taskId !== null && { task_id: taskId }),
     ...(localOverride && { local_override: true }),
+    ...instanceFields,
   };
 
   const fmLines = [
@@ -220,6 +246,8 @@ export function renderExecution(doc) {
     ...(planId !== null ? [scalarYamlLine("plan_id", planId)] : []),
     ...(taskId !== null ? [scalarYamlLine("task_id", taskId)] : []),
     ...(localOverride ? ["local_override: true"] : []),
+    ...Object.entries(instanceFields).flatMap(([key, value]) =>
+      Array.isArray(value) ? listYamlLines(key, value) : [typeof value === "number" ? `${key}: ${value}` : scalarYamlLine(key, value)]),
   ];
   const fmYaml = renderAndVerifyYaml(fmLines, expectedFm, "execution_invalid_frontmatter");
   if ("refusal" in fmYaml) return { ok: false, refusal: fmYaml.refusal };
@@ -294,23 +322,37 @@ function normalizeAndRenderAutomations(entries) {
         diagnostics.push(line);
       }
     }
-    normalized.push({ key, status: raw.status, finished_at: ts.value, diagnostics });
+    const rows = raw.rows === undefined ? undefined : normalizeAutomationRows(raw.rows, `automation \`${key}\``);
+    if (rows && "refusal" in rows) return rows;
+    normalized.push({
+      key,
+      status: raw.status,
+      finished_at: ts.value,
+      diagnostics,
+      ...(rows && { rows: rows.rows }),
+      ...(raw.rows_not_reported === true && !rows && { rows_not_reported: true }),
+    });
   }
 
   normalized.sort((a, b) => byCodeUnit(a.key, b.key));
   /** @type {string[]} */
   const blocks = [];
   for (const item of normalized) {
+    const rows = item.rows?.map(({ name, status, diagnostics }) => ({ name, status, ...(diagnostics.length > 0 && { diagnostics }) }));
     const expected = {
       status: item.status,
       finished_at: item.finished_at,
       diagnostics: item.diagnostics,
+      ...(rows && { rows }),
+      ...(item.rows_not_reported && { rows_not_reported: true }),
     };
     const yamlRes = renderAndVerifyYaml(
       [
         scalarYamlLine("status", item.status),
         scalarYamlLine("finished_at", item.finished_at),
         ...listYamlLines("diagnostics", item.diagnostics),
+        ...mapListYamlLines("rows", rows),
+        ...(item.rows_not_reported ? ["rows_not_reported: true"] : []),
       ],
       expected,
       "execution_invalid_entry",
@@ -362,13 +404,34 @@ function normalizeAndRenderCases(entries) {
     const actual = normalizeNullableSingleLine(raw.actual, "actual", raw.id);
     if ("refusal" in actual) return actual;
 
+    const digest = readCaseDigest(raw.case_digest, raw.id);
+    if ("refusal" in digest) return digest;
+    const actions = readActions(raw.actions, raw.id);
+    if ("refusal" in actions) return actions;
+    const expectedText = normalizeNullableSingleLine(raw.expected, "expected", raw.id);
+    if ("refusal" in expectedText) return expectedText;
+    const evidence = normalizeNullableSingleLine(raw.evidence, "evidence", raw.id);
+    if ("refusal" in evidence) return evidence;
+    const routes = readRoutes(raw.routes, raw.id);
+    if ("refusal" in routes) return routes;
+
+    const rows = raw.rows === undefined ? undefined : normalizeCaseRows(raw.rows, `case \`${raw.id}\``);
+    if (rows && "refusal" in rows) return rows;
+
+    // A field left out stays out: a record never claims what nobody said.
     normalized.push({
       id: raw.id,
       status: raw.status,
       finished_at: ts.value,
+      ...digest,
+      ...actions,
       note_key: noteKey.value,
+      ...(raw.expected !== undefined && { expected: expectedText.value }),
       seen: seen.value,
       actual: actual.value,
+      ...(raw.evidence !== undefined && { evidence: evidence.value }),
+      ...routes,
+      ...(rows && { rows: rows.rows }),
     });
   }
 
@@ -376,22 +439,16 @@ function normalizeAndRenderCases(entries) {
   /** @type {string[]} */
   const blocks = [];
   for (const item of normalized) {
-    const expected = {
-      status: item.status,
-      finished_at: item.finished_at,
-      note_key: item.note_key,
-      seen: item.seen,
-      actual: item.actual,
-    };
+    // A row writes only the text it has.
+    const rows = item.rows?.map((row) => Object.fromEntries(Object.entries(row).filter(([, value]) => value !== null)));
+    const { id: _id, rows: _rows, routes, ...fields } = item;
     const yamlRes = renderAndVerifyYaml(
       [
-        scalarYamlLine("status", item.status),
-        scalarYamlLine("finished_at", item.finished_at),
-        scalarYamlLine("note_key", item.note_key),
-        scalarYamlLine("seen", item.seen),
-        scalarYamlLine("actual", item.actual),
+        ...Object.entries(fields).map(([key, value]) => (typeof value === "number" ? `${key}: ${value}` : scalarYamlLine(key, value))),
+        ...mapListYamlLines("routes", routes),
+        ...mapListYamlLines("rows", rows),
       ],
-      expected,
+      { ...fields, ...(routes && { routes }), ...(rows && { rows }) },
       "execution_invalid_entry",
     );
     if ("refusal" in yamlRes) return yamlRes;
@@ -399,6 +456,102 @@ function normalizeAndRenderCases(entries) {
     blocks.push([`### ${item.id}`, `${fence}yaml`, yamlRes.inner, fence].join("\n"));
   }
   return { blocks };
+}
+
+/**
+ * Checks one entry's row list, for reading and writing alike: a non-empty list of maps with a
+ * unique `name`, a status of the entry's kind and only the keys given.
+ * @param {unknown} raw
+ * @param {string} owner The entry the rows belong to, for the hint.
+ * @param {readonly string[]} keys
+ * @param {(status: unknown) => boolean} isStatus
+ * @returns {{ rows: Array<Record<string, unknown>> } | { refusal: ExecutionRefusal }}
+ */
+function normalizeRows(raw, owner, keys, isStatus) {
+  const no = (/** @type {string} */ what) => ({ refusal: makeRefusal("execution_invalid_entry", `${what} on ${owner}.`) });
+  if (!Array.isArray(raw) || raw.length === 0) return no("`rows` must be a non-empty list");
+  /** @type {Array<Record<string, unknown>>} */
+  const rows = [];
+  /** @type {Set<string>} */
+  const names = new Set();
+  for (const entry of raw) {
+    if (!isMap(entry)) return no("Each of `rows` must be a map");
+    const extra = Object.keys(entry).find((key) => !keys.includes(key));
+    if (extra !== undefined) return no(`Unexpected key \`${extra}\` in a row`);
+    const name = typeof entry.name === "string" ? sanitizeSingleLine(entry.name) : "";
+    if (name === "") return no("Each row needs a non-empty `name`");
+    if (names.has(name)) return no(`Row \`${name}\` is listed twice`);
+    names.add(name);
+    if (!isStatus(entry.status)) return no(`Invalid status on row \`${name}\``);
+    rows.push({ ...entry, name });
+  }
+  return { rows };
+}
+
+/**
+ * @param {unknown} raw
+ * @param {string} owner
+ * @returns {{ rows: ExecutionCaseRow[] } | { refusal: ExecutionRefusal }}
+ */
+function normalizeCaseRows(raw, owner) {
+  const checked = normalizeRows(raw, owner, EXECUTION_CASE_ROW_KEYS, isValidCaseExecutionStatus);
+  if ("refusal" in checked) return checked;
+  /** @type {ExecutionCaseRow[]} */
+  const rows = [];
+  for (const row of checked.rows) {
+    /** @type {Array<string | null>} */
+    const texts = [];
+    for (const field of ["note_key", "expected", "seen", "actual"]) {
+      const value = row[field] ?? null;
+      if (value !== null && typeof value !== "string") {
+        return { refusal: makeRefusal("execution_invalid_entry", `\`${field}\` of row \`${row.name}\` must be a string or \`null\` on ${owner}.`) };
+      }
+      texts.push(value === null ? null : sanitizeSingleLine(value) || null);
+    }
+    const [note_key, expected, seen, actual] = texts;
+    rows.push({ name: /** @type {string} */ (row.name), status: /** @type {CaseExecutionStatus} */ (row.status), note_key, expected, seen, actual });
+  }
+  return { rows };
+}
+
+/**
+ * @param {unknown} raw
+ * @param {string} owner
+ * @returns {{ rows: ExecutionAutomationRow[] } | { refusal: ExecutionRefusal }}
+ */
+function normalizeAutomationRows(raw, owner) {
+  const checked = normalizeRows(raw, owner, EXECUTION_AUTOMATION_ROW_KEYS, isAutomationResultStatus);
+  if ("refusal" in checked) return checked;
+  /** @type {ExecutionAutomationRow[]} */
+  const rows = [];
+  for (const row of checked.rows) {
+    const diagnostics = row.diagnostics ?? [];
+    if (!Array.isArray(diagnostics) || !diagnostics.every((d) => typeof d === "string")) {
+      return { refusal: makeRefusal("execution_invalid_entry", `\`diagnostics\` of a row must be a list of strings on ${owner}.`) };
+    }
+    rows.push({
+      name: /** @type {string} */ (row.name),
+      status: /** @type {AutomationResultStatus} */ (row.status),
+      diagnostics: [...new Set(diagnostics.map(sanitizeSingleLine).filter((line) => line !== ""))],
+    });
+  }
+  return { rows };
+}
+
+/**
+ * One entry's list of maps, such as its `rows`, or nothing when it has no such field.
+ * @param {string} field
+ * @param {ReadonlyArray<Record<string, unknown>> | undefined} maps
+ * @returns {string[]}
+ */
+function mapListYamlLines(field, maps) {
+  if (!maps) return [];
+  if (maps.length === 0) return [`${field}: []`];
+  return [`${field}:`, ...maps.flatMap((map) => Object.entries(map).map(([key, value], i) => {
+    const text = Array.isArray(value) ? `[${value.map((v) => quote(String(v))).join(", ")}]`
+      : typeof value === "string" ? quote(value) : String(value);
+    return `${i === 0 ? "  - " : "    "}${key}: ${text}`;
+  }))];
 }
 
 /**
@@ -524,6 +677,10 @@ function validateFrontmatter(data, keyLines) {
       }),
     };
   }
+  const instance = readInstanceFrontmatter(data);
+  if (!instance.ok) {
+    return { refusal: makeRefusal("execution_invalid_frontmatter", instance.hint, { field: instance.field, line: keyLines[instance.field] ?? 2 }) };
+  }
 
   return {
     frontmatter: {
@@ -536,6 +693,7 @@ function validateFrontmatter(data, keyLines) {
       plan_id: planId,
       ...(taskId !== null && { task_id: taskId }),
       ...(data.local_override === true && { local_override: true }),
+      ...(instance.instance !== null && { instance: instance.instance }),
     },
   };
 }
@@ -664,9 +822,6 @@ function parseBody(lines, bodyStartLine, elements) {
   return { automations, cases };
 }
 
-const AUTOMATION_ENTRY_KEYS = ["status", "finished_at", "diagnostics"];
-const CASE_ENTRY_KEYS = ["status", "finished_at", "note_key", "seen", "actual"];
-
 /**
  * @param {string} headingText
  * @param {Record<string, unknown>} data
@@ -689,7 +844,7 @@ function parseAutomationEntry(headingText, data, keyLines, line, existing) {
     return { refusal: makeRefusal("execution_invalid_entry", `Duplicate automation key \`${key}\` in execution record.`, { key, line }) };
   }
   for (const field of Object.keys(data)) {
-    if (!AUTOMATION_ENTRY_KEYS.includes(field)) {
+    if (!EXECUTION_AUTOMATION_KEYS.includes(field)) {
       return {
         refusal: makeRefusal("execution_invalid_entry", `Unexpected key \`${field}\` on automation \`${key}\`.`, {
           key,
@@ -727,12 +882,26 @@ function parseAutomationEntry(headingText, data, keyLines, line, existing) {
     diagnostics = [...data.diagnostics];
   }
 
+  const rows = data.rows === undefined ? undefined : normalizeAutomationRows(data.rows, `automation \`${key}\``);
+  if (rows && "refusal" in rows) return rows;
+  if (data.rows_not_reported !== undefined && (data.rows_not_reported !== true || rows)) {
+    return {
+      refusal: makeRefusal("execution_invalid_entry", `\`rows_not_reported\` on automation \`${key}\` is \`true\` or absent, and never with \`rows\`.`, {
+        key,
+        field: "rows_not_reported",
+        line: keyLines.rows_not_reported ?? line,
+      }),
+    };
+  }
+
   return {
     entry: {
       key,
       status: data.status,
       finished_at: ts.value,
       diagnostics,
+      ...(rows && { rows: rows.rows }),
+      ...(data.rows_not_reported === true && { rows_not_reported: true }),
     },
   };
 }
@@ -756,7 +925,7 @@ function parseCaseEntry(headingText, data, keyLines, line, existing) {
     return { refusal: makeRefusal("execution_invalid_entry", `Duplicate case ID \`${id}\` in execution record.`, { id, line }) };
   }
   for (const field of Object.keys(data)) {
-    if (!CASE_ENTRY_KEYS.includes(field)) {
+    if (!EXECUTION_CASE_KEYS.includes(field)) {
       return {
         refusal: makeRefusal("execution_invalid_entry", `Unexpected key \`${field}\` on case \`${id}\`.`, {
           id,
@@ -785,17 +954,86 @@ function parseCaseEntry(headingText, data, keyLines, line, existing) {
   if ("refusal" in seen) return seen;
   const actual = validateOptionalNullableString(data.actual, "actual", id, keyLines.actual ?? line);
   if ("refusal" in actual) return actual;
+  const digest = readCaseDigest(data.case_digest, id, keyLines.case_digest ?? line);
+  if ("refusal" in digest) return digest;
+  const actions = readActions(data.actions, id, keyLines.actions ?? line);
+  if ("refusal" in actions) return actions;
+  const expected = validateOptionalNullableString(data.expected, "expected", id, keyLines.expected ?? line);
+  if ("refusal" in expected) return expected;
+  const evidence = validateOptionalNullableString(data.evidence, "evidence", id, keyLines.evidence ?? line);
+  if ("refusal" in evidence) return evidence;
+  const routes = readRoutes(data.routes, id, keyLines.routes ?? line);
+  if ("refusal" in routes) return routes;
+
+  const rows = data.rows === undefined ? undefined : normalizeCaseRows(data.rows, `case \`${id}\``);
+  if (rows && "refusal" in rows) return rows;
 
   return {
     entry: {
       id,
       status: data.status,
       finished_at: ts.value,
+      ...digest,
+      ...actions,
       note_key: noteKey.value,
+      ...(data.expected !== undefined && { expected: expected.value }),
       seen: seen.value,
       actual: actual.value,
+      ...(data.evidence !== undefined && { evidence: evidence.value }),
+      ...routes,
+      ...(rows && { rows: rows.rows }),
     },
   };
+}
+
+/**
+ * The `case_digest` of a case, or nothing in an older record.
+ * @param {unknown} value
+ * @param {string} id
+ * @param {number} [line]
+ * @returns {{ case_digest?: string } | { refusal: ExecutionRefusal }}
+ */
+function readCaseDigest(value, id, line) {
+  if (value === undefined) return {};
+  if (isCaseDigest(value)) return { case_digest: value };
+  return { refusal: makeRefusal("execution_invalid_entry", `\`case_digest\` on case \`${id}\` must be 64 lowercase hex characters.`, { id, field: "case_digest", ...(line !== undefined && { line }) }) };
+}
+
+/**
+ * The `actions` of a case: how many of its Tester's commands worked, or nothing in an older record.
+ * @param {unknown} value
+ * @param {string} id
+ * @param {number} [line]
+ * @returns {{ actions?: number } | { refusal: ExecutionRefusal }}
+ */
+function readActions(value, id, line) {
+  if (value === undefined) return {};
+  if (Number.isSafeInteger(value) && /** @type {number} */ (value) >= 0) return { actions: /** @type {number} */ (value) };
+  return { refusal: makeRefusal("execution_invalid_entry", `\`actions\` on case \`${id}\` must be a whole number, 0 or more.`, { id, field: "actions", ...(line !== undefined && { line }) }) };
+}
+
+/**
+ * The `routes` of a case: the responses its Tester mocked, or nothing in an older record.
+ * @param {unknown} value
+ * @param {string} id
+ * @param {number} [line]
+ * @returns {{ routes?: ExecutionMock[] } | { refusal: ExecutionRefusal }}
+ */
+function readRoutes(value, id, line) {
+  if (value === undefined) return {};
+  /** @type {ExecutionMock[]} */
+  const routes = [];
+  for (const entry of Array.isArray(value) ? value : [null]) {
+    const mock = isMap(entry) ? entry : {};
+    const { status, named } = mock;
+    const pattern = typeof mock.pattern === "string" ? sanitizeSingleLine(mock.pattern) : "";
+    const isStatus = typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599;
+    if (pattern === "" || !isStatus || typeof named !== "boolean" || !Object.keys(mock).every((key) => EXECUTION_MOCK_KEYS.includes(key))) {
+      return { refusal: makeRefusal("execution_invalid_entry", `\`routes\` on case \`${id}\` must be a list, each with a \`pattern\`, a \`status\` from 100 to 599, and \`named\` as \`true\` or \`false\`.`, { id, field: "routes", ...(line !== undefined && { line }) }) };
+    }
+    routes.push({ pattern, status, named });
+  }
+  return { routes };
 }
 
 /**

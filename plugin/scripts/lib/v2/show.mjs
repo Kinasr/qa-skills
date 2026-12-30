@@ -2,13 +2,15 @@
 // Read-only `show` mode engine for `qa.mjs` (Wave 4 PR 1): inspects a single feature or whole
 // working graph (`rules`, `cases`, `uncovered_rules`, `lint_diagnostics`, `summary`) and, when
 // `--html` is set, writes a scrubbed zero-JS ADR-0032 HTML snapshot under `$TMPDIR/qa-skills/`
-// with lean stdout, or `--summary-only` for per-feature breakdown without `rules`/`cases`.
+// with lean stdout, or `--summary-only` for per-feature breakdown without `rules`/`cases`. `--limit`
+// and `--offset` return one page of the Rules and Test Cases.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { aliasSourcePaths, scrubText } from "../credentials.mjs";
 import { resolveCommit, runGit } from "../git.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { byCodeUnit, inbound, outbound } from "./graph.mjs";
+import { parseNonNegativeIntOption, parsePositiveIntOption, usageError } from "./args.mjs";
 import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
 import { capDiagnostics, lintGraph, scopeDiagnosticsToFeature } from "./graph-lint.mjs";
 import { writeHtmlSnapshot } from "./html-snapshot.mjs";
@@ -273,13 +275,53 @@ function summarizeByFeature(feature, graph, rules, cases) {
 }
 
 /**
- * Executes `qa.mjs show [<feature>] [--html] [--summary-only]`.
+ * Reads `--limit` and `--offset`, or `null` when neither is given and everything is returned.
+ * @param {V2Context} ctx
+ * @returns {{ offset: number, limit?: number } | null}
+ */
+function readPage(ctx) {
+  const at = { mode: "show", action: null };
+  const limit = parsePositiveIntOption(ctx.options.limit, { ...at, option: "limit", defaultValue: undefined });
+  const offset = parseNonNegativeIntOption(ctx.options.offset, { ...at, option: "offset", defaultValue: undefined });
+  if (limit === undefined && offset === undefined) return null;
+  for (const flag of ["summary-only", "html"]) {
+    if (ctx.options[flag] === true) throw usageError(`Cannot combine \`--${flag}\` with \`--limit\` or \`--offset\`.`, at);
+  }
+  return { offset: offset ?? 0, ...(limit !== undefined && { limit }) };
+}
+
+/**
+ * One page of the Rules followed by the Test Cases, counted as a single list. `next_offset` is the
+ * `--offset` of the next page, present only when there is one.
+ * @template R, C
+ * @param {readonly R[]} rules
+ * @param {readonly C[]} cases
+ * @param {{ offset: number, limit?: number }} page
+ * @returns {{ total: number, offset: number, limit?: number, has_more: boolean, next_offset?: number, rules: R[], cases: C[] }}
+ */
+function pageOf(rules, cases, { offset, limit }) {
+  const total = rules.length + cases.length;
+  const end = limit === undefined ? total : offset + limit;
+  return {
+    total,
+    offset,
+    ...(limit !== undefined && { limit }),
+    has_more: end < total,
+    ...(end < total && { next_offset: end }),
+    rules: rules.slice(offset, end),
+    cases: cases.slice(Math.max(0, offset - rules.length), Math.max(0, end - rules.length)),
+  };
+}
+
+/**
+ * Executes `qa.mjs show [<feature>] [--html] [--summary-only] [--limit <n>] [--offset <m>]`.
  * @param {ShowDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
  * @returns {V2Result}
  */
 function runShow(deps, args, ctx) {
+  const page = readPage(ctx);
   const feature = args.length > 0 ? args[0].trim() : null;
   if (feature !== null && !isValidFeatureSlug(feature)) {
     return refuse({
@@ -439,8 +481,7 @@ function runShow(deps, args, ctx) {
       ok: true,
       feature,
       summary,
-      rules,
-      cases,
+      ...(page === null ? { rules, cases } : pageOf(rules, cases, page)),
       uncovered_rules: uncoveredRules,
       lint_diagnostics: cappedLint,
       ...(omitted.length > 0 && { lint_diagnostics_omitted: omitted }),
@@ -450,14 +491,14 @@ function runShow(deps, args, ctx) {
 }
 
 /**
- * The `show` mode for `qa.mjs` (`show [<feature>] [--html] [--summary-only]`).
+ * The `show` mode for `qa.mjs` (`show [<feature>] [--html] [--summary-only] [--limit <n>] [--offset <m>]`).
  * @param {ShowDeps} [deps]
  * @returns {V2Mode}
  */
 export function showMode(deps = SHOW_DEFAULT_DEPS) {
   return {
-    usage: "show [<feature>] [--html] [--summary-only]",
-    options: { html: "flag", "summary-only": "flag" },
+    usage: "show [<feature>] [--html] [--summary-only] [--limit <n>] [--offset <m>]",
+    options: { html: "flag", "summary-only": "flag", limit: "value", offset: "value" },
     positionals: { min: 0, max: 1 },
     run: (args, ctx) => runShow(deps, args, ctx),
   };

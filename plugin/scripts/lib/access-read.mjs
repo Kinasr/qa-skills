@@ -6,8 +6,8 @@
 /** @import { KnownSecretInput } from "./credentials.mjs" */
 import { lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import { isHeaderOnly } from "./access-note.mjs";
-import { checkAccessCoherence, validateAccessDocument } from "./access-validate.mjs";
+import { expandMatch, isHeaderOnly } from "./access-note.mjs";
+import { checkAccessCoherence, sharedRangeRefusal, validateAccessDocument } from "./access-validate.mjs";
 import { collectKnownSecrets, fileStanding } from "./credential-source.mjs";
 import { credentialIn, secretsIn, shownKey } from "./credentials.mjs";
 import { parseYaml } from "./dialect.mjs";
@@ -17,7 +17,8 @@ import { keyedHeading, normalizeText, splitFile } from "./markdown.mjs";
 import { isContained } from "./paths.mjs";
 
 /**
- * A parsed Access note entry from `access.md`, `train/access.md`, or `access.local.md`.
+ * A parsed Access note entry from `access.md`, `train/access.md`, or `access.local.md`. A port range
+ * in a local note's `match` is read into one prefix for each port, and `ranged` marks that note.
  * @typedef {{
  *   key: string,
  *   rel: "access.md" | "train/access.md" | "access.local.md",
@@ -30,6 +31,7 @@ import { isContained } from "./paths.mjs";
  *   blockLine: number | null,
  *   blockEnd: number | null,
  *   prose: Array<{ line: number, text: string }>,
+ *   ranged?: boolean,
  * }} AccessEntry
  */
 
@@ -172,6 +174,10 @@ function parseAccessFile(rel, text) {
       for (let l = el.line + 1; l <= end; l++) {
         if (!fenced.has(l)) prose.push({ line: l, text: lines[l - 1] });
       }
+      // Validation refuses a malformed range, and a shared note's: here either stays as written.
+      const ranges = source === "local" ? expandMatch(data.match) : null;
+      const ranged = ranges?.ok === true && ranges.ranged;
+      if (ranged) data = { ...data, match: ranges.match };
       access_notes.push({
         key: h.key,
         rel,
@@ -184,6 +190,7 @@ function parseAccessFile(rel, text) {
         blockLine,
         blockEnd,
         prose,
+        ...(ranged && { ranged }),
       });
     }
   }
@@ -306,7 +313,10 @@ export function readAccessSet(root, { checkStanding = true, validate = false } =
   } catch (err) {
     const code = /** @type {NodeJS.ErrnoException} */ (err)?.code;
     if (code === "ENOENT") {
-      return { shared, local: null, notes: sharedNotes, all: sharedNotes, refusal: null };
+      // Matching reads a shared range as plain text that covers nothing, so say it is wrong instead.
+      const ranged = validate ? shared?.access_notes.find((e) => { const m = expandMatch(e.data.match); return !m.ok || m.ranged; }) : undefined;
+      const refusal = ranged ? normalizeRefusal({ ...sharedRangeRefusal(ranged.key, ranged.line), path: ranged.rel }) : null;
+      return { shared, local: null, notes: refusal ? [] : sharedNotes, all: sharedNotes, refusal };
     }
     const msg = err instanceof Error ? err.message : String(err);
     return {

@@ -11,7 +11,7 @@ import {
   union,
 } from "./graph.mjs";
 import { checkP0Inflation } from "./graph-lint.mjs";
-import { computeCaseEdgesDigest, computeRuleDigest } from "./impact-verdicts.mjs";
+import { impactVerdictStatus } from "./impact-verdicts.mjs";
 import { CASE_ID, RULE_ID } from "./keys.mjs";
 import { compareRules } from "./rule-compare.mjs";
 import { EDGE_ACTION, LINT_CODES } from "./schema.mjs";
@@ -34,6 +34,7 @@ import { sortAndCountPlanCases } from "./plan-schema.mjs";
 /** @import { AuditDoc, AuditImpactItem } from "./audit-parse.mjs" */
 /** @import { FindingPrefix, FindingPriority, ImpactTier } from "./audit-schema.mjs" */
 /** @import { BaselineMode, Disposition, InclusionSource, PlanCaseRow, PlanCounts, RiskTier } from "./plan-schema.mjs" */
+/** @import { Project } from "./schema-guard.mjs" */
 
 /**
  * @param {FindingPriority | null | undefined} priority
@@ -352,6 +353,7 @@ export const UNCOVERED_IMPACT_REASONS = Object.freeze([
  *   baseGraph?: Graph | null,
  *   baseStatus?: BaseGraphStatus | null,
  *   audits: readonly AuditDoc[],
+ *   project?: Project | { p0InflationMaxCount?: number | null } | null,
  *   baselineMode?: BaselineMode,
  *   includeCases?: readonly string[],
  *   includeFeatures?: readonly string[],
@@ -812,6 +814,20 @@ export function classifyPlanCase({ tc, risk_tier, collision, neighborhood, audit
 }
 
 /**
+ * The hint for P0 cases `--baseline automated` left out: automating is suggested only for those
+ * still waiting for a test, while the ones marked `automation: never` are run under `all`.
+ * @param {number} excluded
+ * @param {number} never
+ * @returns {string}
+ */
+function excludedP0Hint(excluded, never) {
+  const pending = excluded - never;
+  if (never === 0) return `${excluded} unautomated P0 Test Case(s) were excluded by \`--baseline automated\`. Automate them or switch to \`--baseline all\`.`;
+  if (pending === 0) return `${never} P0 Test Case(s) marked \`automation: never\` were excluded by \`--baseline automated\`. Switch to \`--baseline all\` to run them by hand.`;
+  return `${excluded} unautomated P0 Test Case(s) were excluded by \`--baseline automated\`, ${never} of them marked \`automation: never\`. Automate the other ${pending}, or switch to \`--baseline all\` to run them all.`;
+}
+
+/**
  * Synthesizes the live release risk matrix, 3-rule Graph/Behavioral Collisions,
  * advisory file overlaps, unscoped feature risks, unaudited rules, and white-box test hints.
  * @param {SynthesizePlanInput} input
@@ -822,6 +838,7 @@ export function synthesizePlan({
   baseGraph = null,
   baseStatus = null,
   audits,
+  project = null,
   baselineMode = "all",
   includeCases = [],
   includeFeatures = [],
@@ -1171,29 +1188,14 @@ export function synthesizePlan({
     const caseNode = lookup(targetGraph, entry.case);
     if (caseNode?.kind !== "case") continue;
 
-    if (
-      effectiveVerdictBaseGraph === null
-      || (verdictBaseCommit !== null && entry.base_commit !== verdictBaseCommit)
-    ) {
-      rejectedDismissalByCase.set(entry.case, { status: "require_base", entry });
-      continue;
-    }
-
-    const caseEdgesMatch = computeCaseEdgesDigest(targetGraph, entry.case) === entry.case_edges_digest;
-    const rulesMatch = entry.trigger_rules.every((tr) => {
-      const baseDigest = computeRuleDigest(effectiveVerdictBaseGraph, tr.rule);
-      const targetDigest = computeRuleDigest(targetGraph, tr.rule);
-      return baseDigest === tr.base_digest && targetDigest === tr.target_digest && tr.base_digest !== tr.target_digest;
+    const status = impactVerdictStatus(entry, {
+      baseGraph: effectiveVerdictBaseGraph,
+      targetGraph,
+      baseCommit: verdictBaseCommit,
+      changedTriggers: headChangedTriggersByCase?.get(entry.case),
     });
-    const recordedTriggers = new Set(entry.trigger_rules.map((tr) => tr.rule));
-    const headChangedTriggers = headChangedTriggersByCase?.get(entry.case);
-    const hasUnrecordedHeadTrigger = headChangedTriggers !== undefined
-      && [...headChangedTriggers].some((trigger) => !recordedTriggers.has(trigger));
-    if (!caseEdgesMatch || !rulesMatch || hasUnrecordedHeadTrigger) {
-      rejectedDismissalByCase.set(entry.case, { status: "stale", entry });
-      continue;
-    }
-    freshDismissalByCase.set(entry.case, entry);
+    if (status === "fresh") freshDismissalByCase.set(entry.case, entry);
+    else rejectedDismissalByCase.set(entry.case, { status, entry });
   }
 
   /** @type {Map<string, { entry: ImpactVerdictEntry, triggerRules: Set<string> }>} */
@@ -1266,6 +1268,8 @@ export function synthesizePlan({
   if (baselineMode !== "none") {
     /** @type {string[]} */
     const excludedUnautomatedP0Ids = [];
+    /** @type {string[]} The excluded ones marked `automation: never`, which no test will cover. */
+    const excludedNeverP0Ids = [];
     for (const node of p0Cases) {
       if (baselineMode === "all") {
         if (node.automates.length === 0) unautomatedBaselineP0++;
@@ -1292,6 +1296,7 @@ export function synthesizePlan({
         } else {
           unautomatedBaselineP0++;
           excludedUnautomatedP0Ids.push(node.id);
+          if (node.automation === "never") excludedNeverP0Ids.push(node.id);
         }
       } else if (baselineMode === "impacted") {
         if (tasksTouchingFeature.has(node.feature)) {
@@ -1314,7 +1319,8 @@ export function synthesizePlan({
         code: "unautomated_baseline_p0_excluded",
         count: excludedUnautomatedP0Ids.length,
         case_ids: excludedUnautomatedP0Ids,
-        hint: `${excludedUnautomatedP0Ids.length} unautomated P0 Test Case(s) were excluded by \`--baseline automated\`. Automate them or switch to \`--baseline all\`.`,
+        ...(excludedNeverP0Ids.length > 0 && { never_case_ids: excludedNeverP0Ids }),
+        hint: excludedP0Hint(excludedUnautomatedP0Ids.length, excludedNeverP0Ids.length),
       });
     }
 
@@ -1327,7 +1333,7 @@ export function synthesizePlan({
       });
     }
 
-    const p0InflationDiagnostics = checkP0Inflation(targetGraph);
+    const p0InflationDiagnostics = checkP0Inflation(targetGraph, project);
     for (const d of p0InflationDiagnostics) {
       warnings.push({
         code: d.code,

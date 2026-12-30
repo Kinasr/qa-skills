@@ -10,20 +10,24 @@ import { join, resolve } from "node:path";
 import { aliasOrigins, aliasSourcePaths, scrubText, stripUrlQueries } from "../credentials.mjs";
 import { withTrimmedSecrets } from "../execution-guard.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
-import { readRunFile } from "../run-dir.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { parseAudit } from "./audit-parse.mjs";
-import { FINDING_ID, isValidTaskId } from "./audit-schema.mjs";
+import { FINDING_ID, GIT_SHA40, isValidTaskId } from "./audit-schema.mjs";
 import { parseBug, renderBug } from "./bug-parse.mjs";
 import { isBugPath } from "./bug-schema.mjs";
+import { runInstance, testedBuild } from "./execution-instance.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
 import { BUG_ID, CASE_ID, drawId } from "./keys.mjs";
 import { localOriginAliases } from "./local-overlay.mjs";
+import { mocksInWords } from "./mocked-routes.mjs";
 import { normalizeText } from "./parse.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
+import { repeatTable } from "./repeat-table.mjs";
+import { resultLines } from "./row-results.mjs";
+import { isFinished, openRun } from "./run-journal.mjs";
 import { PASSTHROUGH_WRITE_CODES } from "./schema.mjs";
 import {
   localSourcePathAliases,
@@ -36,7 +40,9 @@ import { writeQaV2 } from "./write-qa.mjs";
 /** @import { KnownSecretInput, OriginAlias, SourcePathAlias } from "../credentials.mjs" */
 /** @import { AuditDoc, AuditFinding } from "./audit-parse.mjs" */
 /** @import { BugCommitRepo } from "./bug-schema.mjs" */
-/** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc } from "./execution-schema.mjs" */
+/** @import { CaseNode } from "./parse.mjs" */
+/** @import { ExecutionInstance } from "./execution-instance.mjs" */
+/** @import { ExecutionAutomationEntry, ExecutionCaseEntry, ExecutionDoc, ExecutionMock } from "./execution-schema.mjs" */
 /** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
@@ -107,6 +113,8 @@ export const BUG_REFUSAL_CODES = Object.freeze([
  *   defaultActual: string,
  *   defaultObservedFacts: string[],
  *   localOriginAliases?: readonly OriginAlias[],
+ *   testedBuild?: string | null,
+ *   mocks?: string | null,
  * }} BugSourceContext
  */
 
@@ -567,11 +575,93 @@ function resolveAuditSource(deps, qaRoot, project, taskId, findingId) {
 }
 
 /**
+ * One case or Automation result as a run or a record holds it.
+ * @typedef {{ status: string, rows?: Array<{ name: string, status: string, expected?: string | null, seen?: string | null, actual?: string | null }>, rows_not_reported?: boolean }} DraftResult
+ */
+
+/**
+ * What a draft says about the rows of a Case's results, in the names every report uses: the report
+ * lines, what each failed row showed, the failed rows' names, and what did not hold in each.
+ * @param {{ graph: Graph | null, node: CaseNode | null }} graphCase
+ * @param {string} caseId
+ * @param {number} version
+ * @param {{ cases: Array<DraftResult & { id: string }>, automations: Array<DraftResult & { key: string }> }} results
+ * @returns {{ lines: string[], failed: string[], expected: string[] }}
+ */
+function draftRows({ graph, node }, caseId, version, results) {
+  if (!graph || !node) return { lines: [], failed: [], expected: [] };
+  const names = new Set(repeatTable(node, version)?.rows.map((row) => row.name) ?? []);
+  const failing = [...results.cases, ...results.automations]
+    .flatMap((result) => result.rows ?? [])
+    .filter((row) => row.status === "failed" && names.has(row.name));
+  return {
+    lines: [
+      ...resultLines(graph, version, results).filter((line) => line.startsWith(caseId)),
+      ...failing.flatMap((row) => [
+        ...(row.seen ? [`Row "${row.name}" seen: ${row.seen}`] : []),
+        ...(row.actual ? [`Row "${row.name}" actual: ${row.actual}`] : []),
+      ]),
+    ],
+    failed: [...new Set(failing.map((row) => row.name))],
+    expected: failing.flatMap((row) => (row.expected ? [`Row "${row.name}": ${row.expected}`] : [])),
+  };
+}
+
+/**
+ * What a failed manual result says, for a draft: its Seen, Actual and Evidence, each with its name.
+ * @param {{ seen?: string | null, actual?: string | null, evidence?: string | null } | undefined} result
+ * @returns {string[]}
+ */
+const manualFacts = (result) => [
+  ...(result?.seen?.trim() ? [`Seen: ${result.seen.trim()}`] : []),
+  ...(result?.actual?.trim() ? [`Actual: ${result.actual.trim()}`] : []),
+  ...(result?.evidence?.trim() ? [`Evidence: ${result.evidence.trim()}`] : []),
+];
+
+/**
+ * The responses that were mocked when a manual result failed, as a sentence of a draft.
+ * @param {{ routes?: readonly ExecutionMock[] } | undefined} result
+ * @returns {string | null}
+ */
+function mocksOf(result) {
+  const mocks = mocksInWords(result?.routes);
+  return mocks && `The Tester used ${mocks}`;
+}
+
+/**
+ * What was expected, for a draft: what the Tester says did not hold, else that the Case passes.
+ * @param {string} caseId
+ * @param {string | null | undefined} expected
+ * @param {readonly string[]} rows What did not hold in each failed row.
+ * @returns {string}
+ */
+const expectedText = (caseId, expected, rows) =>
+  [...(expected?.trim() ? [expected.trim()] : []), ...rows].join("\n") || `Case \`${caseId}\` passes without error.`;
+
+/**
+ * The rows of a Case in a run, in the table's order: what the Tester recorded, and the rows blocked
+ * at planning, which only the queue item holds.
+ * @param {Record<string, unknown>} item
+ * @param {Record<string, unknown>} recorded
+ * @returns {{ rows?: NonNullable<DraftResult["rows"]> }}
+ */
+function runRows(item, recorded) {
+  if (!Array.isArray(item.rows)) return {};
+  const ran = /** @type {NonNullable<DraftResult["rows"]>} */ (Array.isArray(recorded.rows) ? recorded.rows : []);
+  return {
+    rows: item.rows.flatMap((row) => (row.blocked !== undefined ? [{ name: row.name, status: "blocked" }] : ran.filter((r) => r.name === row.name))),
+  };
+}
+
+/** @param {string} title @param {readonly string[]} rows @returns {string} */
+const namingRows = (title, rows) => (rows.length > 0 ? `${title} for ${rows.map((name) => `"${name}"`).join(", ")}` : title);
+
+/**
  * Safely loads the working graph and returns a case node + its raw markdown block when readable.
  * @param {BugDeps} deps
  * @param {string} qaRoot
  * @param {string} caseId
- * @returns {{ feature: string | null, title: string | null, automates: string[], rawBlock: string }}
+ * @returns {{ feature: string | null, title: string | null, automates: string[], rawBlock: string, graph: Graph | null, node: CaseNode | null }}
  */
 function readCaseFromGraph(deps, qaRoot, caseId) {
   /** @type {Graph | null} */
@@ -582,9 +672,10 @@ function readCaseFromGraph(deps, qaRoot, caseId) {
   } catch {
     graph = null;
   }
-  if (!graph) return { feature: null, title: null, automates: [], rawBlock: "" };
+  const none = { feature: null, title: null, automates: [], rawBlock: "", graph: null, node: null };
+  if (!graph) return none;
   const node = lookup(graph, caseId);
-  if (!node || node.kind !== "case") return { feature: null, title: null, automates: [], rawBlock: "" };
+  if (!node || node.kind !== "case") return none;
 
   let rawBlock = "";
   try {
@@ -598,11 +689,26 @@ function readCaseFromGraph(deps, qaRoot, caseId) {
     title: node.title,
     automates: [...node.automates],
     rawBlock,
+    graph,
+    node: /** @type {CaseNode} */ (node),
   };
 }
 
 /**
- * Resolves `--run <dir> --case <tc_8>` against `<run-dir>/run.json` (manual failure or
+ * What a run on another Target instance adds to its bug drafts: the commits of the engineer's
+ * checkouts, and which build was tested.
+ * @param {ExecutionInstance | null | undefined} instance
+ * @param {unknown} taskId
+ * @returns {Pick<BugSourceContext, "sourceCommits" | "testedBuild">}
+ */
+const instanceSource = (instance, taskId) => ({
+  // `source_commits` of a bug holds SHA-1 commits only; the sentence names any other.
+  sourceCommits: (instance?.checkouts ?? []).filter((c) => GIT_SHA40.test(c.commit)).map((c) => `${c.slug}=${c.commit}`),
+  testedBuild: testedBuild(instance, typeof taskId === "string" ? taskId : null),
+});
+
+/**
+ * Resolves `--run <dir> --case <tc_8>` against the Run in `<run-dir>` (manual failure or
  * automated failure / fix-handoff).
  * @param {BugDeps} deps
  * @param {V2Context} ctx
@@ -617,40 +723,16 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
       refusal: { code: "bug_invalid_payload", case: caseId, hint: `\`--case\` must match \`tc_<8>\`, got \`${caseId}\`.` },
     };
   }
-  const runDir = resolve(ctx.cwd, rawRunDir);
-  if (!deps.fs.exists(runDir)) {
-    return {
-      ok: false,
-      refusal: {
-        code: "bug_invalid_payload",
-        dir: rawRunDir,
-        hint: `Run directory \`${rawRunDir}\` does not exist.`,
-      },
-    };
+  const opened = openRun(resolve(ctx.cwd, rawRunDir));
+  if (!opened.ok) return { ok: false, refusal: { code: "bug_invalid_payload", dir: rawRunDir, hint: opened.hint } };
+  const manifest = opened.run;
+  /** @type {ExecutionInstance | null} */
+  let instance;
+  try {
+    instance = runInstance(manifest);
+  } catch (err) {
+    return { ok: false, refusal: { code: "bug_invalid_payload", dir: rawRunDir, hint: err instanceof Error ? err.message : String(err) } };
   }
-  const runRead = readRunFile(runDir, "run.json", {
-    by: "execute plan",
-    restart: "execute plan",
-    missing: `no run.json in ${runDir}`,
-  });
-  if (
-    runRead.error ||
-    !isPlainObject(runRead.value) ||
-    runRead.value.version !== 2 ||
-    typeof runRead.value.run_id !== "string" ||
-    runRead.value.run_id.trim() === ""
-  ) {
-    return {
-      ok: false,
-      refusal: {
-        code: "bug_invalid_payload",
-        dir: rawRunDir,
-        hint: runRead.error ?? `Invalid \`run.json\` in \`${rawRunDir}\`.`,
-      },
-    };
-  }
-
-  const manifest = runRead.value;
   const runId = String(manifest.run_id).trim();
   const commitSha = typeof manifest.commit_sha === "string" && manifest.commit_sha.trim() !== ""
     ? manifest.commit_sha.trim()
@@ -679,7 +761,7 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
   const matchingAutos = automated.filter(
     (a) => isPlainObject(a) && Array.isArray(a.case_ids) && a.case_ids.includes(caseId),
   );
-  const failedAutos = matchingAutos.filter((a) => a.status === "failed");
+  const failedAutos = matchingAutos.filter(isFinished).filter((a) => a.status === "failed");
 
   if (!manualFailed && failedAutos.length === 0) {
     const inRun = Boolean(manualMatch) || matchingAutos.length > 0;
@@ -706,11 +788,15 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
   const features = [...featureSet].sort(byCodeUnit);
 
   const caseTitle = (manualMatch && typeof manualMatch.title === "string" ? manualMatch.title : null) ?? graphCase.title;
-  const defaultSummary = caseTitle ? `${caseTitle} (${caseId}) failed` : `Case ${caseId} failed in run ${runId}`;
+  const rows = draftRows(graphCase, caseId, ctx.project.version, {
+    cases: manualFailed && manualMatch && manualRecordedCase ? [/** @type {DraftResult & { id: string }} */ ({ ...manualRecordedCase, ...runRows(manualMatch, manualRecordedCase) })] : [],
+    automations: /** @type {Array<DraftResult & { key: string }>} */ (failedAutos),
+  });
+  const defaultSummary = namingRows(caseTitle ? `${caseTitle} (${caseId}) failed` : `Case ${caseId} failed in run ${runId}`, rows.failed);
 
-  const noteKey = manualMatch && typeof manualMatch.note_key === "string" && manualMatch.note_in_shared !== false
-    ? manualMatch.note_key
-    : null;
+  const noteKey = (manualMatch?.logins ?? [])
+    .flatMap((login) => (login.note_key !== null && login.note_in_shared !== false ? [login.note_key] : []))
+    .join(", ");
   const runOriginAliases = Array.isArray(manifest.local_origin_aliases)
     ? /** @type {OriginAlias[]} */ (manifest.local_origin_aliases)
     : manifest.target_source !== undefined
@@ -723,22 +809,11 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
     stepContextParts.push("", graphCase.rawBlock);
   }
 
-  /** @type {string[]} */
-  const actualParts = [];
-  /** @type {string[]} */
-  const facts = [];
+  const actualParts = [...rows.lines];
+  const facts = [...rows.lines];
   if (manualFailed) {
-    if (typeof manualMatch?.summary === "string" && manualMatch.summary.trim() !== "") {
-      actualParts.push(manualMatch.summary.trim());
-    }
-    if (typeof manualRecordedCase?.seen === "string" && manualRecordedCase.seen.trim() !== "") {
-      actualParts.push(`Seen: ${manualRecordedCase.seen.trim()}`);
-      facts.push(`Seen: ${manualRecordedCase.seen.trim()}`);
-    }
-    if (typeof manualRecordedCase?.actual === "string" && manualRecordedCase.actual.trim() !== "") {
-      actualParts.push(`Actual: ${manualRecordedCase.actual.trim()}`);
-      facts.push(`Actual: ${manualRecordedCase.actual.trim()}`);
-    }
+    actualParts.push(...manualFacts(manualRecordedCase));
+    facts.push(...manualFacts(manualRecordedCase));
   }
   for (const aut of failedAutos) {
     const key = typeof aut.key === "string" ? aut.key : "automation";
@@ -764,10 +839,11 @@ function resolveRunSource(deps, ctx, rawRunDir, caseId) {
       features,
       commitSha,
       commitRepo: commitSha ? "qa" : null,
-      sourceCommits: [],
+      ...instanceSource(instance, manifest.task_id),
+      mocks: manualFailed ? mocksOf(manualRecordedCase) : null,
       defaultSummary,
       defaultSteps: stepContextParts.join("\n"),
-      defaultExpected: `Case \`${caseId}\` passes without error.`,
+      defaultExpected: expectedText(caseId, manualFailed ? manualRecordedCase?.expected : null, rows.expected),
       defaultActual: actualParts.length > 0 ? actualParts.join("\n") : `Case \`${caseId}\` failed in run \`${runId}\`.`,
       defaultObservedFacts: facts,
       ...(runOriginAliases !== undefined && { localOriginAliases: runOriginAliases }),
@@ -846,9 +922,13 @@ function resolveExecutionSource(deps, ctx, rawExecPath, caseId) {
   }
 
   const features = graphCase.feature !== null ? [graphCase.feature] : [];
-  const defaultSummary = graphCase.title
+  const rows = draftRows(graphCase, caseId, ctx.project.version, {
+    cases: manualFailed && caseEntry ? [caseEntry] : [],
+    automations: failedAutos,
+  });
+  const defaultSummary = namingRows(graphCase.title
     ? `${graphCase.title} (${caseId}) failed`
-    : `Case ${caseId} failed in execution ${execDoc.run_id}`;
+    : `Case ${caseId} failed in execution ${execDoc.run_id}`, rows.failed);
 
   const stepContextParts = [
     `Execution \`${execDoc.run_id}\` for \`${caseId}\` (target: ${execDoc.target}, mode: ${execDoc.mode}${caseEntry?.note_key ? `, access: ${caseEntry.note_key}` : ""}).`,
@@ -857,19 +937,11 @@ function resolveExecutionSource(deps, ctx, rawExecPath, caseId) {
     stepContextParts.push("", graphCase.rawBlock);
   }
 
-  /** @type {string[]} */
-  const actualParts = [];
-  /** @type {string[]} */
-  const facts = [];
-  if (manualFailed && caseEntry) {
-    if (caseEntry.seen) {
-      actualParts.push(`Seen: ${caseEntry.seen}`);
-      facts.push(`Seen: ${caseEntry.seen}`);
-    }
-    if (caseEntry.actual) {
-      actualParts.push(`Actual: ${caseEntry.actual}`);
-      facts.push(`Actual: ${caseEntry.actual}`);
-    }
+  const actualParts = [...rows.lines];
+  const facts = [...rows.lines];
+  if (manualFailed) {
+    actualParts.push(...manualFacts(caseEntry));
+    facts.push(...manualFacts(caseEntry));
   }
   for (const aut of failedAutos) {
     if (aut.diagnostics.length > 0) {
@@ -891,10 +963,11 @@ function resolveExecutionSource(deps, ctx, rawExecPath, caseId) {
       features,
       commitSha: execDoc.commit_sha,
       commitRepo: execDoc.commit_sha ? "qa" : null,
-      sourceCommits: [],
+      ...instanceSource(execDoc.instance, execDoc.task_id),
+      mocks: manualFailed ? mocksOf(caseEntry) : null,
       defaultSummary,
       defaultSteps: stepContextParts.join("\n"),
-      defaultExpected: `Case \`${caseId}\` passes without error.`,
+      defaultExpected: expectedText(caseId, manualFailed ? caseEntry?.expected : null, rows.expected),
       defaultActual: actualParts.length > 0 ? actualParts.join("\n") : `Case \`${caseId}\` failed in execution \`${execDoc.run_id}\`.`,
       defaultObservedFacts: facts,
     },
@@ -1136,7 +1209,11 @@ function runDraft(deps, ctx) {
       hint: "Bug summary cannot be empty after scrubbing.",
     });
   }
-  const stepsContext = cleanSection(overrides.steps ?? src.defaultSteps);
+  // Said even over the engineer's own steps, since a reader can't otherwise tell which build failed, or
+  // that the application didn't answer itself.
+  const steps = overrides.steps ?? src.defaultSteps;
+  const unsaid = [src.testedBuild, src.mocks].filter((fact) => fact && !steps.includes(fact)).map((fact) => `${fact}.`);
+  const stepsContext = cleanSection([...unsaid, steps].join("\n\n"));
   const expectedText = cleanSection(overrides.expected ?? src.defaultExpected);
   const actualText = cleanSection(overrides.actual ?? src.defaultActual);
   const expectedVsActual = overrides.expectedVsActual !== undefined

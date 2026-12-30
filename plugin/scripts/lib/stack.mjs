@@ -25,6 +25,8 @@
 //   isTest(fn)            whether a parsed function is a test
 //   parameterised(fn)     one source test that runs many times
 //   disabled(node)        a function or class that is skipped
+//   hides(fn)             what else keeps a failure from showing (`Hiding` in lib/code-index.mjs), its
+//                         enclosing classes included; a stack with no such thing leaves it out
 //   sep                   how a class path joins, e.g. "."
 //   ownTrackerKeyScopes   whether a test's own tracker key brings it into scope when no enclosing
 //                         class's key does: in no class, or inside classes no Scenario key covers.
@@ -176,6 +178,16 @@ export { splice } from "./stacks/splice.mjs";
  */
 export const wordsOf = (adapter) => (/** @type {{ words?: StackWords } | null | undefined} */ (adapter))?.words ?? NO_ADAPTER_WORDS;
 
+/**
+ * What an unavailable adapter lacks and how to fix it, as one sentence.
+ * @param {{ message?: string, fix?: string } | null | undefined} note
+ * @returns {string}
+ */
+export function unavailableText(note) {
+  if (!note?.message) return "the parser is not installed.";
+  return `${note.message}${note.fix ? `; ${note.fix}` : ""}.`;
+}
+
 // Every stack's entry, in the order `resolveAdapter` tries them.
 /** @type {readonly StackEntry[]} */
 const ADAPTERS = [KOTLIN_JUNIT5, TS_PLAYWRIGHT];
@@ -210,5 +222,16 @@ export function resolveAdapter(stack, repo, adapters = ADAPTERS) {
   }
   return /** @type {ResolvedStack} */ (byRepo.get(repo));
 }
+
+/**
+ * Whether a project's test stack is agent-assisted (ADR-0089): `project.md` names a stack and its
+ * `module_paths`, and no adapter reads that stack. One an adapter reads but can't load here, such as
+ * a missing parser, is not.
+ * @param {{ stack: object | null, module_paths: readonly string[] }} config
+ * @param {{ adapter: unknown, unavailable?: unknown }} resolved
+ * @returns {boolean}
+ */
+export const isAgentAssisted = (config, resolved) =>
+  config.stack !== null && config.module_paths.length > 0 && !resolved.adapter && !resolved.unavailable;
 
 export { testRunnerMatchesStack } from "./stacks/descriptors.mjs";

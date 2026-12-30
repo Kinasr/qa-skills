@@ -10,7 +10,8 @@ disable-model-invocation: true
 
 Turns resolved task audit findings or direct feature notes into normative `rule_<8>` definitions in
 `.qa/features/<slug>/rules.md`, keeping `.qa/features/` strictly normative and previewing downstream blast
-radius. Only `/qa-deep-dive` settles Rules into `.qa/features/`.
+radius. It is the only skill that changes or retires a Rule; `/qa-adopt` also adds new ones, from
+existing automated tests or manual cases.
 
 ## Invariants
 
@@ -43,7 +44,7 @@ directory (never inside `.qa/` or the repository); quote the path if it may cont
 |---|---|
 | `audit check <task-id> [--summary]` | Validate `.qa/audits/<TASK-ID>.md`, returning findings, verified behaviors, impact entries, open risk counts, pending settlements, and settled Rule checks (`--summary` omits settled/inactive bodies and input digests and caps recent facts/decisions) |
 | `audit deferred [--feature <slug>]` | List active `[deferred]` `Q-xx` questions across `.qa/audits/` |
-| `audit settle <task-id> --input <file>` | Atomically validate and write `.qa/features/<slug>/rules.md` updates, stamp `[settled:rule_<8>[,rule_<8>...]]` on each settled finding or `V-xx`, and optionally dismiss retired `I-xx` entries via `dismiss_impacts` |
+| `audit settle <task-id> --input <file> [--allow-unsettled-rule-edits]` | Atomically validate and write `.qa/features/<slug>/rules.md` updates (fenced to `settlements` Rules unless `--allow-unsettled-rule-edits` is passed), stamp `[settled:rule_<8>[,rule_<8>...]]` on each settled finding or `V-xx`, and optionally dismiss retired `I-xx` entries via `dismiss_impacts` |
 | `feature write --input <file>` | Atomically validate and write `.qa/features/<slug>/rules.md` updates in Direct Mode |
 | `mint rule [--count <n>]` | Mint unique `rule_<8>` IDs for new Rules |
 | `graph search <query...>` | Search existing `.qa/features/` Rules with one 1–2 keyword synonym per call (AND-matched) |
@@ -100,21 +101,31 @@ active `.qa/audits/<TASK-ID>.md` exists:
 2. **Draft Rules and confirm breaking changes.**
    - Mint new IDs with `mint rule [--count <n>]` and verify every `depends_on` target with
      `graph lookup <rule-or-case-id>`.
-   - Before retiring or making a breaking edit to an existing Rule, stage the proposed `.qa/`-relative
-     `rules.md` `writes` into the OS temp JSON file first, preview affected downstream Test Cases
-     in memory with `impact run --base HEAD --proposed "<file>"` (alongside `graph lookup <rule-id>`
-     for quick neighbor checks) when `HEAD` already holds a v9+ `.qa/` tree, and obtain explicit
-     engineer confirmation. Settlement never blocks on downstream `tc_<8>` updates.
-3. **Settle atomically.** Keep or finalize `settlements`, optional `dismiss_impacts` (array of `I-xx` IDs to retire promoted impacts in the same transaction once the engineer confirms), and optional `decisions` notes in that OS temp JSON file alongside `writes` (each `writes` path is `.qa/`-relative `features/<slug>/rules.md` with no `.qa/` prefix; `audit settle` does not take `deletes`), then run `audit settle <TASK-ID> --input "<file>"`. Each settlement names its target with
+   - Before retiring or making a breaking edit to an existing Rule, stage the proposed `upsert_rules`
+     / `retire` patch (or whole-file `writes` when creating a brand-new multi-block `rules.md`) into
+     the OS temp JSON file first, preview affected downstream Test Cases in memory with
+     `impact run --base HEAD --proposed "<file>"` (alongside `graph lookup <rule-id>` for quick
+     neighbor checks) when `HEAD` already holds a v9+ `.qa/` tree, and obtain explicit engineer
+     confirmation. Settlement never blocks on downstream `tc_<8>` updates.
+3. **Settle atomically.** Keep or finalize `settlements`, optional `dismiss_impacts` (array of `I-xx` IDs to retire promoted impacts in the same transaction once the engineer confirms), and optional `decisions` notes in that OS temp JSON file alongside `upsert_rules` and optional `retire` (each `upsert_rules` entry specifies `feature` or `.qa/`-relative `path` `features/<slug>/rules.md`, `id`, and any changed fields among `title`, `depends_on`, `statement`, `elaboration`—omitting unchanged fields so existing blocks stay verbatim, passing `depends_on: []` to clear dependencies or `elaboration: null` to remove elaboration; `retire` lists `rule_<8>` IDs to remove while keeping the `# <Feature>` header). Whole-file `writes` (`features/<slug>/rules.md`, no `.qa/` prefix) remains accepted as an optional fallback for creating brand-new multi-block files, provided it never targets the same path as `upsert_rules` or `retire`; `audit settle` does not take `deletes`. Rule additions, modifications, or removals across `upsert_rules`, `retire`, and `writes` are fenced strictly to Rules referenced in `settlements` unless the engineer explicitly confirms broader edits in chat and `--allow-unsettled-rule-edits` is passed. Run `audit settle <TASK-ID> --input "<file>"` (adding `--allow-unsettled-rule-edits` only after explicit engineer confirmation). Each settlement names its target with
    `id` (a `C/G/W/Q-xx` finding or a `V-xx`) and its Rule(s) with `rule_id` or, to settle one finding
    or behavior into several Rules, a non-empty `rule_ids` list; each entry uses exactly one of each:
 
    ```json
    {
-     "writes": [
+     "upsert_rules": [
        {
-         "path": "features/checkout/rules.md",
-         "content": "# Checkout\n\n### rule_abcd1234 Order total calculation\n\n```yaml\n```\n\nOrders sum item subtotals before tax.\n\n### rule_ef567890 Tax exemption eligibility\n\n```yaml\n```\n\nTax-exempt accounts omit sales tax on checkout.\n"
+         "feature": "checkout",
+         "id": "rule_abcd1234",
+         "title": "Order total calculation",
+         "statement": "Orders sum item subtotals before tax."
+       },
+       {
+         "feature": "checkout",
+         "id": "rule_ef567890",
+         "title": "Tax exemption eligibility",
+         "depends_on": ["rule_abcd1234"],
+         "statement": "Tax-exempt accounts omit sales tax on checkout."
        }
      ],
      "settlements": [
@@ -146,22 +157,26 @@ Use Direct Mode when no `<TASK-ID>` audit exists and the engineer supplies direc
    overriding the warning.
 3. **Draft, confirm breaking edits, and write atomically.** Mint new IDs with
    `mint rule [--count <n>]` and verify `depends_on` targets with `graph lookup <rule-or-case-id>`. Stage
-   proposed `.qa/`-relative `writes` (`features/<slug>/rules.md`, never prefixed with `.qa/`, plus optional `deletes`) to an OS temp JSON file first; before
+   proposed `upsert_rules` / `retire` patches (or whole-file `writes` for brand-new multi-block `features/<slug>/rules.md` files, never prefixed with `.qa/`, plus optional `deletes` for full-file removal) to an OS temp JSON file first; before
    retiring or making a breaking edit to an existing Rule, preview downstream blast radius in memory with
    `impact run --base HEAD --proposed "<file>"` (when `HEAD` has a v9+ `.qa/` tree) and require explicit
    engineer confirmation. Then run `feature write --input "<file>"`:
 
    ```json
    {
-     "writes": [
+     "upsert_rules": [
        {
-         "path": "features/checkout/rules.md",
-         "content": "# Checkout\n\n### rule_abcd1234 Order total calculation\n\n```yaml\n```\n\nOrders sum item subtotals before tax.\n"
+         "feature": "checkout",
+         "id": "rule_abcd1234",
+         "title": "Order total calculation",
+         "statement": "Orders sum item subtotals before tax."
        }
      ],
-     "deletes": ["features/checkout/retired-scenario.md"]
+     "retire": ["rule_01234567"]
    }
    ```
+
+   Whole-file `writes` and `deletes` remain accepted as an optional fallback for brand-new multi-block files or full-file deletion, provided they never target the same path as `upsert_rules` or `retire`.
 4. **Check graph and preview blast radius.** Run `graph lint` informationally and
    `impact run --base HEAD` (noting gracefully if `HEAD` has no v2 or only a pre-v9 `.qa/` tree), then report
    the updated Feature, informational graph diagnostics, downstream Test Cases needing update, and

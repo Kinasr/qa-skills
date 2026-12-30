@@ -18,11 +18,15 @@ Every browser command (`probe do`) and HTTP call (`probe request`) increments th
 1. **Open session:**
 
    ```text
-   node <this skill's directory>/../../scripts/qa.mjs probe open <url> [--role <name>] [--dir <run-dir>]
+   node <this skill's directory>/../../scripts/qa.mjs probe open <url> [--role <name>] [--mode <browser|api>] [--dir <run-dir>]
    ```
 
+   Choose the mode by what the probe must observe:
+   - **`browser`** (default): anything rendered, clicked, or logged in the console. Needs `playwright-cli`.
+   - **`api`**: endpoints whose status, headers, and body settle every question. Only `probe request` is available, sent over plain HTTP without `playwright-cli`. Requests carry no credential unless `--role` names a Role whose Access note has `header_via`; a Role with only a saved login state or password needs `browser`.
+
    Save the returned `dir` and pass `--dir "<dir>"` to all subsequent calls.
-2. **Drive read-only browser actions:**
+2. **Drive read-only browser actions (browser mode only):**
 
    ```text
    node <this skill's directory>/../../scripts/qa.mjs probe do <command> [<arg>...] --dir <run-dir>
@@ -47,7 +51,8 @@ Every browser command (`probe do`) and HTTP call (`probe request`) increments th
 
 ## 3. Handling Blocked Mutating Requests and Secret Scrubbing
 
-- `probe open` installs an all-origin route blocker that aborts any non-`GET`/`HEAD`/`OPTIONS` request at the browser network layer. Background `POST`/`PUT`/`PATCH`/`DELETE` requests (analytics beacons, telemetry, or form submits triggered by a click) will appear as aborted/failed requests in console or network output. Recognize those as expected read-only enforcement rather than reporting them as application defects.
+- In browser mode, `probe open` installs an all-origin route blocker that aborts any non-`GET`/`HEAD`/`OPTIONS` request at the browser network layer. Background `POST`/`PUT`/`PATCH`/`DELETE` requests (analytics beacons, telemetry, or form submits triggered by a click) will appear as aborted/failed requests in console or network output. Recognize those as expected read-only enforcement rather than reporting them as application defects.
+- Each `probe do` lists what the block stopped since the command before it. An empty page, an error message or an endless spinner may come from the block: name the blocked requests that could explain it and record the behavior as unverified, not as a defect.
 - `qa.mjs probe` scrubs loaded secrets and auth headers with `<redacted>` and strips query secrets where configured. Never echo raw tokens or paste sensitive headers into findings or `## Observed Facts`.
 
 ## 4. Cross-Checking `.qa/` and Formatting `## Observed Facts`

@@ -8,11 +8,11 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, resolve, win32 } from "node:path";
-import { scanTextForSecrets } from "../access-validate.mjs";
 import { scrubText } from "../credentials.mjs";
 import { withTrimmedSecrets } from "../execution-guard.mjs";
-import { loadKnownSecrets } from "../header-credential.mjs";
+import { loadAllKnownSecrets } from "../header-credential.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
+import { credentialLines, PLACEHOLDER_HINT } from "../secret-scan.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { loadActiveAuditDoc } from "./audit.mjs";
 import { isValidTaskId } from "./audit-schema.mjs";
@@ -20,6 +20,7 @@ import { parseBug, renderBug } from "./bug-parse.mjs";
 import { isBugPath, isValidBugId } from "./bug-schema.mjs";
 import { isPlainObject, readProjectRawText } from "./codegen.mjs";
 import { readConventionsTopics } from "./conventions.mjs";
+import { testedBuild } from "./execution-instance.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { AUTOMATION_EXECUTION_STATUSES, CASE_EXECUTION_STATUSES, isValidRunId } from "./execution-schema.mjs";
 import { byCodeUnit, lookup, outbound } from "./graph.mjs";
@@ -29,7 +30,8 @@ import { normalizeText } from "./parse.mjs";
 import { parseArchivedPlanSummary, parsePlan } from "./plan-parse.mjs";
 import { isValidReleaseId } from "./plan-schema.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
-import { PASSTHROUGH_WRITE_CODES, fileKind, toPosix } from "./schema.mjs";
+import { resultLines } from "./row-results.mjs";
+import { FIELD_MIN_VERSIONS, PASSTHROUGH_WRITE_CODES, fileKind, toPosix } from "./schema.mjs";
 import {
   buildAuditCommentBatch,
   buildExecutionSummaryBatch,
@@ -53,6 +55,7 @@ import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { KnownSecretsBundle } from "../header-credential.mjs" */
 /** @import { AuditDoc, AuditFinding } from "./audit-parse.mjs" */
 /** @import { BugDoc } from "./bug-schema.mjs" */
 /** @import { ExecutionDoc } from "./execution-schema.mjs" */
@@ -92,6 +95,7 @@ export const PUBLISH_REFUSAL_CODES = Object.freeze([
   "digest_mismatch",
   "bug_published_immutable",
   "secret_detected",
+  "secrets_unavailable",
   "write_failed",
 ]);
 
@@ -116,7 +120,7 @@ export const PUBLISH_REFUSAL_CODES = Object.freeze([
 /**
  * Secret loading and text scrubbing dependencies for `publishMode`.
  * @typedef {{
- *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
+ *   loadAllKnownSecrets: typeof loadAllKnownSecrets,
  *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
  * }} PublishScrubDeps
  */
@@ -181,7 +185,7 @@ export const PUBLISH_DEFAULT_DEPS = {
   },
   loadWorkingGraph,
   scrub: {
-    loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
+    loadAllKnownSecrets,
     scrubText,
   },
   now: () => new Date().toISOString(),
@@ -287,13 +291,14 @@ export function loadTrackerSidecars(fs, qaRoot, featureScope, invalidCode) {
     try {
       rawText = fs.readFile(join(trackerDir, fileName), "utf8");
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      // The system's own message can name an absolute path, so only its code is shown.
+      const reason = err instanceof Error && "code" in err ? ` (${String(err.code)})` : "";
       return {
         ok: false,
         refusal: {
           code: invalidCode,
           path: relPath,
-          hint: `Cannot read tracker sidecar \`.qa/${relPath}\`: ${msg}`,
+          hint: `Cannot read tracker sidecar \`.qa/${relPath}\`${reason}.`,
         },
       };
     }
@@ -1286,6 +1291,7 @@ function loadAndBuildPlanSummary(deps, ctx, releaseId, rawPlanCasesPath, enforce
  * @param {PublishDeps} deps
  * @param {string} qaRoot
  * @param {string} runId
+ * @param {number} version
  * @returns {{
  *   ok: true,
  *   doc: ExecutionDoc,
@@ -1300,11 +1306,13 @@ function loadAndBuildPlanSummary(deps, ctx, releaseId, rawPlanCasesPath, enforce
  *     task_id: string | null,
  *     cases: ExecutionCaseCounts,
  *     automations: ExecutionAutomationCounts,
+ *     results?: string[],
+ *     tested_build?: string,
  *   },
  *   batch: BuiltSummaryCommentBatch,
  * } | { ok: false, refusal: PublishRefusal }}
  */
-function loadAndBuildExecutionSummary(deps, qaRoot, runId) {
+function loadAndBuildExecutionSummary(deps, qaRoot, runId, version) {
   const relPath = `executions/${runId}.md`;
   const absPath = join(qaRoot, "executions", `${runId}.md`);
   if (!deps.fs.exists(absPath)) {
@@ -1357,11 +1365,21 @@ function loadAndBuildExecutionSummary(deps, qaRoot, runId) {
     if (CASE_EXECUTION_STATUSES.includes(c.status)) caseCounts[c.status]++;
   }
   /** @type {ExecutionAutomationCounts} */
-  const autoCounts = { total: doc.automations.length, passed: 0, failed: 0, skipped: 0, flaky: 0, blocked: 0 };
+  const autoCounts = { total: doc.automations.length, passed: 0, failed: 0, skipped: 0, flaky: 0, blocked: 0, incomplete: 0 };
   for (const a of doc.automations) {
     if (AUTOMATION_EXECUTION_STATUSES.includes(a.status)) autoCounts[a.status]++;
   }
 
+  // Rows and their Rules are told only on a project that repeats cases, from its Cases.
+  /** @type {string[]} */
+  let results = [];
+  if (version >= FIELD_MIN_VERSIONS.row_results) {
+    const working = deps.loadWorkingGraph(qaRoot, deps.fs);
+    if ("refusal" in working) return { ok: false, refusal: working.refusal };
+    results = resultLines(working.graph, version, doc);
+  }
+
+  const tested = testedBuild(doc.instance, doc.task_id);
   const execSummary = {
     run_id: doc.run_id,
     target: doc.target,
@@ -1373,6 +1391,8 @@ function loadAndBuildExecutionSummary(deps, qaRoot, runId) {
     task_id: doc.task_id ?? null,
     cases: caseCounts,
     automations: autoCounts,
+    ...(results.length > 0 && { results }),
+    ...(tested !== null && { tested_build: tested }),
   };
   const batch = buildExecutionSummaryBatch({ run_id: runId, exec_summary: execSummary });
   return { ok: true, doc, execSummary, batch };
@@ -1478,7 +1498,7 @@ function runExecutionBrief(deps, ctx, trackerConfig, rawRunId) {
     });
   }
 
-  const execRes = loadAndBuildExecutionSummary(deps, ctx.root, runId);
+  const execRes = loadAndBuildExecutionSummary(deps, ctx.root, runId, ctx.project.version);
   if (!execRes.ok) return refuse("brief", execRes.refusal);
 
   const ledgerRes = loadPublishedLedger(deps, ctx.root, "execution", runId);
@@ -1782,29 +1802,27 @@ function runBrief(deps, args, ctx) {
  * @param {unknown} value
  * @param {number} actionIndex
  * @param {string} fieldPath
- * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {KnownSecretsBundle} secrets
  * @returns {PublishRefusal | null}
  */
-function scanOutboundValueForSecrets(value, actionIndex, fieldPath, knownSecrets) {
+function scanOutboundValueForSecrets(value, actionIndex, fieldPath, secrets) {
   if (typeof value === "string") {
-    const hit = scanTextForSecrets("", value, knownSecrets);
-    if (hit !== null) {
+    const [hit] = credentialLines(value, secrets.entries, secrets.headerNames);
+    if (hit !== undefined) {
       return {
         code: "secret_detected",
         action_index: actionIndex,
         field: fieldPath,
+        line: hit.line,
         detector: hit.detector,
-        hint:
-          hit.detector === "url_query"
-            ? `Outbound payload at \`${fieldPath}\` contains a URL with credential query/fragment parameters; remove them before publishing.`
-            : `Outbound payload at \`${fieldPath}\` appears to contain a credential or secret; remove it before publishing.`,
+        hint: `Line ${hit.line} of \`${fieldPath}\` holds a credential${hit.detector === "url_query" ? " in a URL" : ""}. ${PLACEHOLDER_HINT}`,
       };
     }
     return null;
   }
   if (Array.isArray(value)) {
     for (let k = 0; k < value.length; k++) {
-      const hit = scanOutboundValueForSecrets(value[k], actionIndex, `${fieldPath}[${k}]`, knownSecrets);
+      const hit = scanOutboundValueForSecrets(value[k], actionIndex, `${fieldPath}[${k}]`, secrets);
       if (hit !== null) return hit;
     }
   }
@@ -1814,7 +1832,7 @@ function scanOutboundValueForSecrets(value, actionIndex, fieldPath, knownSecrets
 /**
  * Scans all outbound fields across validated `publish validate` actions for known or floor secrets.
  * @param {readonly ValidatedPublishAction[]} actions
- * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {KnownSecretsBundle} knownSecrets
  * @returns {PublishRefusal | null}
  */
 function scanValidatedActionsForSecrets(actions, knownSecrets) {
@@ -1979,16 +1997,20 @@ function runValidate(deps, ctx) {
     }
   }
 
-  /** @type {KnownSecretInput[]} */
-  let knownSecrets = [];
-  try {
-    const loaded = deps.scrub.loadKnownSecrets(ctx.root);
-    knownSecrets = withTrimmedSecrets(Array.isArray(loaded?.entries) ? loaded.entries : []);
-  } catch {
-    knownSecrets = [];
+  const loaded = deps.scrub.loadAllKnownSecrets(ctx.root);
+  if (!loaded.ok) {
+    const { hint, ...facts } = loaded.problem;
+    return refuse("validate", {
+      code: "secrets_unavailable",
+      ...facts,
+      hint: `${hint} Without the project's credentials, this text can't be checked for them. Set it up with \`/qa-access\`, then validate again.`,
+    });
   }
 
-  const secretRefusal = scanValidatedActionsForSecrets(validated.actions, knownSecrets);
+  const secretRefusal = scanValidatedActionsForSecrets(validated.actions, {
+    entries: withTrimmedSecrets(loaded.secrets.entries),
+    headerNames: loaded.secrets.headerNames,
+  });
   if (secretRefusal !== null) return refuse("validate", secretRefusal);
 
   const actionsSummary = validated.actions.map((a, index) => ({
@@ -2819,7 +2841,7 @@ function runApply(deps, ctx) {
           });
         }
 
-        const execRes = loadAndBuildExecutionSummary(deps, ctx.root, runId);
+        const execRes = loadAndBuildExecutionSummary(deps, ctx.root, runId, ctx.project.version);
         if (!execRes.ok) return refuse("apply", execRes.refusal);
 
         if (execRes.batch.content_digest !== expectedDigest) {

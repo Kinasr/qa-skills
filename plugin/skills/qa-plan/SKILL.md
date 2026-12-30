@@ -64,14 +64,22 @@ failed and how to proceed without citing internal refusal codes, and stop.
 2. **Collect task IDs and verify active audits.** Gather task IDs from the request or by checking
    active files directly in `.qa/audits/` (excluding `.qa/audits/archive/`). Flag any task ID that
    lacks an active audit file—or any task already archived under an earlier release, which requires
-   a reopened revision suffix via `/qa-audit`—before running `plan create` or `plan update`.
-3. **Create or update the open manifest.** Confirm the release ID, optional `.qa/` base git ref
+   a reopened revision suffix via `/qa-audit`—and wait for the engineer's decision before running
+   `plan create` or `plan update`.
+3. **Create or update the open manifest.** Either command takes an optional `.qa/` base git ref
    (`--base <ref>`, scoped strictly to `.qa/features/` Rule diffs in the `.qa/` repository),
    baseline mode (`--baseline all | automated | impacted | none`; new plans default to `all`, while
-   updating a legacy open plan without `--baseline` persists `none` to preserve its scope), optional
-   explicit case or feature inclusions, and any single-line release notes (written to an OS temp or
-   scratch JSON file and passed with `--input <file>`). Run `plan create` or `plan update`, and
-   report the active baseline mode and any concurrent-plan overlap notices returned.
+   updating a legacy open plan without `--baseline` persists `none` to preserve its scope), explicit
+   case or feature inclusions, and single-line release notes (written to an OS temp or scratch JSON
+   file and passed with `--input <file>`).
+   - **New plan:** once steps 1 and 2 are clear and the request gives a release ID, run
+     `plan create` without confirming the values, since the plan is a draft: pass the step 2 task
+     IDs and what the request gives, and leave the rest at the CLI defaults. A missing release ID
+     is the one value to ask for. Then report the release ID, tasks, base ref (or none),
+     baseline mode, and any concurrent-plan overlap notices returned, and that
+     `plan update <release-id>` changes the tasks, base ref, baseline mode, inclusions, or notes.
+   - **Existing open plan:** confirm the changes with the engineer, run `plan update`, and report
+     the active baseline mode and any concurrent-plan overlap notices returned.
 4. **Fetch the summary first, then targeted slices or HTML view.** Run
    `plan cases <release-id> --summary-only` (passing `--base <ref>` for `.qa/features/` graph diffs,
    repeatable `--source <slug>=<path>` for runtime SUT checkout or worktree overrides, repeatable
@@ -88,7 +96,8 @@ failed and how to proceed without citing internal refusal codes, and stop.
    `--source`, and external PR diffs that cannot be verified for drift locally without a checkout),
    white-box test hints (each carrying its `finding_priority`, `P0`–`P3` or `null`), and any
    plain-language warnings (such as decoupled source repositories left unchecked without
-   `--source-base`, unautomated baseline `P0` cases skipped under `automated` mode, unclassified
+   `--source-base`, unautomated baseline `P0` cases skipped under `automated` mode (suggest
+   automating only those not marked `automation: never`, which are run by hand), unclassified
    Test Cases left unassessed under an active baseline, `P0` baseline inflation above suite
    thresholds, open audit regressions escalating cases to manual review along with the escalating
    task ID, unmodeled or uncovered audit impact pointers noted without blocking close, legacy open

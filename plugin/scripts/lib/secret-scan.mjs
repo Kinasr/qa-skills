@@ -1,8 +1,19 @@
 // @ts-check
-// The credential scan shared by code gen and code fix (ADR-0057, Enforced):
-// nothing the CLI commits or pushes may add a credential, so both callers scan the same added
-// lines with the same check against the 7-pattern floor and optional known secrets.
-import { credentialIn } from "./credentials.mjs";
+// The credential scans over added text (ADR-0057, Enforced): nothing the CLI commits, pushes or lets
+// out may add a credential. Code gen and code fix scan the lines of test code they add
+// (`addedCredential`). Rules, Test Cases and tracker text get the fuller `credentialLines` check, which
+// knows auth headers and URL queries and passes placeholders such as `Authorization: Bearer <token>`.
+import { URL_QUERY_CREDENTIAL } from "./access-validate.mjs";
+import {
+  credentialIn,
+  expandSecretVariants,
+  headerValuesInJson,
+  isSensitiveHeader,
+  namesSecretHeader,
+  replacePlaceholders,
+  tokenIn,
+  withoutUrlPlaceholders,
+} from "./credentials.mjs";
 
 /** @import { KnownSecretInput } from "./credentials.mjs" */
 
@@ -81,6 +92,161 @@ export function addedCredential(edits, knownSecrets = []) {
       const text = lines[line - 1] ?? "";
       if (credentialIn(text, knownSecrets)) return { path: edit.path, at_line: line };
     }
+  }
+  return null;
+}
+
+/** The placeholder every refusal suggests. */
+export const PLACEHOLDER_HINT = "Write a placeholder such as `<token>` instead, and revoke the credential if it is real.";
+
+const SCHEME = /^(?:basic|bearer|digest|token|jwt|negotiate|ntlm|oauth|hawk|api-?key|key|hmac|aws4-hmac-sha256)$/i;
+// What stands after `Authorization:` in a sentence rather than in a request.
+const ORDINARY_WORD = /^(?:auth\w*|tokens?|credentials?|required|optional|missing|expired|invalid|present|undefined|placeholder|redacted|removed|omitted|rejected|accepted|oauth2?(?:\.\d)?|sha\d+|base64|utf-?8|rfc-?\d+|http\d*|tls\S*)$/i;
+// A knowledge ID, a tracker key or a date.
+const REFERENCE = /^(?:[a-z]{2,5}_[a-z0-9]{8}|[A-Z][A-Z0-9]+-\d+|\d{4}-\d{2}-\d{2}\S*)$/;
+const HARMLESS_COOKIE = /^(?:true|false|null|none|yes|no|\d|deleted|empty)?$/i;
+const HEADER_NAME = /(?<![\w-])([A-Za-z][\w-]{2,60})[`*"'\\]{0,4}[ \t]*[:|=]/g;
+const MAX_HEADER_TEXT = 4096;
+
+/**
+ * Whether one word looks made by a machine: long enough, with a digit, and no reference, number or path.
+ * @param {string} raw
+ * @returns {boolean}
+ */
+function looksGenerated(raw) {
+  const word = raw.replace(/[.:!?*_]+$/, "");
+  if (word.length < 6 || ORDINARY_WORD.test(word) || REFERENCE.test(word) || word.includes("://") || /^\.{0,2}\/[a-z]/.test(word)) return false;
+  if (/^[\d.,:%-]+$/.test(word)) return word.replace(/\D/g, "").length >= 16;
+  return /\d/.test(word) || /^[A-Za-z]{24,}$/.test(word);
+}
+
+/**
+ * Whether a word that stands alone as a header's value is a secret: generated, or long and no ordinary word.
+ * @param {string} word
+ * @returns {boolean}
+ */
+const looksLikeSecret = (word) => looksGenerated(word) || (word.length >= 7 && !ORDINARY_WORD.test(word));
+
+/**
+ * Whether the text after a sensitive header's name is a credential, not a placeholder or a sentence
+ * such as `Authorization: only admins can delete`.
+ * @param {string} name
+ * @param {string} value
+ * @returns {boolean}
+ */
+function isHeaderCredential(name, value) {
+  const text = replacePlaceholders(value.slice(0, MAX_HEADER_TEXT), "\0").replace(/^[\s`*"'\\]+/, "");
+  if (/^(?:set-)?cookie$/i.test(name)) {
+    // After its first pair, `Set-Cookie` holds attributes such as `Path=/`.
+    const pairs = /^set-/i.test(name) ? [text] : text.split(";");
+    return pairs.some((pair) => {
+      const cookie = /^\s*([\w!#$%&'*+.^`|~-]+)=([^\s;"'`\\]*)/.exec(pair);
+      const set = cookie?.[2].replace(/\0|[.,)\]}|*]+$/g, "") ?? "";
+      return cookie !== null && !HARMLESS_COOKIE.test(set) && (isSensitiveHeader(cookie[1]) || looksLikeSecret(set));
+    });
+  }
+  if (text.match(/[A-Za-z0-9+_=]{24,}/g)?.some((run) => /\d/.test(run))) return true;
+  const [, first = "", rest = ""] = /^([A-Za-z][\w-]*)[ \t]+(.*)/.exec(text) ?? [];
+  const [, word = "", after = ""] = /^([^\s"'`,;|)\]}\\]*)(.*)/.exec(first === "" ? text : rest) ?? [];
+  const bare = word.replaceAll("\0", "").replace(/[.:!?*_]+$/, "");
+  const isLast = /^\s*(?:$|[."'`|)\]}\\])/.test(after);
+  if (SCHEME.test(first)) {
+    // `Digest username="…"`: its values are checked above.
+    if (/^[A-Za-z-]+=$/.test(bare) && !/^(?:basic|bearer|token)$/i.test(first)) return false;
+    return isLast ? looksLikeSecret(bare) : looksGenerated(bare);
+  }
+  return looksGenerated(first) || ((first === "" || isLast) && looksGenerated(bare));
+}
+
+/**
+ * One line that holds a credential, counted from 1.
+ * @typedef {{ line: number, detector: "credential" | "header" | "url_query" }} CredentialLine
+ */
+
+/**
+ * The lines of `text` that hold a credential: a known secret, one of the shared token formats, an auth
+ * or cookie header with a real value (in JSON too), or a URL whose query carries one. Placeholders and
+ * sentences about tokens and passwords pass.
+ * @param {string} text
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
+ * @returns {CredentialLine[]} In line order, one entry a line.
+ */
+export function credentialLines(text, knownSecrets = [], headerNames = []) {
+  const variants = expandSecretVariants(knownSecrets);
+  /** @type {Map<number, CredentialLine["detector"]>} */
+  const found = new Map();
+  const lines = text.split("\n");
+  for (const [i, line] of lines.entries()) {
+    const shown = withoutUrlPlaceholders(line);
+    if (variants.some((variant) => line.includes(variant)) || tokenIn(shown) !== null) found.set(i + 1, "credential");
+    else if (URL_QUERY_CREDENTIAL.test(shown)) found.set(i + 1, "url_query");
+    else {
+      for (const match of line.matchAll(HEADER_NAME)) {
+        const from = match.index + match[0].length;
+        if (!namesSecretHeader(match[1], headerNames, false) || !isHeaderCredential(match[1], line.slice(from, from + MAX_HEADER_TEXT))) continue;
+        found.set(i + 1, "header");
+        break;
+      }
+    }
+  }
+  if (text.includes('"')) {
+    let line = 1;
+    let at = 0;
+    for (const { name, start, end } of headerValuesInJson(text, headerNames)) {
+      for (let next = text.indexOf("\n", at); next !== -1 && next < start; next = text.indexOf("\n", at)) {
+        line++;
+        at = next + 1;
+      }
+      if (!found.has(line) && isHeaderCredential(name, text.slice(start, end))) found.set(line, "header");
+    }
+  }
+  return [...found].map(([line, detector]) => ({ line, detector })).sort((a, b) => a.line - b.line);
+}
+
+/**
+ * A line as `addedCredentialLine` compares it: without its indent, line ending, list marker or last
+ * comma, so a file saved with other line endings, or a step that got a new number, has no new line.
+ * @param {string} line
+ * @returns {string}
+ */
+const lineKey = (line) => line.trim().replace(/^(?:\d+[.)]|[-*+])\s+/, "").replace(/,$/, "");
+
+/**
+ * The first line a changeset adds that holds a credential, or null. A line any of its files already
+ * held is not added, wherever it moves: within a file, or to another one the changeset writes. So a
+ * file that held a credential before stays editable, and only one more copy of the line is new.
+ * @param {readonly ScannedEdit[]} edits Every file the changeset writes or deletes.
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @param {readonly string[]} [headerNames]
+ * @returns {{ path: string, line: number, detector: CredentialLine["detector"] } | null}
+ */
+export function addedCredentialLine(edits, knownSecrets = [], headerNames = []) {
+  /** @type {Array<{ path: string, line: number, detector: CredentialLine["detector"], key: string, isNew: boolean }>} */
+  const hits = [];
+  for (const { path, before, after } of edits) {
+    if (after === null) continue;
+    const found = credentialLines(after, knownSecrets, headerNames);
+    if (found.length === 0) continue;
+    const keys = after.split("\n").map(lineKey);
+    const added = addedLines(before === null ? null : before.split("\n").map(lineKey).join("\n"), keys.join("\n"));
+    for (const hit of found) hits.push({ ...hit, path, key: keys[hit.line - 1], isNew: added.has(hit.line) });
+  }
+  if (hits.length === 0) return null;
+
+  /** @type {Map<string, number>} how many copies of each such line the files held before */
+  const held = new Map(hits.map(({ key }) => [key, 0]));
+  for (const { before } of edits) {
+    for (const key of before?.split("\n").map(lineKey) ?? []) {
+      const copies = held.get(key);
+      if (copies !== undefined) held.set(key, copies + 1);
+    }
+  }
+  // Lines that stayed where they were take their copies first, so the one named is the new one.
+  for (const hit of [...hits.filter((h) => !h.isNew), ...hits.filter((h) => h.isNew)]) {
+    const copies = held.get(hit.key) ?? 0;
+    if (copies === 0) return { path: hit.path, line: hit.line, detector: hit.detector };
+    held.set(hit.key, copies - 1);
   }
   return null;
 }

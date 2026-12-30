@@ -6,6 +6,7 @@ import {
   NO_LOGIN_VIA,
   PASSWORD_VIA,
   cliLoginUser,
+  expandMatch,
   headerCredential,
   isCredentialHeaderName,
   isHeaderCredentialScheme,
@@ -28,8 +29,9 @@ import { keyedHeading, normalizeText, splitFile } from "./markdown.mjs";
  */
 
 /**
- * Validated Access note entry extracted from `.qa/access.md` or `.qa/access.local.md`.
- * @typedef {{ key: string, title: string, line: number, data: Record<string, unknown> }} ValidatedAccessNote
+ * Validated Access note entry extracted from `.qa/access.md` or `.qa/access.local.md`. A port range
+ * in `match` is read into one prefix for each port, and `ranged` marks the note that had one.
+ * @typedef {{ key: string, title: string, line: number, data: Record<string, unknown>, ranged?: boolean }} ValidatedAccessNote
  */
 
 /**
@@ -45,9 +47,10 @@ import { keyedHeading, normalizeText, splitFile } from "./markdown.mjs";
 /** @type {RegExp} */
 export const ACCESS_VIA = new RegExp(`^(?:mcp:[a-z0-9_-]+|cli:[a-z0-9_-]+|${NO_LOGIN_VIA})$|${PASSWORD_VIA.source}`);
 
+// It finds `://` first and looks back for the scheme: from the scheme on, one long unbroken word takes minutes.
 /** @type {RegExp} */
 export const URL_QUERY_CREDENTIAL =
-  /[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`]*[?#](?:[^\s<>"'`]*&)?(?:token|access[-_]?token|id[-_]?token|refresh[-_]?token|api[-_]?key|api[-_]?token|auth[-_]?token|oauth[-_]?token|private[-_]?token|secret|client[-_]?secret|password|passwd|pwd|pass|auth|authorization|session|session[-_]?id|sid|signature|credential|jwt|private[-_]?key|bearer|x-api-key|x-goog-(?:signature|credential)|x-amz-(?:signature|security-token|credential))=[^\s&#<>"'`]/i;
+  /:\/\/(?<=[a-z][a-z0-9+.-]*:\/\/)[^\s<>"'`]*[?#](?:[^\s<>"'`]*&)?(?:token|access[-_]?token|id[-_]?token|refresh[-_]?token|api[-_]?key|api[-_]?token|auth[-_]?token|oauth[-_]?token|private[-_]?token|secret|client[-_]?secret|password|passwd|pwd|pass|auth|authorization|session|session[-_]?id|sid|signature|credential|jwt|private[-_]?key|bearer|x-api-key|x-goog-(?:signature|credential)|x-amz-(?:signature|security-token|credential))=[^\s&#<>"'`]/i;
 
 /**
  * @param {string} code
@@ -208,6 +211,42 @@ export function validateAccessNoteData(key, data, line) {
     });
   }
   return null;
+}
+
+/**
+ * The refusal of a port range in a shared Access note.
+ * @param {string} key
+ * @param {number} line
+ * @returns {AccessValidationRefusal}
+ */
+export const sharedRangeRefusal = (key, line) =>
+  makeRefusal("access_invalid", `Access note \`${key}\` has a port range in \`match\`, which only the git-ignored \`.qa/access.local.md\` may hold.`, { key, line, field: "match" });
+
+/**
+ * Reads the port ranges of a note's `match` (ADR-0093): only `.qa/access.local.md` may hold one, and
+ * a note with one names its login page by path, since a full URL is on a single port.
+ * @param {string} relPath
+ * @param {string} key
+ * @param {Record<string, unknown>} data
+ * @param {number} line
+ * @returns {{ data: Record<string, unknown>, ranged: boolean } | { refusal: AccessValidationRefusal }}
+ */
+function expandNoteRanges(relPath, key, data, line) {
+  const expanded = expandMatch(data.match);
+  if ((!expanded.ok || expanded.ranged) && relPath !== "access.local.md") {
+    return { refusal: sharedRangeRefusal(key, line) };
+  }
+  if (!expanded.ok) {
+    return { refusal: makeRefusal("access_invalid", `Access note \`${key}\` has an invalid port range in \`${expanded.prefix}\`: ${expanded.reason}.`, { key, line, field: "match" }) };
+  }
+  if (!expanded.ranged) return { data, ranged: false };
+  const loginUrl = isMap(data.identifiers) ? data.identifiers.login_url : undefined;
+  if (loginUrl !== undefined && (typeof loginUrl !== "string" || !/^\/(?![/\\])/.test(loginUrl))) {
+    return {
+      refusal: makeRefusal("access_invalid", `Access note \`${key}\` covers a port range, so \`identifiers.login_url\` must be a path such as \`/login\`: a full URL is on one port.`, { key, line, field: "identifiers.login_url" }),
+    };
+  }
+  return { data: { ...data, match: expanded.match }, ranged: true };
 }
 
 /**
@@ -388,14 +427,16 @@ export function validateAccessDocument(relPath, content, knownSecrets) {
         key: heading.key,
       }));
     }
-    const data = parsed.data;
-    const noteSecret = scanTextForSecrets(relPath, "", knownSecrets, data);
+    const noteSecret = scanTextForSecrets(relPath, "", knownSecrets, parsed.data);
     if (noteSecret !== null) return failDoc(noteSecret);
 
+    const ranges = expandNoteRanges(relPath, heading.key, parsed.data, el.line);
+    if ("refusal" in ranges) return failDoc({ ...ranges.refusal, path: relPath });
+    const { data, ranged } = ranges;
     const noteProblem = validateAccessNoteData(heading.key, data, el.line);
     if (noteProblem !== null) return failDoc({ ...noteProblem, path: relPath });
 
-    notes.push({ key: heading.key, title: heading.text, line: el.line, data });
+    notes.push({ key: heading.key, title: heading.text, line: el.line, data, ...(ranged && { ranged }) });
   }
 
   const coherence = checkAccessCoherence(notes.map((n) => ({ key: n.key, rel: relPath, line: n.line, data: n.data })));

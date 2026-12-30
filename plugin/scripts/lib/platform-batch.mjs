@@ -1,7 +1,7 @@
 // @ts-check
-// The win32 half of `spawnBatchWrapper`, the one primitive Gradle and Maven may use: Node refuses
-// to spawn a `.bat`/`.cmd` file without a shell (CVE-2024-27980), and a `cmd.exe` command line
-// re-parses metacharacters, so every token is checked against an allow-list and quoted before the
+// The win32 half of `spawnBatchWrapper`, the one primitive the Gradle, Maven and own-command
+// runners may use: Node refuses to spawn a `.bat`/`.cmd` file without a shell (CVE-2024-27980), and
+// a `cmd.exe` command line re-parses metacharacters, so every token is checked against an allow-list and quoted before the
 // whole line reaches `cmd.exe` with `windowsVerbatimArguments`.
 //
 // `platform.mjs` dispatches here only when `platform === "win32"`; on POSIX it returns the call's

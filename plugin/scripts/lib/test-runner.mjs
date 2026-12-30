@@ -29,11 +29,24 @@ import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./runners
 /**
  * What a tool's parser reports for one requested Automation, before the attempt rules:
  * `instances` maps each instance id to its ordered attempts.
+ * `names`, given when the caller asks for them (`namesRows`), holds what the runner calls each
+ * instance, most literal first: the name as reported, then without the runner's own decoration.
+ * `rowsDeclared` marks names that are row names by the report's own format.
+ * `attempts` holds the Automation's own attempts, for a report whose instances can't be lined up
+ * attempt by attempt: one entry can stand for several, or be missing from a later run.
  * @typedef {{
  *   instances: Record<string, AutomationAttempt[]>,
+ *   attempts?: AutomationAttempt[],
  *   reason?: AutomationBlockedReason,
  *   diagnostics: string[],
+ *   names?: Record<string, string[]>,
+ *   rowsDeclared?: boolean,
  * }} RunnerResult
+ */
+
+/**
+ * One "Repeat for" row's result from a linked test's run.
+ * @typedef {{ name: string, status: AutomationResult["result"], diagnostics: string[] }} AutomationRowResult
  */
 
 /**
@@ -49,6 +62,15 @@ import { AUTOMATION_DIAGNOSTIC_CAP, AUTOMATION_DIAGNOSTICS_MAX } from "./runners
  *   package?: string,
  * }} AutomationSelection
  */
+
+/**
+ * The selection of a test found by its key's place in the text, on a stack no adapter reads (ADR-0089).
+ * @param {string} key
+ * @param {string} stack
+ * @param {{ file: string, line: number }} place
+ * @returns {AutomationSelection}
+ */
+export const selectionAt = (key, stack, { file, line }) => ({ id: key, stack, file, line, titles: [], literal: false, tagged: false });
 
 /**
  * One Automation result, as the record's `automation:` entry holds it.
@@ -110,6 +132,53 @@ export function attemptRules(instances) {
 }
 
 /**
+ * The result the attempt rules give a set of instances, with no runner-level reason.
+ * @param {ReturnType<typeof attemptRules>} rules
+ * @returns {AutomationResult["result"]}
+ */
+function resultOfRules({ mixed, blocked, everyFailed }) {
+  if (everyFailed) return "failed";
+  if (mixed) return "flaky";
+  return blocked ? "blocked" : "passed";
+}
+
+/**
+ * The results of a parameterised test by row: each instance belongs to the row whose name is
+ * exactly one of its names, and a row with no instance is Blocked, never passed. `rows` is `null`
+ * when the test reports no row names, and nothing is guessed. `unknown` lists reported names that
+ * are no row: every one once a row is reported, else only when several differing names matched none.
+ * A blank name, such as a failure outside any test, is not one of them.
+ * @param {RunnerResult} parsed
+ * @param {readonly string[]} expected The row names of the table.
+ * @param {readonly KnownSecretInput[]} [knownSecrets]
+ * @returns {{ rows: AutomationRowResult[] | null, unknown: string[] }}
+ */
+export function rowResults(parsed, expected, knownSecrets = []) {
+  /** @type {Map<string, string[]>} */
+  const idsByRow = new Map();
+  /** @type {Set<string>} */
+  const unknown = new Set();
+  for (const id of Object.keys(parsed.instances)) {
+    const names = parsed.names && Object.hasOwn(parsed.names, id) ? parsed.names[id] : [];
+    const row = names.find((name) => expected.includes(name));
+    if (row !== undefined) idsByRow.set(row, [...(idsByRow.get(row) ?? []), id]);
+    else if (names[0]?.trim()) unknown.add(diagnostic(names[0], knownSecrets));
+  }
+  if (idsByRow.size === 0 && !parsed.rowsDeclared) return { rows: null, unknown: unknown.size > 1 ? [...unknown] : [] };
+  const rows = expected.map((name) => {
+    const ids = idsByRow.get(name);
+    if (!ids) return { name, status: /** @type {const} */ ("blocked"), diagnostics: ["The test reported no result for this row."] };
+    const messages = parsed.diagnostics.filter((line) => ids.some((id) => line.startsWith(`${id}: `)));
+    return {
+      name,
+      status: resultOfRules(attemptRules(Object.fromEntries(ids.map((id) => [id, parsed.instances[id]])))),
+      diagnostics: [...new Set(messages.map((line) => diagnostic(line, knownSecrets)).filter(Boolean))].slice(0, AUTOMATION_DIAGNOSTICS_MAX),
+    };
+  });
+  return { rows, unknown: [...unknown] };
+}
+
+/**
  * One Automation's result: its ordered attempts, the result, its Blocked reason, and redacted,
  * bounded diagnostics that name the failing instances.
  * @param {AutomationSelection} selection
@@ -121,7 +190,8 @@ export function attemptRules(instances) {
  */
 export function automationResult(selection, parsed, selector, ownTarget, knownSecrets = []) {
   const instances = Object.entries(parsed.instances);
-  const { attempts, mixed, blocked, everyFailed } = attemptRules(parsed.instances);
+  const rules = attemptRules(parsed.attempts ? { [selection.id]: parsed.attempts } : parsed.instances);
+  const { attempts, blocked } = rules;
   const runnerReason = parsed.reason ?? (instances.length ? undefined : "no-result");
   /** @type {AutomationResult["result"]} */
   let result;
@@ -132,12 +202,10 @@ export function automationResult(selection, parsed, selector, ownTarget, knownSe
     reason = runnerReason;
     attempts.length = 0;
     attempts.push({ result: "blocked", reason: runnerReason });
-  } else if (everyFailed) result = "failed";
-  else if (mixed) result = "flaky";
-  else if (blocked) {
-    result = "blocked";
-    reason = blocked.reason;
-  } else result = "passed";
+  } else {
+    result = resultOfRules(rules);
+    if (result === "blocked") reason = blocked?.reason;
+  }
   const details = [
     ...instances.filter(([, list]) => list.some((attempt) => attempt.result === "failed")).map(([id]) => `Failing instance: ${id}`),
     ...parsed.diagnostics,

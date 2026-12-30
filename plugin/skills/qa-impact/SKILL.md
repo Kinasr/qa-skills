@@ -36,8 +36,8 @@ node <this skill's directory>/../../scripts/qa.mjs <command> ...
 Run each command as one plain `node` line, with no pipe, heredoc, `&&` or `;` chain, variable
 prefix or `cd`. Pass every command the same `--base`, and the same `--target` when you use one.
 
-- `impact run --base <ref> [--target <ref>]`: the changed Rules, the candidates and the run folder.
-  Without `--target`, the working tree is compared.
+- `impact run --base <ref> [--target <ref>] [--proposed <file>] [--summary-only] [--limit <n>] [--offset <m>]`: the changed Rules, the candidates and the run folder.
+  Without `--target`, the working tree is compared; unpaginated `impact run` gives full warnings and lists, while `--summary-only` returns counts only and `--limit <n>` / `--offset <m>` pages candidates.
 - `impact explain <case-id> --base <ref>`: every path by which one case became a candidate.
 - `impact check-annotations --base <ref> [--target <ref>] --input "<dir>/annotations.json" [--persist]`:
   checks your verdicts against the candidates, recomputed, and optionally persists working-tree verdicts
@@ -49,10 +49,17 @@ Then stop, except for a refused annotation check, which step 5 fixes.
 
 ## Steps
 
-1. **Choose the base.** When the change has a pull request, use its base branch. Otherwise ask the
-   engineer which ref to compare against.
+1. **Choose the base.** Take the first that applies:
+   1. a ref the engineer named;
+   2. the pull request's base branch;
+   3. `HEAD`, when `.qa/features/` has uncommitted changes and the current branch has no commits
+      ahead of the default branch (its remote-tracking ref when there is one).
+
+   When none applies, ask the engineer which ref to compare against, since comparing with `HEAD`
+   would miss committed changes.
 2. **Run.** Run `impact run --base <ref>`. State `base.ref` and `base.commit`, and the target: the
-   working tree, or `target.ref` at `target.commit`.
+   working tree, or `target.ref` at `target.commit`. Say why you chose that base, and that
+   `/qa-impact <base-ref>` compares against another.
 3. **Read.** Read `changed_rules` first: each Rule's `class`, `changed_fields`, and its `before`
    and `after`. Then read `candidates` in order of `primary_action` (`logic_regression`, then
    `setup_review`, then `assertion_review`) and, within each, of `min_hop`. A candidate's `reasons`

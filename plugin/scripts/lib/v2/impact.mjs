@@ -13,6 +13,7 @@ import { buildGraph, byCodeUnit, collectImpactedCases, compareArrays, findCycles
 import { loadWorkingGraph, scanRefFeatureFiles, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { parseFile } from "./parse.mjs";
+import { createParseCache } from "./parse-cache.mjs";
 import { compareRules } from "./rule-compare.mjs";
 import { LINT_CODES, MIN_V2_SCHEMA_VERSION, SCHEMA_VERSION, inGraph } from "./schema.mjs";
 import { readProject } from "./schema-guard.mjs";
@@ -20,6 +21,7 @@ import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { EdgeOrigin, Graph } from "./graph.mjs" */
 /** @import { IndexDeps, Provenance } from "./graph-index.mjs" */
+/** @import { ParseCache } from "./parse-cache.mjs" */
 /** @import { ChangedRule } from "./rule-compare.mjs" */
 /** @import { ImpactAction } from "./schema.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
@@ -33,10 +35,11 @@ import { writeQaV2 } from "./write-qa.mjs";
  *   repositoryOf: typeof repositoryOf,
  *   inspectRepository?: typeof inspectRepository,
  *   resolveRef: typeof resolveRef,
- *   readQaAtResult: (repo: Repository | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
+ *   readQaAtResult: (repo: Repository | null, commit: string | null | undefined) => { ok: true, files: Map<string, string>, blobShas?: Map<string, string>, symlinks?: Set<string> } | { ok: false, error: string },
  *   newRunDir: typeof newRunDir,
  *   fs?: IndexDeps,
  *   writeQa?: typeof writeQaV2,
+ *   parseCache?: ParseCache | null,
  * }} ImpactDeps
  * @typedef {{ path: string, content: string }} ProposedWrite
  * @typedef {{ writes?: readonly ProposedWrite[], deletes?: readonly string[] }} ProposedOverlay
@@ -92,7 +95,7 @@ const SHALLOW_HINT = "In a shallow clone, fetch more history with `git fetch --d
  * @param {Repository | null} repo
  * @param {string} ref
  * @param {Side} side
- * @param {Pick<ImpactDeps, "resolveRef" | "readQaAtResult">} [deps]
+ * @param {Pick<ImpactDeps, "resolveRef" | "readQaAtResult" | "parseCache">} [deps]
  * @param {string | null} [gitError]
  * @returns {RefSide | { refusal: Refusal }}
  */
@@ -130,7 +133,10 @@ export function loadRefGraph(repo, ref, side, deps = DEFAULT_DEPS, gitError = nu
   }
   const scan = scanRefFeatureFiles(read.files, read.symlinks ?? new Set(), { side, ref, commit });
   if (!scan.ok) return { refusal: scan.refusal };
-  const fragments = [...read.files].filter(([path]) => inGraph(path)).map(([path, text]) => parseFile(path, text));
+  const cache = deps.parseCache ?? null;
+  const fragments = [...read.files]
+    .filter(([path]) => inGraph(path))
+    .map(([path, text]) => (cache ? cache.parse(path, text, read.blobShas?.get(path)) : parseFile(path, text)));
   return { graph: buildGraph(fragments), project: project.project, unreadable: [], commit };
 }
 
@@ -291,7 +297,8 @@ export function loadProposedGraph(qaRoot, proposed, deps = DEFAULT_DEPS) {
 
   const orderedEntries = validated.files
     .map((p) => /** @type {[string, string]} */ ([p, /** @type {string} */ (files.get(p))]));
-  const graph = buildGraph(orderedEntries.map(([path, text]) => parseFile(path, text)));
+  const cache = deps.parseCache ?? null;
+  const graph = buildGraph(orderedEntries.map(([path, text]) => (cache ? cache.parse(path, text) : parseFile(path, text))));
   const digest = sha256(orderedEntries.map(([path, text]) => `${path}\u0000${sha256(text)}\n`).join(""));
 
   return {
@@ -311,7 +318,7 @@ export function loadProposedGraph(qaRoot, proposed, deps = DEFAULT_DEPS) {
 export function loadTargetGraph(where, deps = DEFAULT_DEPS) {
   if ("ref" in where) return loadRefGraph(where.repo, where.ref, "target", deps);
   if ("proposed" in where) return loadProposedGraph(where.qaRoot, where.proposed, deps);
-  const working = loadWorkingGraph(where.qaRoot, deps.fs);
+  const working = loadWorkingGraph(where.qaRoot, deps.fs, { parseCache: deps.parseCache ?? null });
   if ("refusal" in working) return { refusal: { ...working.refusal, side: "target" } };
   return working;
 }
@@ -527,7 +534,9 @@ export function prepareRun({ qaRoot, base, target, proposed }, deps = DEFAULT_DE
   const inspected = inspectRepoWithFallback(qaRoot, deps.inspectRepository, deps.repositoryOf);
   const repo = inspected.ok ? inspected.repo : null;
   const gitError = !inspected.ok && inspected.reason ? scrubGitStderr(inspected.reason) : null;
-  const baseSide = loadRefGraph(repo, base, "base", deps, gitError);
+  const runCache = deps.parseCache === undefined ? createParseCache() : deps.parseCache;
+  const runDeps = { ...deps, parseCache: runCache };
+  const baseSide = loadRefGraph(repo, base, "base", runDeps, gitError);
   if ("refusal" in baseSide) return baseSide;
   const targetSide = loadTargetGraph(
     proposed !== undefined
@@ -535,7 +544,7 @@ export function prepareRun({ qaRoot, base, target, proposed }, deps = DEFAULT_DE
       : target === undefined
         ? { qaRoot }
         : { repo, ref: target },
-    deps,
+    runDeps,
   );
   if ("refusal" in targetSide) return targetSide;
   const incomplete =

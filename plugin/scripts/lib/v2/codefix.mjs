@@ -1,24 +1,25 @@
 // @ts-check
 // Automation repair `codefix` mode engine for `qa.mjs`:
 // `codefix brief [--run <dir> | --execution <path>] [--case <tc_8>]` reads failing automations
-// from `<run-dir>` or `.qa/executions/<run-id>.md` (`execution-parse.mjs` / `execute-state.mjs`),
+// from `<run-dir>` or `.qa/executions/<run-id>.md` (`execution-parse.mjs` / `run-journal.mjs`),
 // resolves `loadWorkingGraph` claims and `.qa/conventions.md`;
 // `codefix verify --input <file>` validates and applies `source_edits` under `../edit-guard.mjs` +
 // `../secret-scan.mjs`, then verifies repaired tests via `../runners/index.mjs` +
-// `../test-proof.mjs`. Uniform `noGitCommit`: zero `pr.mjs` / `pr-git.mjs` / `--pr` automation.
+// `../test-proof.mjs`. On an agent-assisted stack (ADR-0089) tests are found by `../key-search.mjs`.
+// Uniform `noGitCommit`: zero `pr.mjs` / `pr-git.mjs` / `--pr` automation.
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { buildCodeIndex, keyPatterns } from "../code-index.mjs";
 import { checkEdits } from "../edit-guard.mjs";
-import { isExecuteStateError, loadState } from "../execute-state.mjs";
 import { repositoryOf } from "../git.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { scrubText } from "../credentials.mjs";
-import { newRunId, readRunFile } from "../run-dir.mjs";
-import { displaySelector } from "../runners/index.mjs";
+import { searchKeys } from "../key-search.mjs";
+import { isPort } from "../port-range.mjs";
+import { newRunId } from "../run-dir.mjs";
 import { addedCredential } from "../secret-scan.mjs";
-import { resolveAdapter } from "../stack.mjs";
+import { isAgentAssisted, resolveAdapter } from "../stack.mjs";
 import { proveSelection } from "../test-proof.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import {
@@ -29,6 +30,7 @@ import {
   parseSourceEditsPayload,
   readAutomationProjectConfig,
   readProjectRawText,
+  readTextKeys,
   resolveConfiguredStack,
   resolveRepoTop,
   resolveSourceEdits,
@@ -36,25 +38,31 @@ import {
   snapshotSourceEdits,
 } from "./codegen.mjs";
 import { readConventionsTopics } from "./conventions.mjs";
+import { runInstance } from "./execution-instance.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { byCodeUnit, lookup, outbound } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
+import { agentAssistedFacts, failedProofText, proveKeys, selectFoundKeys, testCommand } from "./key-proof.mjs";
+import { rowNamesByKey } from "./row-results.mjs";
+import { isFinished, openRun } from "./run-journal.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
+import { PORT_FIELD_HINT, resolveTarget, samePortReminder } from "./target-instance.mjs";
 
 /** @import { KeyPatterns } from "../code-index.mjs" */
 /** @import { ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
-/** @import { TestRunner } from "../runners/descriptors.mjs" */
 /** @import { RunnerOptions } from "../runners/index.mjs" */
 /** @import { ScannedEdit } from "../secret-scan.mjs" */
 /** @import { StackAdapter } from "../stack.mjs" */
 /** @import { AutomationSelection } from "../test-runner.mjs" */
 /** @import { AutomationProjectConfig, ProjectStackConfig, ShallowCodeIndex, ShallowGuardInput, ShallowGuardResult, ShallowResolvedStack } from "./codegen.mjs" */
-/** @import { ExecutionDoc } from "./execution-schema.mjs" */
+/** @import { ExecutionAutomationRow, ExecutionDoc } from "./execution-schema.mjs" */
 /** @import { IndexDeps, WorkingGraph } from "./graph-index.mjs" */
+/** @import { KeyProofDeps } from "./key-proof.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 /** @import { CaseNode, RuleNode } from "./parse.mjs" */
+/** @import { TargetInstance } from "./target-instance.mjs" */
 
 /**
  * Refusal codes owned by `codefix` mode.
@@ -63,7 +71,9 @@ import { extractRawCaseBlocks } from "./proof-verify.mjs";
 export const CODEFIX_REFUSAL_CODES = Object.freeze([
   "run_or_execution_required",
   "failing_item_not_found",
+  "target_required",
   "target_unknown",
+  "target_port_undeclared",
   "stack_unconfigured",
   "edit_guard_blocked",
   "secret_detected",
@@ -76,29 +86,20 @@ export const CODEFIX_REFUSAL_CODES = Object.freeze([
  */
 
 /**
- * One failing automation item returned by `codefix brief`.
+ * One failing automation item returned by `codefix brief`. `rows` names the "Repeat for" rows that
+ * did not pass.
  * @typedef {{
  *   key: string,
  *   status: string,
  *   finished_at: string,
  *   diagnostics: string[],
  *   case_ids: string[],
+ *   rows?: ExecutionAutomationRow[],
  *   file?: string,
  *   line?: number,
  *   name?: string,
  *   class?: string,
  * }} CodefixFailingItem
- */
-
-/**
- * One verified automation proof result returned by `codefix verify`.
- * @typedef {{
- *   key: string,
- *   selector: string,
- *   passed: boolean,
- *   repeats: number,
- *   diagnostics: string[],
- * }} CodefixProofResult
  */
 
 /**
@@ -112,38 +113,22 @@ export const CODEFIX_REFUSAL_CODES = Object.freeze([
  */
 
 /**
- * Shallow options passed to `proveSelection` at the `codefix` dependency seam (within type-depth budget).
- * @typedef {{
- *   selection: AutomationSelection,
- *   runner: TestRunner,
- *   root: string,
- *   repo: string,
- *   dir: string,
- *   origin: string,
- *   env: Record<string, string | undefined>,
- *   retries: number,
- *   repeats?: number,
- *   knownSecrets?: readonly KnownSecretInput[],
- *   context?: unknown,
- * }} ShallowProofOptions
- */
-
-/**
  * Injectable dependencies for `codefixMode`.
  * @typedef {{
  *   fs: CodefixFsDeps,
  *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
- *   tmpdir: () => string,
- *   newRunId: () => string,
  *   loadKnownSecrets: (root: string) => { entries: KnownSecretInput[], headerNames: string[] },
  *   scrubText: (text: unknown, entries?: readonly KnownSecretInput[], headerNames?: readonly string[]) => string,
  *   loadWorkingGraph: typeof loadWorkingGraph,
  *   resolveAdapter: (stack: ProjectStackConfig | null, repo: string) => ShallowResolvedStack,
  *   buildCodeIndex: (repo: string, modulePaths: readonly string[], annotationMap: Record<string, string[]>, adapter: unknown, patterns: KeyPatterns) => ShallowCodeIndex,
+ *   searchKeys: typeof searchKeys,
  *   checkEdits: (input: ShallowGuardInput) => ShallowGuardResult,
  *   addedCredential: (edits: readonly ScannedEdit[], knownSecrets?: readonly KnownSecretInput[]) => { path: string, at_line: number } | null,
- *   proveSelection: (options: ShallowProofOptions, repeats: number) => { passed: boolean, diagnostics: string[] },
- *   platformContext?: Record<string, unknown>,
+ *   tmpdir: KeyProofDeps["tmpdir"],
+ *   newRunId: KeyProofDeps["newRunId"],
+ *   proveSelection: KeyProofDeps["proveSelection"],
+ *   platformContext?: KeyProofDeps["platformContext"],
  * }} CodefixDeps
  */
 
@@ -166,6 +151,7 @@ export const CODEFIX_DEFAULT_DEPS = {
   resolveAdapter,
   buildCodeIndex: (repo, modulePaths, annotationMap, adapter, patterns) =>
     buildCodeIndex(repo, modulePaths, annotationMap, /** @type {StackAdapter} */ (adapter), patterns),
+  searchKeys,
   checkEdits: (input) =>
     checkEdits(/** @type {import("../edit-guard.mjs").GuardInput} */ (input)),
   addedCredential,
@@ -203,6 +189,13 @@ function readOptionalStringOption(ctx, name, action) {
 }
 
 /**
+ * The Automation keys the graph's cases hold.
+ * @param {WorkingGraph["graph"]} graph
+ * @returns {string[]}
+ */
+const boundKeys = (graph) => graph.nodes.flatMap((n) => (n.kind === "case" ? n.automates : []));
+
+/**
  * Best-effort code index lookup used by `codefix brief` when stack and adapter are configured.
  * @param {CodefixDeps} deps
  * @param {string} repoTop
@@ -222,68 +215,17 @@ function tryBuildCodeIndex(deps, repoTop, config, project) {
 }
 
 /**
- * Collects failing automation entries from `<run-dir>/run.json` (validating `dispatch.json` via
- * `execute-state.mjs:loadState` when present).
+ * Collects failing automation entries from the Run in `<run-dir>`.
  * @param {CodefixDeps} deps
  * @param {V2Context} ctx
  * @param {string} rawRunDir
  * @param {WorkingGraph["graph"]} graph
- * @returns {{ ok: true, runId: string, items: Array<{ key: string, status: string, finished_at: string, diagnostics: string[], case_ids: string[] }> } | { ok: false, refusal: CodefixRefusal }}
+ * @returns {{ ok: true, runId: string, target: string | null, port: number | null, items: Array<{ key: string, status: string, finished_at: string, diagnostics: string[], case_ids: string[], rows?: ExecutionAutomationRow[] }> } | { ok: false, refusal: CodefixRefusal }}
  */
 function loadFailingFromRunDir(deps, ctx, rawRunDir, graph) {
-  const runDir = resolve(ctx.cwd, rawRunDir);
-  if (!deps.fs.exists(runDir)) {
-    return {
-      ok: false,
-      refusal: {
-        code: "run_or_execution_required",
-        dir: rawRunDir,
-        hint: `Run directory \`${rawRunDir}\` does not exist.`,
-      },
-    };
-  }
-  const runRead = readRunFile(runDir, "run.json", {
-    by: "execute plan",
-    restart: "execute plan",
-    missing: `no run.json in ${runDir}`,
-  });
-  if (
-    runRead.error ||
-    !isPlainObject(runRead.value) ||
-    runRead.value.version !== 2 ||
-    typeof runRead.value.run_id !== "string" ||
-    runRead.value.run_id.trim() === ""
-  ) {
-    return {
-      ok: false,
-      refusal: {
-        code: "run_or_execution_required",
-        dir: rawRunDir,
-        hint: runRead.error ?? `Invalid \`run.json\` in \`${rawRunDir}\`.`,
-      },
-    };
-  }
-
-  if (deps.fs.exists(join(runDir, "dispatch.json"))) {
-    try {
-      loadState(runDir);
-    } catch (err) {
-      if (isExecuteStateError(err)) {
-        return {
-          ok: false,
-          refusal: {
-            code: "run_or_execution_required",
-            dir: rawRunDir,
-            hint: err.message,
-          },
-        };
-      }
-      throw err;
-    }
-  }
-
-  const runId = String(runRead.value.run_id).trim();
-  const automated = Array.isArray(runRead.value.automated) ? runRead.value.automated : [];
+  const opened = openRun(resolve(ctx.cwd, rawRunDir));
+  if (!opened.ok) return { ok: false, refusal: { code: "run_or_execution_required", dir: rawRunDir, hint: opened.hint } };
+  const { run } = opened;
   /** @type {Map<string, Set<string>>} */
   const graphCasesByAut = new Map();
   for (const node of graph.nodes) {
@@ -298,27 +240,30 @@ function loadFailingFromRunDir(deps, ctx, rawRunDir, graph) {
     }
   }
 
-  const items = automated
-    .filter((entry) => isPlainObject(entry) && typeof entry.key === "string" && FAILING_STATUSES.has(String(entry.status)))
+  const items = run.automated
+    .filter(isFinished)
+    .filter((entry) => typeof entry.key === "string" && FAILING_STATUSES.has(entry.status))
     .map((entry) => {
-      const key = String(entry.key).trim();
-      const rawCaseIds = Array.isArray(entry.case_ids)
-        ? entry.case_ids.filter((/** @type {unknown} */ id) => typeof id === "string" && CASE_ID.test(id))
-        : [];
-      const mergedCaseIds = [...new Set([...rawCaseIds, ...(graphCasesByAut.get(key) ?? [])])].sort(byCodeUnit);
-      const diagnostics = Array.isArray(entry.diagnostics)
-        ? entry.diagnostics.filter((/** @type {unknown} */ d) => typeof d === "string")
-        : [];
+      const key = entry.key.trim();
+      const rawCaseIds = (entry.case_ids ?? []).filter((id) => CASE_ID.test(id));
       return {
         key,
-        status: String(entry.status),
-        finished_at: typeof entry.finished_at === "string" ? entry.finished_at : "",
-        diagnostics,
-        case_ids: mergedCaseIds,
+        status: entry.status,
+        finished_at: entry.finished_at ?? "",
+        diagnostics: entry.diagnostics ?? [],
+        case_ids: [...new Set([...rawCaseIds, ...(graphCasesByAut.get(key) ?? [])])].sort(byCodeUnit),
+        ...(entry.rows && { rows: entry.rows }),
       };
     });
 
-  return { ok: true, runId, items };
+  /** @type {number | null} */
+  let port;
+  try {
+    port = runInstance(run)?.port ?? null;
+  } catch (err) {
+    return { ok: false, refusal: { code: "run_or_execution_required", dir: rawRunDir, hint: err instanceof Error ? err.message : String(err) } };
+  }
+  return { ok: true, runId: run.run_id.trim(), target: run.target?.slug ?? null, port, items };
 }
 
 /**
@@ -327,7 +272,7 @@ function loadFailingFromRunDir(deps, ctx, rawRunDir, graph) {
  * @param {V2Context} ctx
  * @param {string} rawExecPath
  * @param {WorkingGraph["graph"]} graph
- * @returns {{ ok: true, runId: string, items: Array<{ key: string, status: string, finished_at: string, diagnostics: string[], case_ids: string[] }> } | { ok: false, refusal: CodefixRefusal }}
+ * @returns {{ ok: true, runId: string, target: string | null, port: number | null, items: Array<{ key: string, status: string, finished_at: string, diagnostics: string[], case_ids: string[], rows?: ExecutionAutomationRow[] }> } | { ok: false, refusal: CodefixRefusal }}
  */
 function loadFailingFromExecution(deps, ctx, rawExecPath, graph) {
   const cwdCandidate = resolve(ctx.cwd, rawExecPath);
@@ -387,9 +332,10 @@ function loadFailingFromExecution(deps, ctx, rawExecPath, graph) {
       finished_at: a.finished_at,
       diagnostics: [...a.diagnostics],
       case_ids: [...(graphCasesByAut.get(a.key) ?? [])].sort(byCodeUnit),
+      ...(a.rows && { rows: a.rows }),
     }));
 
-  return { ok: true, runId: doc.run_id, items };
+  return { ok: true, runId: doc.run_id, target: doc.target, port: doc.instance?.port ?? null, items };
 }
 
 /**
@@ -448,7 +394,33 @@ function runBrief(deps, ctx) {
 
   const projectRawText = readProjectRawText(deps.fs.readFile, ctx.root);
   const config = readAutomationProjectConfig(projectRawText);
+  /** @type {Record<string, unknown>} */
+  let recordedPort = {};
+  if (sourceRes.port !== null) {
+    const recorded = verifyTarget(ctx, config, { target: sourceRes.target ?? undefined, port: sourceRes.port });
+    if (!recorded.ok) return refuse("brief", recorded.refusal);
+    if (recorded.target) recordedPort = { target: recorded.target.slug, port: sourceRes.port, reminder: samePortReminder(recorded.target) };
+  }
   const repoTop = resolveRepoTop(deps.repositoryOf, ctx.root);
+  const agentAssisted = isAgentAssisted(config, deps.resolveAdapter(config.stack, repoTop));
+  /** @type {Record<string, unknown>} */
+  let agentFacts = {};
+  if (agentAssisted) {
+    const stackRes = resolveConfiguredStack(deps, config, repoTop);
+    if (!stackRes.ok) return refuse("brief", stackRes.refusal);
+    // The target and port the run failed against, unless the project no longer has that target.
+    const target = sourceRes.target !== null && Object.hasOwn(ctx.project.targets, sourceRes.target) ? sourceRes.target : undefined;
+    const targetRes = verifyTarget(ctx, config, { target, port: sourceRes.port ?? undefined });
+    if (!targetRes.ok) return refuse("brief", targetRes.refusal);
+    agentFacts = {
+      ...agentAssistedFacts(stackRes.stack),
+      ...(target !== undefined && { target }),
+      test_command: testCommand(stackRes.runner, targetRes.target?.origin ?? ""),
+    };
+  }
+  const foundKeys = agentAssisted
+    ? readTextKeys(deps, { repoTop, qaRoot: ctx.root, config, project: working.project, known: [...boundKeys(working.graph), ...filteredItems.map((i) => i.key)] }).found
+    : [];
   const codeIndex = tryBuildCodeIndex(deps, repoTop, config, working.project);
   const { scrub, scrubConventions } = createScrubber(deps, ctx.root);
 
@@ -458,13 +430,20 @@ function runBrief(deps, ctx) {
     .sort((a, b) => byCodeUnit(a.key, b.key))
     .map((item) => {
       const fn = codeIndex?.functions.find((f) => f.automationKeys.some((k) => k.key === item.key)) ?? null;
+      const place = foundKeys.find((f) => f.key === item.key) ?? null;
       return {
         key: item.key,
         status: item.status,
         finished_at: item.finished_at,
         diagnostics: item.diagnostics.map((d) => scrub(d)),
         case_ids: item.case_ids,
+        ...(item.rows && {
+          rows: item.rows
+            .filter((row) => row.status !== "passed")
+            .map((row) => ({ name: row.name, status: row.status, diagnostics: row.diagnostics.map((d) => scrub(d)) })),
+        }),
         ...(fn && { file: fn.file, line: fn.line, name: fn.name, class: fn.class }),
+        ...(place && { file: place.file, line: place.line }),
       };
     });
 
@@ -540,44 +519,40 @@ function runBrief(deps, ctx) {
       failing_items: failingItems,
       claims,
       conventions,
+      ...agentFacts,
+      ...recordedPort,
     },
   };
 }
 
 /**
- * Resolves the target origin used during `codefix verify` runner invocation.
+ * The Target a repair is run against: the given one, else the configured default, else the first by
+ * name. Null when the project has none and none was asked for.
  * @param {V2Context} ctx
  * @param {AutomationProjectConfig} config
- * @param {string | undefined} requestedTarget
- * @returns {{ ok: true, origin: string } | { ok: false, refusal: CodefixRefusal }}
+ * @param {{ target: string | undefined, port: number | undefined }} chosen
+ * @returns {{ ok: true, target: TargetInstance | null } | { ok: false, refusal: CodefixRefusal }}
  */
-function resolveVerifyOrigin(ctx, config, requestedTarget) {
-  const targets = ctx.project.targets;
-  const known = Object.keys(targets).sort(byCodeUnit);
-
-  if (requestedTarget !== undefined) {
-    if (!Object.hasOwn(targets, requestedTarget)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_unknown",
-          target: requestedTarget,
-          known_targets: known,
-          hint: `Unknown target \`${requestedTarget}\`; configured targets: ${known.length ? known.join(", ") : "none"}.`,
-        },
-      };
-    }
-    return { ok: true, origin: new URL(targets[requestedTarget]).origin };
-  }
-
+function verifyTarget(ctx, config, { target, port }) {
   const def = config.codefix.default_target ?? config.default_target;
-  if (def !== null && Object.hasOwn(targets, def)) {
-    return { ok: true, origin: new URL(targets[def]).origin };
-  }
-  if (known.length >= 1) {
-    return { ok: true, origin: new URL(targets[known[0]]).origin };
-  }
-  return { ok: true, origin: "" };
+  const known = Object.keys(ctx.project.targets).sort(byCodeUnit);
+  const slug = target ?? (def !== null && Object.hasOwn(ctx.project.targets, def) ? def : known[0]);
+  if (slug === undefined && port === undefined) return { ok: true, target: null };
+  return resolveTarget(ctx, { ...(slug !== undefined && { target: slug }), ...(port !== undefined && { port }) });
+}
+
+/**
+ * The edit guard's refusal of a repair, whose hint names every test the repair disables.
+ * @param {import("./codegen.mjs").CodegenRefusal} refusal
+ * @returns {CodefixRefusal}
+ */
+function repairRefusal(refusal) {
+  const blocked = /** @type {import("../edit-guard.mjs").GuardRefusal[]} */ (refusal.refusals ?? []);
+  const tests = blocked.filter((r) => r.code === "test_disabled")
+    .map((r) => `"${r.fn}"${r.class ? ` in "${r.class}"` : ""} (\`${r.path}\`)`);
+  if (tests.length === 0) return refusal;
+  const disabled = `The repair disables ${tests.join(", ")}. A repair must leave every test running, so that it can't hide another failure. Fix the test without disabling any.`;
+  return { ...refusal, hint: tests.length === blocked.length ? disabled : `${refusal.hint} ${disabled}` };
 }
 
 /**
@@ -614,7 +589,7 @@ function runVerify(deps, ctx) {
     });
   }
   for (const key of Object.keys(payload)) {
-    if (key !== "source_edits" && key !== "test_keys" && key !== "target" && key !== "repeats" && key !== "flaky") {
+    if (key !== "source_edits" && key !== "test_keys" && key !== "target" && key !== "port" && key !== "repeats" && key !== "flaky") {
       return refuse("verify", {
         code: "proof_failed",
         field: key,
@@ -653,6 +628,11 @@ function runVerify(deps, ctx) {
     requestedTarget = payload.target.trim();
   }
 
+  const requestedPort = payload.port;
+  if (requestedPort !== undefined && !isPort(requestedPort)) {
+    return refuse("verify", { code: "proof_failed", field: "port", hint: PORT_FIELD_HINT });
+  }
+
   if (payload.flaky !== undefined && typeof payload.flaky !== "boolean") {
     return refuse("verify", {
       code: "proof_failed",
@@ -681,8 +661,9 @@ function runVerify(deps, ctx) {
   const stackRes = resolveConfiguredStack(deps, config, repoTop);
   if (!stackRes.ok) return refuse("verify", stackRes.refusal);
 
-  const originRes = resolveVerifyOrigin(ctx, config, requestedTarget);
-  if (!originRes.ok) return refuse("verify", originRes.refusal);
+  const targetRes = verifyTarget(ctx, config, { target: requestedTarget, port: requestedPort });
+  if (!targetRes.ok) return refuse("verify", targetRes.refusal);
+  const { target } = targetRes;
 
   const { entries: knownSecrets, scrub } = createScrubber(deps, ctx.root);
 
@@ -697,11 +678,14 @@ function runVerify(deps, ctx) {
       repoTop,
       config,
       adapter: stackRes.adapter,
+      textKeys: stackRes.agentAssisted
+        ? readTextKeys(deps, { repoTop, qaRoot: ctx.root, config, project: working.project, known: [...boundKeys(working.graph), ...testKeys] })
+        : null,
       project: working.project,
       edits: resolvedEdits,
       knownSecrets,
     });
-    if (guardRefusal !== null) return refuse("verify", guardRefusal);
+    if (guardRefusal !== null) return refuse("verify", repairRefusal(guardRefusal));
   }
 
   const snapshots = resolvedEdits.length > 0 ? snapshotSourceEdits(deps, repoTop, resolvedEdits) : [];
@@ -722,42 +706,43 @@ function runVerify(deps, ctx) {
 
   let committed = false;
   try {
-    const patterns = keyPatterns({
-      autPattern: working.project.automationKey,
-      autRecipe: config.aut_recipe,
+    /** @param {string} key @param {string} where */
+    const notFound = (key, where) => refuse("verify", {
+      code: "failing_item_not_found",
+      key,
+      hint: `Automation key \`@${key}\` was not found in the ${where}.`,
     });
-    const codeIndex = deps.buildCodeIndex(
-      repoTop,
-      config.module_paths,
-      config.annotation_map,
-      stackRes.adapter,
-      patterns,
-    );
 
-    /** @type {Array<{ key: string, selection: AutomationSelection }>} */
-    const selections = [];
-    for (const key of testKeys) {
-      const fn = codeIndex.functions.find((f) => f.automationKeys.some((k) => k.key === key)) ?? null;
-      if (!fn) {
-        return refuse("verify", {
-          code: "failing_item_not_found",
-          key,
-          hint: `Automation key \`@${key}\` was not found in the code index.`,
+    /** @type {AutomationSelection[]} */
+    let selections = [];
+    if (stackRes.agentAssisted) {
+      const { found } = readTextKeys(deps, { repoTop, qaRoot: ctx.root, config, project: working.project, known: testKeys });
+      const picked = selectFoundKeys(testKeys, found, stackRes.stack.root);
+      if (picked.missing.length > 0) return notFound(picked.missing[0], "test files");
+      selections = picked.selections;
+    } else {
+      const codeIndex = deps.buildCodeIndex(
+        repoTop,
+        config.module_paths,
+        config.annotation_map,
+        stackRes.adapter,
+        keyPatterns({ autPattern: working.project.automationKey, autRecipe: config.aut_recipe }),
+      );
+      for (const key of testKeys) {
+        const fn = codeIndex.functions.find((f) => f.automationKeys.some((k) => k.key === key)) ?? null;
+        if (!fn) return notFound(key, "code index");
+        const titles = [...fn.classes.map((cls) => cls.name), fn.name];
+        selections.push({
+          id: key,
+          stack: stackRes.stack.root,
+          file: fn.file,
+          line: fn.line,
+          titles,
+          package: fn.package,
+          literal: !fn.parameterised && titles.every((t) => t.length > 0 && t.trim() === t && !/[›>\r\n]|\$\{/.test(t)),
+          tagged: (config.annotation_map.automation_key ?? []).includes("tag"),
         });
       }
-      const titles = [...fn.classes.map((cls) => cls.name), fn.name];
-      /** @type {AutomationSelection} */
-      const selection = {
-        id: key,
-        stack: config.stack?.root ?? ".",
-        file: fn.file,
-        line: fn.line,
-        titles,
-        package: fn.package,
-        literal: !fn.parameterised && titles.every((t) => t.length > 0 && t.trim() === t && !/[›>\r\n]|\$\{/.test(t)),
-        tagged: (config.annotation_map.automation_key ?? []).includes("tag"),
-      };
-      selections.push({ key, selection });
     }
 
     const repeats = typeof payload.repeats === "number"
@@ -766,44 +751,18 @@ function runVerify(deps, ctx) {
         ? config.codefix.flaky_repeats
         : 1;
 
-    const verifyRoot = join(deps.tmpdir(), "qa-skills", "codefix-verify", deps.newRunId());
-    deps.fs.mkdir(verifyRoot, { recursive: true });
-
-    /** @type {CodefixProofResult[]} */
-    const proofResults = [];
-    try {
-      const runner = /** @type {import("../runners/descriptors.mjs").TestRunner} */ (config.test_runner);
-      const platformContext = deps.platformContext ? { env: ctx.env, ...deps.platformContext } : undefined;
-      for (let i = 0; i < selections.length; i++) {
-        const { key, selection } = selections[i];
-        const itemDir = join(verifyRoot, String(i + 1));
-        deps.fs.mkdir(itemDir, { recursive: true });
-        const proof = deps.proveSelection(
-          {
-            selection,
-            runner,
-            root: ctx.root,
-            repo: repoTop,
-            dir: itemDir,
-            origin: originRes.origin,
-            env: ctx.env,
-            retries: 0,
-            knownSecrets,
-            ...(platformContext && { context: platformContext }),
-          },
-          repeats,
-        );
-        proofResults.push({
-          key,
-          selector: displaySelector(selection),
-          passed: proof.passed,
-          repeats,
-          diagnostics: proof.diagnostics.map((d) => scrub(d)),
-        });
-      }
-    } finally {
-      deps.fs.rm(verifyRoot, { recursive: true, force: true });
-    }
+    const proofResults = proveKeys(deps, {
+      selections,
+      runner: stackRes.runner,
+      root: ctx.root,
+      repo: repoTop,
+      origin: target?.origin ?? "",
+      env: ctx.env,
+      repeats,
+      knownSecrets,
+      scrub,
+      rowNames: rowNamesByKey(working.graph.nodes, ctx.project.version),
+    });
 
     const failed = proofResults.filter((r) => !r.passed);
     if (failed.length > 0) {
@@ -811,7 +770,9 @@ function runVerify(deps, ctx) {
         code: "proof_failed",
         edited_sources: editedSources,
         proof_results: proofResults,
-        hint: `Verification failed for ${failed.map((r) => `@${r.key}`).join(", ")}.`,
+        hint: stackRes.agentAssisted
+          ? `No edit was kept, because every given test must pass. ${failedProofText(failed)}`
+          : `Verification failed for ${failed.map((r) => `@${r.key}`).join(", ")}.`,
       });
     }
 
@@ -824,6 +785,8 @@ function runVerify(deps, ctx) {
         ok: true,
         edited_sources: editedSources,
         proof_results: proofResults,
+        ...(target?.port != null && { target: target.slug, port: target.port }),
+        ...(stackRes.agentAssisted && agentAssistedFacts(stackRes.stack)),
       },
     };
   } finally {

@@ -281,6 +281,8 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   skipped?: number,
  *   flaky?: number,
  *   total?: number,
+ *   results?: readonly string[],
+ *   tested_build?: string,
  *   path?: string,
  * }} NextViewExecution
  */
@@ -300,6 +302,7 @@ import { EDGE_ACTION } from "./schema.mjs";
 /**
  * Pre-scrubbed ecosystem summary model consumed by `renderNextHtml`.
  * @typedef {{
+ *   no_rules?: boolean,
  *   uncovered_rules?: readonly (string | NextViewUncoveredRule)[],
  *   open_audits?: readonly NextViewOpenAudit[],
  *   pending_code_audits?: readonly NextViewOpenAudit[],
@@ -309,6 +312,8 @@ import { EDGE_ACTION } from "./schema.mjs";
  *   latest_executions?: readonly NextViewExecution[],
  *   unpublished_bugs?: readonly NextViewBug[],
  *   unautomated_cases?: number,
+ *   never_automated_cases?: number,
+ *   unkeyed_tests?: number | null,
  *   by_priority?: { P0: number, P1: number, P2: number, P3: number, unclassified: number },
  *   unclassified_cases?: number,
  * }} NextViewModel
@@ -1485,6 +1490,26 @@ function formatNextNoticeHtml(notice) {
 }
 
 /**
+ * The ways to start a project that has no Rules. Tests without a key start it at `/qa-adopt`,
+ * anything else (an unknown count included) at `/qa-audit`.
+ * @param {number | null} unkeyedTests
+ * @returns {string}
+ */
+function renderFirstStep(unkeyedTests) {
+  const audit = "/qa-audit <TASK-ID>";
+  const adopt = "/qa-adopt <feature>";
+  const code = (/** @type {string} */ command) => `<code>${escapeHtml(command)}</code>`;
+  return renderSection("First Step", [
+    `<p>No Feature has a Rule yet. Start with ${code(unkeyedTests !== null && unkeyedTests > 0 ? adopt : audit)}.</p>`,
+    "<ul>",
+    `<li>${code(audit)} for a task or ticket</li>`,
+    `<li>${code("/qa-deep-dive <feature>")} for written requirements</li>`,
+    `<li>${code(adopt)} for existing automated tests</li>`,
+    "</ul>",
+  ].join("\n"), true);
+}
+
+/**
  * Renders a zero-JS, strict-CSP HTML view for `/qa-next` ecosystem status.
  * Callers must pass pre-scrubbed model and metadata strings (`scrubText` before calling).
  * @param {NextViewModel} preScrubbedModel
@@ -1511,11 +1536,15 @@ export function renderNextHtml(preScrubbedModel, meta) {
   const latestExecutions = [...(preScrubbedModel.latest_executions ?? [])].sort((a, b) => byCodeUnit(a.run_id, b.run_id));
   const unpublishedBugs = [...(preScrubbedModel.unpublished_bugs ?? [])].sort((a, b) => byCodeUnit(a.id, b.id));
   const unautomatedCases = preScrubbedModel.unautomated_cases ?? 0;
+  const neverAutomatedCases = preScrubbedModel.never_automated_cases ?? 0;
+  const unkeyedTests = preScrubbedModel.unkeyed_tests ?? null;
   const unclassifiedCases = preScrubbedModel.unclassified_cases ?? preScrubbedModel.by_priority?.unclassified ?? 0;
 
   const actionItems = uncoveredRules.length + openAudits.length + openPlans.length + unpublishedBugs.length + notices.length;
   const statusLabel = actionItems > 0 ? "actionable" : "clear";
   const statusClass = actionItems > 0 ? "badge-p1" : "badge-clean";
+  const pending = actionItems > 0 || latestExecutions.some((e) => (e.failed ?? 0) > 0);
+  const firstStep = preScrubbedModel.no_rules === true && !pending ? renderFirstStep(unkeyedTests) : "";
   const banner = renderProvenanceBanner("QA Next Steps", statusLabel, statusClass, { ...meta, archived: false });
 
   const stats = [
@@ -1528,6 +1557,8 @@ export function renderNextHtml(preScrubbedModel, meta) {
     `  <div class="stat"><div class="stat-label">Latest Executions</div><div class="stat-value">${escapeHtml(latestExecutions.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Unpublished Bugs</div><div class="stat-value">${escapeHtml(unpublishedBugs.length)}</div></div>`,
     `  <div class="stat"><div class="stat-label">Unautomated Cases</div><div class="stat-value">${escapeHtml(unautomatedCases)}</div></div>`,
+    ...(neverAutomatedCases === 0 ? [] : [`  <div class="stat"><div class="stat-label">Never Automated</div><div class="stat-value">${escapeHtml(neverAutomatedCases)}</div></div>`]),
+    ...(unkeyedTests === null ? [] : [`  <div class="stat"><div class="stat-label">Tests Without a Key</div><div class="stat-value">${escapeHtml(unkeyedTests)}</div></div>`]),
     `  <div class="stat"><div class="stat-label">Unclassified Cases</div><div class="stat-value">${escapeHtml(unclassifiedCases)}</div></div>`,
     "</section>",
   ].join("\n");
@@ -1646,10 +1677,10 @@ export function renderNextHtml(preScrubbedModel, meta) {
         return [
           "<tr>",
           `  <td><code>${escapeHtml(e.run_id)}</code></td>`,
-          `  <td><code>${escapeHtml(e.target ?? "none")}</code> / <code>${escapeHtml(e.mode ?? "none")}</code></td>`,
+          `  <td><code>${escapeHtml(e.target ?? "none")}</code> / <code>${escapeHtml(e.mode ?? "none")}</code>${e.tested_build ? `<br>${escapeHtml(e.tested_build)}` : ""}</td>`,
           `  <td><code>${escapeHtml(e.finished_at ?? "none")}</code></td>`,
           `  <td>${dirtyBadge}</td>`,
-          `  <td><code>${escapeHtml(results)}</code></td>`,
+          `  <td><code>${escapeHtml(results)}</code>${(e.results ?? []).map((line) => `<br>${escapeHtml(line)}`).join("")}</td>`,
           `  <td>${e.path ? `<code>${escapeHtml(e.path)}</code>` : '<span class="muted">none</span>'}</td>`,
           "</tr>",
         ].join("\n");
@@ -1680,6 +1711,7 @@ export function renderNextHtml(preScrubbedModel, meta) {
 
   const sections = [
     banner,
+    firstStep,
     stats,
     noticesHtml,
     renderSection(`Uncovered Rules (${uncoveredRules.length})`, uncoveredHtml, true),

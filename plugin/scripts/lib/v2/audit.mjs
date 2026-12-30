@@ -61,7 +61,14 @@ import {
 } from "./audit-schema.mjs";
 import { createScrubber } from "./codegen.mjs";
 import { readConventionsTopics } from "./conventions.mjs";
-import { collectUntouchedFragments, normalizeGraphChangeset } from "./feature.mjs";
+import { compilePatchSafely, compileRulePatches } from "./block-patch.mjs";
+import {
+  collectUntouchedFragments,
+  makeReadQaText,
+  mapRulePatchError,
+  normalizeGraphChangeset,
+  normalizeRulePatchFields,
+} from "./feature.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
 import { loadWorkingGraph } from "./graph-index.mjs";
 import { writeHtmlSnapshot } from "./html-snapshot.mjs";
@@ -100,7 +107,7 @@ export { AUDIT_REFUSAL_CODES };
  *   exists: (path: string) => boolean,
  *   readFile: (path: string, encoding: "utf8") => string,
  *   readdir: (path: string, options: { withFileTypes: true }) => Array<{ name: string, isFile(): boolean, isDirectory(): boolean }>,
- *   writeQa: (input: { root: string, writes: readonly { path: string, content: string }[], deletes?: readonly string[] }) => { ok: true, written: string[], deleted: string[] } | { ok: false, refusal: AuditRefusal },
+ *   writeQa: (input: { root: string, writes: readonly { path: string, content: string }[], deletes?: readonly string[], expect_hashes?: Readonly<Record<string, string | null>> }) => { ok: true, written: string[], deleted: string[] } | { ok: false, refusal: AuditRefusal },
  * }} AuditFsDeps
  */
 
@@ -2409,8 +2416,19 @@ function findBlockingConflict(findings, writes, settlements, changes, afterGraph
   return null;
 }
 
+/** @type {ReadonlySet<string>} */
+const AUDIT_SETTLE_KEYS = new Set([
+  "writes",
+  "upsert_rules",
+  "retire",
+  "expect_hashes",
+  "settlements",
+  "dismiss_impacts",
+  "decisions",
+]);
+
 /**
- * Executes `qa.mjs audit settle <task-id> --input <file>`.
+ * Executes `qa.mjs audit settle <task-id> --input <file> [--allow-unsettled-rule-edits]`.
  * @param {AuditDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
@@ -2432,9 +2450,28 @@ function runSettle(deps, [taskId], ctx) {
       hint: "`upsert_impacts` is not allowed in `audit settle`; use `audit reconcile` to add or update impacts, or `dismiss_impacts` to retire them.",
     });
   }
+  if (input.deletes !== undefined) {
+    return refuse({
+      code: "invalid_input",
+      field: "deletes",
+      hint: "`deletes` is not allowed in `audit settle`; use `retire` to remove Rules or `feature write` to delete files.",
+    });
+  }
+  for (const key of Object.keys(input)) {
+    if (!AUDIT_SETTLE_KEYS.has(key)) {
+      return refuse({
+        code: "invalid_input",
+        field: key,
+        hint: `Unknown field \`${key}\` in \`audit settle\` payload.`,
+      });
+    }
+  }
 
-  const writesRes = normalizeGraphChangeset(ctx.root, input.writes, undefined, false);
+  const writesRes = normalizeGraphChangeset(ctx.root, input.writes ?? [], undefined, false);
   if (!writesRes.ok) return refuse(writesRes.refusal);
+
+  const patches = normalizeRulePatchFields(input.expect_hashes, input.upsert_rules, input.retire);
+  if (!patches.ok) return refuse(patches.refusal);
 
   const settlementsRes = validateSettlements(doc.findings, doc.verified, input.settlements);
   if (!settlementsRes.ok) return refuse(settlementsRes.refusal);
@@ -2461,12 +2498,31 @@ function runSettle(deps, [taskId], ctx) {
   const working = deps.fs ? loadWorkingGraph(ctx.root, deps.fs) : loadWorkingGraph(ctx.root);
   if ("refusal" in working) return refuse(working.refusal);
 
+  let allRuleWrites = [...writesRes.writes];
+  if (patches.upsertRules.length > 0 || patches.retireIds.length > 0) {
+    const safeCompiled = compilePatchSafely(
+      () =>
+        compileRulePatches({
+          upsertRules: patches.upsertRules,
+          retireIds: patches.retireIds,
+          graph: working.graph,
+          readText: makeReadQaText(ctx.root, deps.fs),
+          wholeFilePaths: writesRes.writes.map((w) => w.path),
+        }),
+      "Rules",
+    );
+    if (!safeCompiled.ok) return refuse(safeCompiled.refusal);
+    const compiled = safeCompiled.value;
+    if (!compiled.ok) return refuse(mapRulePatchError(compiled.error));
+    allRuleWrites = [...allRuleWrites, ...compiled.writes];
+  }
+
   // Pre-write Rule-drift check: refuse if any feature being settled has a stored `rules:<feature>`
   // digest that already disagrees with pre-write on-disk `rules.md`.
   const prevDigestMap = parseDigestEntries(doc.input_digests);
   /** @type {string[]} */
   const settleFeatureCandidates = [];
-  for (const w of writesRes.writes) {
+  for (const w of allRuleWrites) {
     const fk = fileKind(w.path);
     if (fk) settleFeatureCandidates.push(fk.feature);
   }
@@ -2494,11 +2550,11 @@ function runSettle(deps, [taskId], ctx) {
     }
   }
 
-  const modifiedRelPaths = writesRes.writes.map((w) => w.path);
+  const modifiedRelPaths = allRuleWrites.map((w) => w.path);
   const untouched = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
   if (!untouched.ok) return refuse(untouched.refusal);
   const untouchedFragments = untouched.fragments;
-  const nextFragments = writesRes.writes.map((w) => parseFile(w.path, w.content));
+  const nextFragments = allRuleWrites.map((w) => parseFile(w.path, w.content));
 
   const existingSettledIds = [
     ...doc.findings.flatMap((f) => settledRuleIds(f.status)),
@@ -2520,7 +2576,7 @@ function runSettle(deps, [taskId], ctx) {
   });
 
   const changes = compareRules(working.graph, ruleCheck.graph);
-  const conflictRefusal = findBlockingConflict(doc.findings, writesRes.writes, settlementsRes.settlements, changes, ruleCheck.graph);
+  const conflictRefusal = findBlockingConflict(doc.findings, allRuleWrites, settlementsRes.settlements, changes, ruleCheck.graph);
   if (conflictRefusal) return refuse(conflictRefusal);
 
   if (ruleCheck.missingSettlementRules.length > 0) {
@@ -2550,6 +2606,25 @@ function runSettle(deps, [taskId], ctx) {
     });
   }
 
+  const allowUnsettledRuleEdits = ctx.options["allow-unsettled-rule-edits"] === true;
+  const incomingSettlementRuleIds = new Set(settlementsRes.settlements.flatMap((s) => s.rule_ids));
+  const unfencedChanges = changes.filter((c) => !incomingSettlementRuleIds.has(c.id));
+  if (!allowUnsettledRuleEdits && unfencedChanges.length > 0) {
+    const unfencedIds = unfencedChanges.map((c) => c.id);
+    return refuse({
+      code: "unsettled_rule_edit",
+      task_id: doc.task_id,
+      rule_ids: unfencedIds,
+      unfenced_rules: unfencedChanges.map((c) => ({
+        id: c.id,
+        class: c.class,
+        feature: c.feature.target ?? c.feature.base,
+        ...(c.changed_fields.length > 0 && { changed_fields: c.changed_fields }),
+      })),
+      hint: `Rule edit(s) outside \`settlements\` (${unfencedIds.join(", ")}) require settling those Rules in \`settlements\` or passing \`--allow-unsettled-rule-edits\`.`,
+    });
+  }
+
   /** @type {Map<string, string[]>} */
   const settleById = new Map();
   for (const s of settlementsRes.settlements) settleById.set(s.id, s.rule_ids);
@@ -2570,7 +2645,7 @@ function runSettle(deps, [taskId], ctx) {
 
   /** @type {string[]} */
   const touchedFeaturesFromRun = [];
-  for (const w of writesRes.writes) {
+  for (const w of allRuleWrites) {
     const fk = fileKind(w.path);
     if (fk) touchedFeaturesFromRun.push(fk.feature);
   }
@@ -2594,7 +2669,7 @@ function runSettle(deps, [taskId], ctx) {
   // their post-write content, keeping foreign features' digests untouched.
   /** @type {Map<string, string>} */
   const writtenRuleContentByFeature = new Map();
-  for (const w of writesRes.writes) {
+  for (const w of allRuleWrites) {
     const fk = fileKind(w.path);
     if (!fk || fk.kind !== "rule") continue;
     writtenRuleContentByFeature.set(fk.feature, w.content);
@@ -2645,7 +2720,8 @@ function runSettle(deps, [taskId], ctx) {
 
   const writeRes = deps.fs.writeQa({
     root: ctx.root,
-    writes: [...writesRes.writes, { path: relPath, content: rendered.text }],
+    writes: [...allRuleWrites, { path: relPath, content: rendered.text }],
+    ...(patches.expectHashes !== undefined && { expect_hashes: patches.expectHashes }),
   });
   if (!writeRes.ok) return refuse(writeRes.refusal);
 
@@ -2994,7 +3070,7 @@ function runView(deps, [taskId], ctx) {
  */
 export function auditMode(deps = AUDIT_DEFAULT_DEPS) {
   return {
-    usage: "audit <init <task-id> [--input <file>] | check <task-id> [--summary] | digest <task-id> [--source <slug>=<path>...] [--repos <slug>...] [--base <ref-or-slug=ref>...] [--head <ref-or-slug=ref>...] [--committed-only] [--code-less] [--input <file>] | reconcile <task-id> --input <file> [--source <slug>=<path>...] | settle <task-id> --input <file> | deferred [--feature <slug>] | view <task-id> [--release <release-id>] [--source <slug>=<path>...]>",
+    usage: "audit <init <task-id> [--input <file>] | check <task-id> [--summary] | digest <task-id> [--source <slug>=<path>...] [--repos <slug>...] [--base <ref-or-slug=ref>...] [--head <ref-or-slug=ref>...] [--committed-only] [--code-less] [--input <file>] | reconcile <task-id> --input <file> [--source <slug>=<path>...] | settle <task-id> --input <file> [--allow-unsettled-rule-edits] | deferred [--feature <slug>] | view <task-id> [--release <release-id>] [--source <slug>=<path>...]>",
     actions: {
       init: {
         usage: "audit init <task-id> [--input <file>]",
@@ -3029,8 +3105,8 @@ export function auditMode(deps = AUDIT_DEFAULT_DEPS) {
         run: (args, ctx) => runReconcile(deps, args, ctx),
       },
       settle: {
-        usage: "audit settle <task-id> --input <file>",
-        options: { input: "value" },
+        usage: "audit settle <task-id> --input <file> [--allow-unsettled-rule-edits]",
+        options: { input: "value", "allow-unsettled-rule-edits": "flag" },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runSettle(deps, args, ctx),
       },

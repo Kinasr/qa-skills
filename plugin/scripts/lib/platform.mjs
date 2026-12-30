@@ -2,7 +2,7 @@
 // Platform boundary for non-git child process resolution.
 // Every non-git spawn caller asks this module so POSIX keeps byte-for-byte identity while
 // win32 enforces Node-only execution for Node CLIs and an allow-listed cmd.exe boundary
-// exclusively for Gradle and Maven batch wrappers.
+// exclusively for Gradle and Maven batch wrappers and a project's own test command.
 import { spawnSync } from "node:child_process";
 import { win32 } from "node:path";
 import { spawnBatchWin32 } from "./platform-batch.mjs";
@@ -188,7 +188,7 @@ export function platformRefusalFacts(refusal, extra = {}) {
  */
 
 /**
- * Request to `spawnBatchWrapper` (reserved for Gradle and Maven runners).
+ * Request to `spawnBatchWrapper` (reserved for the Gradle, Maven and own-command runners).
  * @template [TOptions=PlatformRunnerOptions]
  * @typedef {{
  *   file: string,
@@ -293,7 +293,7 @@ export function spawnNodeCli(request, context = {}) {
 }
 
 /**
- * Resolve a Gradle or Maven batch wrapper invocation behind the win32 `cmd.exe` allow-list.
+ * Resolve a Gradle, Maven or own-command invocation behind the win32 `cmd.exe` allow-list.
  * On POSIX, returns the request's `file`, `args`, and `options` unchanged.
  * @template [TOptions=PlatformRunnerOptions]
  * @param {BatchWrapperRequest<TOptions>} request

@@ -1,19 +1,22 @@
 // @ts-check
 // Pure fail-closed `--proof <file>` verification engine (Wave 3b §6):
 // raw `### tc_<8>` block comparison, transitive `depends_on` Rule neighborhood stability,
-// automation/case pass qualification, and Checks (a)/(b)/(c). No I/O.
-import { splitFile } from "../markdown.mjs";
+// automation/case pass qualification, and Checks (a)/(b)/(c). A manual pass counts only for the text it
+// was run with, and only when every mock was named (`manualPassProblems`, ADR-0096). A "Repeat for" case passes only with
+// every row of its table passed, and a failed or blocked row holds only the Rules it checks. No I/O.
+import { scanBlocks } from "./block-scan.mjs";
+import { caseDigest } from "./case-digest.mjs";
 import { byCodeUnit, inbound, lookup, outbound, union } from "./graph.mjs";
-import { CASE_ID } from "./keys.mjs";
-import { normalizeText } from "./parse.mjs";
 import { compareRules } from "./rule-compare.mjs";
-import { fileKind, stripCaseYamlKeys, toPosix } from "./schema.mjs";
+import { caseRows, heldRules, rowShortfalls, worstStatus } from "./row-results.mjs";
+import { fileKind, toPosix } from "./schema.mjs";
 import { collectCaseNeighborhood, findBlockingAuditRegressions } from "./plan-engine.mjs";
 
 /** @import { Graph } from "./graph.mjs" */
 /** @import { AuditDoc } from "./audit-parse.mjs" */
 /** @import { AutomationProofEntry, CaseProofEntry, ProofPayload } from "./plan-schema.mjs" */
 /** @import { CaseProofVerdict } from "./plan-engine.mjs" */
+/** @import { RepeatSection } from "./repeat-table.mjs" */
 
 /**
  * Canonical `### tc_<8>` Markdown block slice extracted from a `.qa/features/<f>/<scenario>.md` file.
@@ -35,11 +38,9 @@ import { collectCaseNeighborhood, findBlockingAuditRegressions } from "./plan-en
  *   targetRawBlocks: ReadonlyMap<string, RawCaseBlock> | Readonly<Record<string, RawCaseBlock>>,
  *   audits: readonly AuditDoc[],
  *   planCases: readonly { id: string, feature?: string, automates?: readonly string[] }[],
+ *   version?: number,
  * }} VerifyPlanProofInput
  */
-
-const HEADING = /^### (.*)$/;
-const SECTION_BOUNDARY = /^#{1,2}(?:\s|$)/;
 
 /**
  * Extracts `{ feature, rawBlock }` slices for every `### tc_<8>` block in a case scenario file,
@@ -55,36 +56,48 @@ export function extractRawCaseBlocks(relPath, text) {
   const blocks = new Map();
   if (file?.kind !== "case") return blocks;
 
-  const normalized = normalizeText(text);
-  const lines = normalized.split("\n");
-  const split = splitFile(normalized);
-  const fences = split.elements.filter((el) => el.kind === "fence");
-  const bodyFrom = split.frontmatter ? split.frontmatter.endLine : 0;
-  const isFenced = (/** @type {number} */ idx) => fences.some((f) => idx >= f.line - 1 && idx <= f.endLine - 1);
-  const starts = split.elements
-    .filter((el) => el.kind === "heading" && el.level === 3 && HEADING.test(lines[el.line - 1]))
-    .map((el) => el.line - 1);
-  /** @type {number[]} */
-  const stops = [];
-  if (!(lines[0] === "---" && split.frontmatter === null)) {
-    for (let i = bodyFrom; i < lines.length; i++) {
-      if (!isFenced(i) && SECTION_BOUNDARY.test(lines[i])) stops.push(i);
-    }
-  }
-
-  for (let n = 0; n < starts.length; n++) {
-    const start = starts[n];
-    const nextStart = n + 1 < starts.length ? starts[n + 1] : lines.length;
-    const nextStop = stops.find((s) => s > start) ?? lines.length;
-    const end = Math.min(nextStart, nextStop);
-    const heading = (/** @type {RegExpMatchArray} */ (lines[start].match(HEADING)))[1].trim();
-    const id = heading.split(/\s+/)[0] ?? "";
-    if (!CASE_ID.test(id) || blocks.has(id)) continue;
-    const rawBlock = lines.slice(start, end).join("\n").replace(/\n+$/, "");
-    blocks.set(id, { feature: file.feature, rawBlock });
+  const scanned = scanBlocks(text);
+  for (const block of scanned.blocks) {
+    if (block.kind !== "case" || !block.isValidId || blocks.has(block.id)) continue;
+    blocks.set(block.id, { feature: file.feature, rawBlock: block.rawBlock });
   }
 
   return blocks;
+}
+
+/**
+ * Why a manual pass can't count, each with what to do about it.
+ * @type {Readonly<Record<"case_digest_missing" | "case_digest_differs" | "mock_not_named", string>>}
+ */
+export const MANUAL_PASS_PROBLEMS = Object.freeze({
+  case_digest_missing: "The record of this pass doesn't say which text was run: an older version of qa-skills made it, or it was written by hand. Run the whole Test Case again with `/qa-execute`, by its ID. `--rerun` keeps a pass, so it doesn't help here.",
+  case_digest_differs: "This pass was run with another text than the Test Case has at the released commit. Commit the text you want to release, or undo its change, then run the whole Test Case again with `/qa-execute`, by its ID. `--rerun` keeps a pass, so it doesn't help here.",
+  mock_not_named: "The Tester mocked an endpoint that neither the Test Case nor the team's Conventions name, so this pass doesn't show how the application works. The record lists it under `routes` with `named: false`. Write the endpoint's path in the Test Case or in the Conventions and commit it, or see that the run needs no such mock, then run the whole Test Case again with `/qa-execute`, by its ID. `--rerun` keeps a pass, so it doesn't help here.",
+});
+
+/**
+ * Why a manual pass doesn't count for the released commit: the one place that decides it. Empty when
+ * it counts, and for a result that is no pass, which is judged by its status. Every result that gives
+ * a row must have been run with the text at that commit, and with no mock that nothing named. A row the table doesn't have counts for nothing.
+ * @param {CaseProofEntry} entry
+ * @param {{ block: RawCaseBlock | null, table: RepeatSection | null }} released The Case at the
+ *   released commit, `null` when it isn't there, and its table.
+ * @returns {Array<keyof typeof MANUAL_PASS_PROBLEMS>}
+ */
+export function manualPassProblems(entry, { block, table }) {
+  if (entry.status !== "passed") return [];
+  const rows = entry.rows?.filter(({ name }) => !table || table.rows.some((row) => row.name === name));
+  const digests = [
+    ...(rows ?? []).map((row) => row.case_digest),
+    ...(!rows || entry.case_digest !== undefined ? [entry.case_digest] : []),
+  ];
+  const released = block && caseDigest(block.rawBlock);
+  /** @type {Array<keyof typeof MANUAL_PASS_PROBLEMS>} */
+  const problems = [];
+  if (digests.includes(undefined)) problems.push("case_digest_missing");
+  if (digests.some((digest) => digest !== undefined && digest !== released)) problems.push("case_digest_differs");
+  if ([...(rows ?? []), entry].some((result) => result.unnamed_mocks?.length)) problems.push("mock_not_named");
+  return problems;
 }
 
 /**
@@ -103,6 +116,7 @@ export function verifyPlanProof({
   targetRawBlocks,
   audits,
   planCases,
+  version = 0,
 }) {
   const sortedCases = [...planCases].sort((a, b) => byCodeUnit(a.id, b.id));
   /** @type {Map<string, CaseProofVerdict>} */
@@ -121,6 +135,16 @@ export function verifyPlanProof({
     for (const a of proof.automations) automationByKey.set(a.key, a);
     for (const c of proof.cases) caseById.set(c.id, c);
   }
+
+  const passProblems = (/** @type {CaseProofEntry} */ entry) => manualPassProblems(entry, {
+    block: readRawBlock(proofRawBlocks, entry.id),
+    table: caseRows(targetGraph, entry.id, version).table,
+  });
+  /** A pass that doesn't count clears no failure either, so the result it replaced stands. @param {string} id */
+  const standingResult = (id) => {
+    const entry = caseById.get(id);
+    return entry?.replaced_status && passProblems(entry).length > 0 ? { ...entry, status: entry.replaced_status } : entry;
+  };
 
   const pinHealthy = proofPinClean && proof !== null && proofGraph !== null;
 
@@ -154,7 +178,7 @@ export function verifyPlanProof({
         || !targetBlock
         || proofBlock.feature !== targetBlock.feature
         || proofBlock.feature !== tcFeature
-        || stripCaseYamlKeys(proofBlock.rawBlock, ["priority"]) !== stripCaseYamlKeys(targetBlock.rawBlock, ["priority"])
+        || caseDigest(proofBlock.rawBlock) !== caseDigest(targetBlock.rawBlock)
       ) {
         reasons.add("case_block_changed");
       }
@@ -167,25 +191,48 @@ export function verifyPlanProof({
       }
 
       // Step 4 & Check (a): Pass Qualification & Self-Failures.
+      const { table } = caseRows(targetGraph, tc.id, version);
       if (automates.length > 0) {
         for (const key of automates) {
           const entry = automationByKey.get(key);
           if (!entry) {
             reasons.add(`missing_automation_proof:${key}`);
-          } else if (entry.status !== "passed") {
+            continue;
+          }
+          if (entry.status !== "passed") {
             reasons.add(`automation_not_passed:${key}:${entry.status}`);
           }
+          // A test that reports no row names has one result, so it has no rows to check.
+          for (const { name, status } of rowShortfalls(entry, table)) {
+            reasons.add(status === null ? `automation_row_missing:${key}:${name}` : `automation_row_not_passed:${key}:${name}:${status}`);
+          }
         }
-        const caseEntry = caseById.get(tc.id);
+        // A manual pass proves nothing here, so one that doesn't count matters only for what it replaced.
+        const claimed = caseById.get(tc.id);
+        const caseEntry = standingResult(tc.id);
+        if (claimed && caseEntry !== claimed) {
+          for (const problem of passProblems(claimed)) reasons.add(problem);
+        }
         if (caseEntry && caseEntry.status !== "passed") {
           reasons.add(`case_not_passed:${caseEntry.status}`);
+        }
+        // A Tester may have re-run only some rows beside the test, so only a bad row counts here.
+        for (const { name, status } of caseEntry ? rowShortfalls(caseEntry, null) : []) {
+          reasons.add(`case_row_not_passed:${name}:${status}`);
         }
       } else {
         const caseEntry = caseById.get(tc.id);
         if (!caseEntry) {
           reasons.add("case_proof_missing");
-        } else if (caseEntry.status !== "passed") {
-          reasons.add(`case_not_passed:${caseEntry.status}`);
+        } else {
+          if (caseEntry.status !== "passed") {
+            reasons.add(`case_not_passed:${caseEntry.status}`);
+          }
+          for (const problem of passProblems(caseEntry)) reasons.add(problem);
+          if (table && !caseEntry.rows) reasons.add("case_rows_missing");
+          for (const { name, status } of rowShortfalls(caseEntry, table)) {
+            reasons.add(status === null ? `case_row_missing:${name}` : `case_row_not_passed:${name}:${status}`);
+          }
         }
       }
 
@@ -196,14 +243,15 @@ export function verifyPlanProof({
           if (edge.from === tc.id) continue;
           const sibling = lookup(targetGraph, edge.from);
           if (sibling?.kind !== "case") continue;
-          const sibCase = caseById.get(sibling.id);
-          if (sibCase && (sibCase.status === "failed" || sibCase.status === "blocked")) {
+          const of = caseRows(targetGraph, sibling.id, version);
+          if (heldRules(standingResult(sibling.id), of).has(ruleId)) {
             reasons.add(`sibling_case_failed:${sibling.id}`);
           }
           for (const key of sibling.automates) {
             const sibAuto = automationByKey.get(key);
-            if (sibAuto && (sibAuto.status === "failed" || sibAuto.status === "blocked")) {
-              reasons.add(`sibling_automation_failed:${key}:${sibAuto.status}`);
+            if (sibAuto && heldRules(sibAuto, of, { owesRows: true }).has(ruleId)) {
+              const rows = rowShortfalls(sibAuto, of.table).map(({ status }) => status ?? "blocked");
+              reasons.add(`sibling_automation_failed:${key}:${worstStatus([sibAuto.status, ...rows])}`);
             }
           }
         }

@@ -5,7 +5,7 @@
 // `audits/archive/<release-id>/plan.md`, `audits/archive/<release-id>/<TASK-ID>.md`,
 // `executions/<run-id>.md`, `bugs/<bg_8>.md`, `tracker/<feature>.json`, `tracker/published/<kind>-<id>.json`), enforces
 // archive/execution/published-bug immutability and centralized secret scanning, supports absent-`.qa/` bootstrap when writing `project.md`,
-// checks `schema_version` (`9..10` read window, `10` for priority writes), refuses legacy `features/<feature>.md`, mis-cased `Rules.md` and
+// checks `schema_version` (`9..11` read window; a write needs the version of the field it writes), refuses legacy `features/<feature>.md`, mis-cased `Rules.md` and
 // case-colliding feature folders or files, and commits atomically via `changeset.mjs:writeAll`. Zero dependency
 // on v1 `qa-write.mjs`.
 import { lstatSync, mkdirSync, readdirSync, readFileSync } from "node:fs";
@@ -16,12 +16,14 @@ import {
   scanTextForSecrets,
   validateAccessDocument,
 } from "../access-validate.mjs";
-import { writeAll } from "../changeset.mjs";
+import { findLeftovers, JOURNAL_FILE, leftoverInTheWay, recoverWrite, WRITE_WAIT_MS, writeAll } from "../changeset.mjs";
 import { parseConventions, validateConventions } from "../conventions-parse.mjs";
 import { parseYaml } from "../dialect.mjs";
+import { withTrimmedSecrets } from "../execution-guard.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { normalizeText, splitFile } from "../markdown.mjs";
 import { isContained, isSafeRelativePath, resolveRealPath, resolvesInside } from "../paths.mjs";
+import { addedCredentialLine, PLACEHOLDER_HINT } from "../secret-scan.mjs";
 import { parseAudit } from "./audit-parse.mjs";
 import { isArchivedAuditPath, isAuditPath } from "./audit-schema.mjs";
 import { parseBug } from "./bug-parse.mjs";
@@ -33,9 +35,9 @@ import { isImpactVerdictsPath, parseImpactVerdicts, renderImpactVerdicts } from 
 import { parseFile } from "./parse.mjs";
 import { parsePlan } from "./plan-parse.mjs";
 import { isArchivePath, isArchivedPlanPath, isOpenPlanPath } from "./plan-schema.mjs";
-import { LINT_CODES, featurePathRefusal, inGraph, toPosix } from "./schema.mjs";
+import { LINT_CODES, computeContentHash, featurePathRefusal, inGraph, toPosix } from "./schema.mjs";
 import { byCodeUnit } from "./graph.mjs";
-import { checkAutomationKeys, overlaySourceRepos, overlayTargets, parseLocalProject, readProject, requireWriteSchemaVersion, validateAutomationFrontmatter } from "./schema-guard.mjs";
+import { checkAutomationKeys, checkCaseFields, overlayLocalProject, parseLocalProject, readProject, requireWriteSchemaVersion, validateAutomationFrontmatter, validateExecutionSettings } from "./schema-guard.mjs";
 import {
   isPublishedLedgerPath,
   parsePublishedLedger,
@@ -53,9 +55,10 @@ import {
 /** @import { AccessCoherenceNote, AccessValidationResult, ValidatedAccessNote } from "../access-validate.mjs" */
 /** @import { ChangesetWrite } from "../changeset.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
+/** @import { KnownSecretsBundle } from "../header-credential.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
 
-export { ACCESS_VIA, checkAccessCoherence, scanTextForSecrets, validateAccessDocument };
+export { ACCESS_VIA, checkAccessCoherence, computeContentHash, scanTextForSecrets, validateAccessDocument };
 
 /**
  * @typedef {"graph" | "active_audit" | "active_plan" | "archived_plan" | "archived_audit" | "project" | "project_local" | "access" | "access_local" | "auth_example" | "conventions" | "execution" | "bug" | "tracker" | "tracker_published" | "impact_verdicts"} QaWriteKind
@@ -69,11 +72,24 @@ export { ACCESS_VIA, checkAccessCoherence, scanTextForSecrets, validateAccessDoc
  */
 
 /**
- * Input options for `writeQaV2`.
+ * One optimistic-concurrency mismatch reported by `verifyExpectHashes` or `writeQaV2`.
+ * @typedef {{ path: string, expected: string | null, actual: string | null }} ExpectHashMismatch
+ */
+
+/**
+ * Result of `verifyExpectHashes`.
+ * @typedef {{ ok: true, expected: Map<string, string | null> } | { ok: false, refusal: WriteQaRefusal }} VerifyExpectHashesResult
+ */
+
+/**
+ * Input options for `writeQaV2`. With `check_only` it refuses what it would refuse before writing,
+ * and writes nothing.
  * @typedef {{
  *   root: string,
  *   writes: readonly WriteQaEntry[],
  *   deletes?: readonly string[],
+ *   expect_hashes?: Readonly<Record<string, string | null>>,
+ *   check_only?: boolean,
  * }} WriteQaInput
  */
 
@@ -87,14 +103,90 @@ export { ACCESS_VIA, checkAccessCoherence, scanTextForSecrets, validateAccessDoc
  * @typedef {{ ok: true, written: string[], deleted: string[] } | { ok: false, refusal: WriteQaRefusal }} WriteQaResult
  */
 
+// The folders `writeQaV2` writes in: the only ones searched for an interrupted write's leftovers.
+const WRITTEN_DIRS = ["features", "audits", "plans", "executions", "bugs", "tracker"];
+const LEFTOVERS_SHOWN = 20;
+
+/**
+ * What a command reports about interrupted `.qa/` writes: `recovery` when it repaired one, and
+ * `leftover_files` when it found files it can't explain. Both are absent when there is nothing to say.
+ * @typedef {{
+ *   recovery?: { outcome: "put_back" | "cleaned_up", files: string[], message: string },
+ *   leftover_files?: { files: { path: string, missing: boolean }[], total: number, message: string },
+ * }} QaRecoveryNotes
+ */
+
+/**
+ * Repairs an interrupted `.qa/` write before a command reads anything (ADR-0094). With no journal it
+ * costs one file check, and with `listLeftovers` a listing of the folders this module writes in.
+ * @param {string} root
+ * @param {{ listLeftovers?: boolean }} [options]
+ * @returns {{ ok: true, notes: QaRecoveryNotes } | { ok: false, refusal: WriteQaRefusal }}
+ */
+export function recoverQaV2(root, { listLeftovers = true } = {}) {
+  const result = recoverWrite(root);
+  if (result.status === "busy") {
+    return fail(
+      "qa_write_in_progress",
+      `Another command is writing this \`.qa/\` folder${result.pid === null ? "" : ` (process ${result.pid})`}, and it did not finish within ${WRITE_WAIT_MS / 1000} seconds. Run this command again when it has.`,
+      { ...(result.pid !== null && { pid: result.pid }) },
+    );
+  }
+  if (result.status === "edited") {
+    return fail(
+      "qa_write_interrupted_edited",
+      "An earlier `.qa/` write was interrupted, and these files were edited since, so nothing was changed. Move your version of each one somewhere else, run this command again to repair the write, then put your changes back.",
+      { path: result.files[0], files: result.files },
+    );
+  }
+  if (result.status === "invalid" || result.status === "failed") {
+    const why = result.status === "invalid" ? `Its journal can't be used: ${result.reason}.` : `The repair failed: ${result.reason}.`;
+    return fail("qa_write_repair_failed", `An earlier \`.qa/\` write was interrupted. ${why} Fix that and run this command again.`, {
+      path: JOURNAL_FILE,
+      reason: result.reason,
+    });
+  }
+
+  /** @type {QaRecoveryNotes} */
+  const notes = {};
+  if (result.status === "recovered") {
+    notes.recovery = {
+      outcome: result.outcome,
+      files: result.files,
+      message: result.outcome === "put_back"
+        ? "An earlier command was interrupted while it wrote these files. They are back as they were before it: run that command again."
+        : "An earlier command was interrupted just after it wrote these files. They are complete, and its temporary files were removed.",
+    };
+  }
+  const leftovers = listLeftovers ? findLeftovers(root, WRITTEN_DIRS) : [];
+  if (leftovers.length > 0) {
+    notes.leftover_files = {
+      files: leftovers.slice(0, LEFTOVERS_SHOWN),
+      total: leftovers.length,
+      message: "An older version may have left these files when a write was interrupted. Nothing was changed. A `.qa-init-aside` file is the earlier version of the file it is named after: when that file is missing, rename it back. Delete the others once you have checked them.",
+    };
+  }
+  return { ok: true, notes };
+}
+
 /**
  * Synchronously validates and atomically writes/deletes `.qa/`-relative files.
  * @param {WriteQaInput} input
+ * @param {{ writeAllImpl?: typeof writeAll }} [deps]
  * @returns {WriteQaResult}
  */
-export function writeQaV2({ root, writes, deletes = [] }) {
+export function writeQaV2({ root, writes, deletes = [], expect_hashes, check_only = false }, deps = {}) {
   if (typeof root !== "string" || root.length === 0 || !Array.isArray(writes) || !Array.isArray(deletes)) {
-    return fail("invalid_input", "`writeQaV2` requires `{ root, writes, deletes? }`.");
+    return fail("invalid_input", "`writeQaV2` requires `{ root, writes, deletes?, expect_hashes? }`.");
+  }
+  if (
+    expect_hashes !== undefined &&
+    (typeof expect_hashes !== "object" || expect_hashes === null || Array.isArray(expect_hashes))
+  ) {
+    return fail(
+      "invalid_input",
+      "`expect_hashes` must be a plain object mapping `.qa/`-relative paths to 64-char hex SHA-256 hashes or `null`.",
+    );
   }
 
   for (const entry of writes) {
@@ -140,7 +232,7 @@ export function writeQaV2({ root, writes, deletes = [] }) {
   const seenDeletes = new Set();
   /** @type {Map<string, string>} */
   const seenArchiveReleases = new Map();
-  /** @type {Array<{ path: string, content: string, absent?: boolean, kind: QaWriteKind, existsCode: QaExistsCode }>} */
+  /** @type {Array<{ path: string, content: string, absent?: boolean, absentFromExpectHash?: boolean, kind: QaWriteKind, existsCode: QaExistsCode }>} */
   const normalizedWrites = [];
   /** @type {string[]} */
   const normalizedDeletes = [];
@@ -223,13 +315,23 @@ export function writeQaV2({ root, writes, deletes = [] }) {
     }
   }
 
+  /** @type {Map<string, string | null>} */
+  let verifiedExpectHashes = new Map();
+  if (expect_hashes !== undefined) {
+    const expectCheck = verifyExpectHashes(root, expect_hashes);
+    if (!expectCheck.ok) return { ok: false, refusal: expectCheck.refusal };
+    verifiedExpectHashes = expectCheck.expected;
+  }
+
   const existingProjectText = rootExists ? readOrNull(join(root, "project.md")) : null;
   if (existingProjectText !== null) {
     const existingRead = readProject(existingProjectText);
     if ("refusal" in existingRead) return { ok: false, refusal: existingRead.refusal };
   }
 
-  const knownSecrets = safeLoadKnownSecrets(root);
+  const { entries: knownSecrets, headerNames } = safeLoadKnownSecrets(root);
+  const addedSecret = addedGraphCredential(root, normalizedWrites, normalizedDeletes, knownSecrets, headerNames);
+  if (addedSecret !== null) return { ok: false, refusal: addedSecret };
   const stagedProjectWrite = normalizedWrites.find((w) => w.kind === "project") ?? null;
 
   /** @type {Project} */
@@ -282,6 +384,19 @@ export function writeQaV2({ root, writes, deletes = [] }) {
     }
   }
 
+  for (const w of normalizedWrites) {
+    if (w.absent !== true && statNoFollow(join(root, w.path))?.isDirectory()) {
+      return fail("write_failed", `Path \`${w.path}\` exists and is not a regular file.`, { path: w.path });
+    }
+  }
+
+  if (check_only) {
+    const blocked = leftoverInTheWay(root, [...normalizedWrites.map((w) => w.path), ...normalizedDeletes]);
+    if (blocked === null) return { ok: true, written: [], deleted: [] };
+    const reason = `${blocked.leftover} is in the way`;
+    return fail("write_failed", `nothing was written: ${reason}`, { reason, path: blocked.path });
+  }
+
   if (!rootExists) {
     try {
       mkdirSync(root, { recursive: true });
@@ -299,16 +414,89 @@ export function writeQaV2({ root, writes, deletes = [] }) {
     }
   }
 
+  /** @type {Map<string, string | null>} */
+  const lowerExpect = new Map([...verifiedExpectHashes.entries()].map(([p, h]) => [p.toLowerCase(), h]));
+  /** @type {Map<string, string | null>} */
+  const writeAllExpectHashes = new Map();
+  for (const w of normalizedWrites) {
+    const lower = w.path.toLowerCase();
+    if (!lowerExpect.has(lower)) continue;
+    const expectedHash = lowerExpect.get(lower) ?? null;
+    writeAllExpectHashes.set(w.path, expectedHash);
+    if (expectedHash === null && w.absent !== true) {
+      w.absent = true;
+      w.absentFromExpectHash = true;
+    }
+  }
+  for (const d of normalizedDeletes) {
+    const lower = d.toLowerCase();
+    if (!lowerExpect.has(lower)) continue;
+    writeAllExpectHashes.set(d, lowerExpect.get(lower) ?? null);
+  }
+
   /** @type {ChangesetWrite[]} */
   const mappedWrites = normalizedWrites.map((w) => ({
     path: w.path,
     text: w.content,
     ...(w.absent !== undefined && { absent: w.absent }),
   }));
-  const commit = writeAll(root, { writes: mappedWrites, deletes: normalizedDeletes });
+  const writeAllImpl = deps.writeAllImpl ?? writeAll;
+  const commit = writeAllImpl(root, {
+    writes: mappedWrites,
+    deletes: normalizedDeletes,
+    ...(writeAllExpectHashes.size > 0 && { expectHashes: writeAllExpectHashes }),
+  });
   if (commit.error) {
+    if (commit.code === "ESYMLINK") {
+      return fail("path_traversal", commit.error, {
+        reason: commit.reason ?? commit.error,
+        ...(commit.path !== undefined && { path: commit.path }),
+      });
+    }
+    if (commit.code === "ENOTFILE") {
+      return fail("write_failed", commit.error, {
+        reason: commit.reason ?? commit.error,
+        ...(commit.path !== undefined && { path: commit.path }),
+      });
+    }
+    if (commit.code === "ECONCURRENT") {
+      const relPath = commit.path ?? "";
+      const expected = commit.expected ?? null;
+      const actual = commit.actual ?? null;
+      return fail(
+        "concurrent_modification",
+        `On-disk \`.qa/\` file(s) changed since they were read (${relPath}); re-read current state and retry.`,
+        {
+          path: relPath,
+          expected,
+          actual,
+          mismatches: [{ path: relPath, expected, actual }],
+        },
+      );
+    }
     if (commit.code === "EEXIST") {
       const matched = normalizedWrites.find((w) => w.path === commit.path);
+      if (matched?.absentFromExpectHash) {
+        const abs = join(root, ...matched.path.split("/"));
+        const st = statNoFollow(abs);
+        if (st?.isSymbolicLink()) {
+          return fail("path_traversal", `Path \`${matched.path}\` traverses a symbolic link.`, { path: matched.path });
+        }
+        if (st !== null && !st.isFile()) {
+          return fail("write_failed", `Path \`${matched.path}\` exists and is not a regular file.`, { path: matched.path });
+        }
+        const actual = st !== null ? computeContentHash(readFileSync(abs)) : null;
+        return fail(
+          "concurrent_modification",
+          `On-disk \`.qa/\` file(s) changed since they were read (${matched.path}); re-read current state and retry.`,
+          {
+            path: matched.path,
+            expected: null,
+            actual,
+            mismatches: [{ path: matched.path, expected: null, actual }],
+          },
+        );
+      }
       const existsCode = matched?.existsCode ?? existsCodeForPath(commit.path);
       return fail(existsCode, commit.error, {
         reason: commit.reason ?? commit.error,
@@ -326,6 +514,179 @@ export function writeQaV2({ root, writes, deletes = [] }) {
     written: mappedWrites.map((w) => w.path),
     deleted: normalizedDeletes,
   };
+}
+
+/**
+ * Validates `expect_hashes` keys and values (canonical `.qa/`-relative POSIX paths, no `.qa/` or `./`
+ * prefixes, no backslashes or empty/`.`/`..` segments, allowlist & feature-layout enforcement,
+ * symlink/non-file guards, case-insensitive uniqueness) and verifies each expected raw-byte SHA-256
+ * hash (or `null` for absent files) against on-disk state under `root`.
+ * @param {string} root
+ * @param {Readonly<Record<string, string | null>> | undefined} expectHashes
+ * @returns {VerifyExpectHashesResult}
+ */
+export function verifyExpectHashes(root, expectHashes) {
+  if (typeof root !== "string" || root.length === 0) {
+    return { ok: false, refusal: makeRefusal("invalid_input", "`verifyExpectHashes` requires a non-empty `root` path.") };
+  }
+  if (expectHashes === undefined) {
+    return { ok: true, expected: new Map() };
+  }
+  if (typeof expectHashes !== "object" || expectHashes === null || Array.isArray(expectHashes)) {
+    return {
+      ok: false,
+      refusal: makeRefusal(
+        "invalid_input",
+        "`expect_hashes` must be a plain object mapping `.qa/`-relative paths to 64-char hex SHA-256 hashes or `null`.",
+      ),
+    };
+  }
+
+  const rootStat = statNoFollow(root);
+  if (rootStat !== null) {
+    if (rootStat.isSymbolicLink()) {
+      return { ok: false, refusal: makeRefusal("path_traversal", "Root `.qa/` path cannot be a symbolic link.", { path: root }) };
+    }
+    if (!rootStat.isDirectory()) {
+      return { ok: false, refusal: makeRefusal("write_failed", "Root `.qa/` path exists and is not a directory.", { path: root }) };
+    }
+  }
+  const rootExists = rootStat !== null;
+
+  /** @type {{ ancestor: string, ancestorReal: string, rootReal: string } | null} */
+  let pendingRoot = null;
+  if (!rootExists) {
+    const checkedRoot = checkAbsentRootAncestor(root);
+    if ("refusal" in checkedRoot) return { ok: false, refusal: checkedRoot.refusal };
+    pendingRoot = checkedRoot;
+  }
+
+  const entries = Object.entries(expectHashes).sort(([a], [b]) => byCodeUnit(a, b));
+  /** @type {Set<string>} */
+  const seenKeys = new Set();
+  /** @type {Map<string, string | null>} */
+  const expectedMap = new Map();
+
+  for (const [rawKey, expectedValue] of entries) {
+    if (!isSafeRelativePath(rawKey)) {
+      return { ok: false, refusal: makeRefusal("path_traversal", `Unsafe path \`${rawKey}\` in \`expect_hashes\`.`, { path: rawKey }) };
+    }
+    if (rawKey.includes("\\")) {
+      return {
+        ok: false,
+        refusal: makeRefusal("invalid_input", `Path \`${rawKey}\` in \`expect_hashes\` must use POSIX \`/\` separators.`, {
+          path: rawKey,
+        }),
+      };
+    }
+    if (
+      rawKey === ".qa" ||
+      rawKey.startsWith(".qa/") ||
+      rawKey === "." ||
+      rawKey.startsWith("./") ||
+      rawKey.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      return {
+        ok: false,
+        refusal: makeRefusal(
+          "invalid_input",
+          `Path \`${rawKey}\` in \`expect_hashes\` must be a canonical \`.qa/\`-relative path without \`.qa/\`, \`./\`, or empty/\`.\`/\`..\` segments.`,
+          { path: rawKey },
+        ),
+      };
+    }
+
+    const safe = checkSafetyAndConfinement(root, rawKey, pendingRoot);
+    if ("refusal" in safe) return { ok: false, refusal: safe.refusal };
+    const relPath = safe.relPath;
+
+    if (classifyWritePath(relPath) === null) {
+      return {
+        ok: false,
+        refusal: makeRefusal("path_not_allowed", `Path \`${relPath}\` is not allowed in \`expect_hashes\`.`, { path: relPath }),
+      };
+    }
+
+    const layout = featurePathRefusal(relPath);
+    if (layout !== null) {
+      return { ok: false, refusal: layout };
+    }
+
+    const lower = relPath.toLowerCase();
+    if (seenKeys.has(lower)) {
+      return {
+        ok: false,
+        refusal: makeRefusal("duplicate_path", `Duplicate path \`${relPath}\` in \`expect_hashes\`.`, { path: relPath }),
+      };
+    }
+    seenKeys.add(lower);
+
+    if (expectedValue !== null && (typeof expectedValue !== "string" || !/^[0-9a-f]{64}$/.test(expectedValue))) {
+      return {
+        ok: false,
+        refusal: makeRefusal(
+          "invalid_input",
+          `Expected hash for \`${relPath}\` must be a 64-character lowercase hex SHA-256 string or \`null\`.`,
+          { path: relPath },
+        ),
+      };
+    }
+    expectedMap.set(relPath, expectedValue);
+  }
+
+  /** @type {ExpectHashMismatch[]} */
+  const mismatches = [];
+  for (const [relPath, expected] of expectedMap.entries()) {
+    if (!rootExists) {
+      if (expected !== null) {
+        mismatches.push({ path: relPath, expected, actual: null });
+      }
+      continue;
+    }
+    const abs = join(root, ...relPath.split("/"));
+    const st = statNoFollow(abs);
+    if (st === null) {
+      if (expected !== null) {
+        mismatches.push({ path: relPath, expected, actual: null });
+      }
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      return {
+        ok: false,
+        refusal: makeRefusal("path_traversal", `Path \`${relPath}\` traverses a symbolic link.`, { path: relPath }),
+      };
+    }
+    if (!st.isFile()) {
+      return {
+        ok: false,
+        refusal: makeRefusal("write_failed", `Path \`${relPath}\` exists and is not a regular file.`, { path: relPath }),
+      };
+    }
+    const actual = computeContentHash(readFileSync(abs));
+    if (actual !== expected) {
+      mismatches.push({ path: relPath, expected, actual });
+    }
+  }
+
+  if (mismatches.length > 0) {
+    mismatches.sort((a, b) => byCodeUnit(a.path, b.path));
+    return {
+      ok: false,
+      refusal: makeRefusal(
+        "concurrent_modification",
+        `On-disk \`.qa/\` file(s) changed since they were read (${mismatches.map((m) => m.path).join(", ")}); re-read current state and retry.`,
+        {
+          path: mismatches[0].path,
+          expected: mismatches[0].expected,
+          actual: mismatches[0].actual,
+          mismatches,
+        },
+      ),
+    };
+  }
+
+  return { ok: true, expected: expectedMap };
 }
 
 /**
@@ -573,20 +934,51 @@ function existsCodeForPath(relPath) {
 
 /**
  * Safely loads known secrets from `.qa/auth` and Access notes (`verifyIgnored: false`).
- * Returns `[]` if `.qa/` is absent or unreadable.
+ * Returns empty lists if `.qa/` is absent or unreadable.
  * @param {string} root
- * @returns {readonly KnownSecretInput[]}
+ * @returns {KnownSecretsBundle}
  */
 function safeLoadKnownSecrets(root) {
   try {
-    return loadKnownSecrets(root, undefined, { verifyIgnored: false }).entries;
+    return loadKnownSecrets(root, undefined, { verifyIgnored: false });
   } catch {
-    return [];
+    return { entries: [], headerNames: [] };
   }
 }
 
 /**
- * Validates staged `.qa/project.md` content for schema_version 9..10, targets, and secrets. Feature
+ * Refuses a changeset that adds a credential to a Rule or Test Case file. Every form of a write (a whole
+ * file, a block patch, a bind) comes through here as the files it makes, and only the lines it adds
+ * count, so a file that already held a credential can still be edited, or moved within one changeset.
+ * @param {string} root
+ * @param {ReadonlyArray<{ path: string, content: string, kind: QaWriteKind }>} writes
+ * @param {readonly string[]} deletes
+ * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {readonly string[]} headerNames
+ * @returns {WriteQaRefusal | null}
+ */
+function addedGraphCredential(root, writes, deletes, knownSecrets, headerNames) {
+  const staged = writes.filter((w) => w.kind === "graph");
+  if (staged.length === 0) return null;
+  const before = (/** @type {string} */ path) => readOrNull(join(root, ...path.split("/")));
+  const hit = addedCredentialLine(
+    [
+      ...staged.map((w) => ({ path: w.path, before: before(w.path), after: w.content })),
+      ...deletes.filter((path) => classifyDeletePath(path) === "graph").map((path) => ({ path, before: before(path), after: null })),
+    ],
+    withTrimmedSecrets(knownSecrets),
+    headerNames,
+  );
+  if (hit === null) return null;
+  return makeRefusal("secret_detected", `Line ${hit.line} of \`${hit.path}\` adds a credential. ${PLACEHOLDER_HINT}`, {
+    path: hit.path,
+    line: hit.line,
+    detector: hit.detector,
+  });
+}
+
+/**
+ * Validates staged `.qa/project.md` content for schema_version 9..11, targets, execution settings, and secrets. Feature
  * files live at `.qa/features/<feature>/rules.md` and `.qa/features/<feature>/<scenario>.md`.
  * @param {string} relPath
  * @param {string} content
@@ -604,8 +996,8 @@ function validateProjectWrite(relPath, content, knownSecrets) {
 
   const normalized = normalizeText(content);
   const doc = splitFile(normalized);
-  if (doc.frontmatter) {
-    const fm = parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine);
+  const fm = doc.frontmatter ? parseYaml(doc.frontmatter.text, doc.frontmatter.firstLine) : null;
+  if (fm !== null) {
     const yamlSecret = scanTextForSecrets(relPath, "", knownSecrets, fm.data);
     if (yamlSecret !== null) return { refusal: yamlSecret };
     if (fm.data.tracker !== undefined) {
@@ -645,12 +1037,19 @@ function validateProjectWrite(relPath, content, knownSecrets) {
     };
   }
 
+  if (fm !== null) {
+    const executionRefusal = validateExecutionSettings(fm.data);
+    if (executionRefusal !== null) {
+      return { refusal: { ...executionRefusal, path: relPath } };
+    }
+  }
+
   return { project: read.project };
 }
 
 /**
- * Validates staged `.qa/project.local.md` content for secrets, allowed keys (`targets` and/or
- * `source_repos`), valid Target URLs, and shared Target / source_repos membership against `sharedProject`.
+ * Validates staged `.qa/project.local.md` content for secrets, allowed keys, valid Target URLs and
+ * ports, and shared Target / source_repos membership against `sharedProject`.
  * @param {string} relPath
  * @param {string} content
  * @param {Project} sharedProject
@@ -674,13 +1073,9 @@ function validateProjectLocalWrite(relPath, content, sharedProject, knownSecrets
     if (yamlSecret !== null) return yamlSecret;
   }
 
-  const mergedTargets = overlayTargets(sharedProject, parsed.targets);
-  if ("refusal" in mergedTargets) {
-    return { ...mergedTargets.refusal, path: relPath };
-  }
-  const mergedRepos = overlaySourceRepos(mergedTargets.project, parsed.source_repos);
-  if ("refusal" in mergedRepos) {
-    return { ...mergedRepos.refusal, path: relPath };
+  const merged = overlayLocalProject(sharedProject, parsed);
+  if ("refusal" in merged) {
+    return { ...merged.refusal, path: relPath };
   }
   return null;
 }
@@ -794,6 +1189,15 @@ function validateWriteContent(relPath, content, kind, project, knownSecrets) {
     const parsed = parseExecution(normalized);
     if (!parsed.ok) {
       return { ...parsed.refusal, path: relPath };
+    }
+    if (
+      [...parsed.doc.automations, ...parsed.doc.cases].some((entry) => entry.rows !== undefined)
+      || parsed.doc.automations.some((entry) => entry.rows_not_reported)
+    ) {
+      const verCheck = requireWriteSchemaVersion(project, "row_results");
+      if (!verCheck.ok) {
+        return { ...verCheck.refusal, path: relPath };
+      }
     }
     const expectedRunId = relPath.slice("executions/".length, -".md".length);
     if (parsed.doc.run_id !== expectedRunId) {
@@ -911,7 +1315,7 @@ function validateWriteContent(relPath, content, kind, project, knownSecrets) {
 
   if (kind === "graph") {
     const fragment = parseFile(relPath, content);
-    const diagnostics = [...fragment.diagnostics, ...checkAutomationKeys(fragment.nodes, project)];
+    const diagnostics = [...fragment.diagnostics, ...checkAutomationKeys(fragment.nodes, project), ...checkCaseFields(fragment.nodes, project)];
     const errors = diagnostics.filter((d) => d.severity === "error");
     if (errors.length > 0) {
       const first = errors[0];
@@ -1157,7 +1561,7 @@ function makeRefusal(code, hint, extra = {}) {
  * @param {string} code
  * @param {string} hint
  * @param {Record<string, unknown>} [extra]
- * @returns {WriteQaResult}
+ * @returns {{ ok: false, refusal: WriteQaRefusal }}
  */
 function fail(code, hint, extra = {}) {
   return { ok: false, refusal: makeRefusal(code, hint, extra) };

@@ -2,12 +2,11 @@
 // Guarded `tester` mode engine for `qa.mjs` (Wave 4 PR 3):
 // exposes `tester do`, `tester request`, and `tester report`, delegating origin-pinned browser
 // and HTTP execution to `../tester-core.mjs` + `../execution-guard.mjs`, validating reports
-// in-turn under `withExecutionLock`, and enforcing `secret_detected` + atomic `O_NOFOLLOW` writes.
+// in-turn under `withExecutionLock`, masking credentials in them, with atomic `O_NOFOLLOW` writes.
 import { randomUUID } from "node:crypto";
 import {
   closeSync,
   constants,
-  existsSync,
   lstatSync,
   openSync,
   realpathSync,
@@ -16,20 +15,16 @@ import {
   writeSync,
 } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { URL_QUERY_CREDENTIAL } from "../access-validate.mjs";
-import { credentialIn, stripUrlQueries, tokenIn } from "../credentials.mjs";
-import { parseYaml } from "../dialect.mjs";
+import { scrubText } from "../credentials.mjs";
 import {
-  GUARD_ONLY_STOPS,
   REPORT_FILE,
   closeBrowserSession,
   executionDir,
-  guardOutcome,
   readGuard,
   withExecutionLock,
   writeGuard,
 } from "../execution-guard.mjs";
-import { readRunFile } from "../run-dir.mjs";
+import { isLockBusyError } from "../file-lock.mjs";
 import {
   EXECUTION_ID_PATTERN,
   guardSecrets,
@@ -37,13 +32,18 @@ import {
   testerDo,
   testerRequest,
 } from "../tester-core.mjs";
+import { unreadableTypedPassword } from "../typed-secret.mjs";
 import { isUsageError, usageError } from "./args.mjs";
-import { normalizeText } from "./parse.mjs";
+import { evidenceProblems, lengthProblems, readTesterReport, runnableRows } from "./execution-result.mjs";
+import { openRun } from "./run-journal.mjs";
+import { maskReport } from "./scrub.mjs";
 
 /** @import { ExecutionGuard, ExecutionGuardStop, ExecutionSession, GuardUnreadableError } from "../execution-guard.mjs" */
 /** @import { PlatformContext } from "../platform.mjs" */
 /** @import { TesterCommandResult, TesterCoreContext } from "../tester-core.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { GuardEvidence, ReportProblem } from "./execution-result.mjs" */
+/** @import { Run } from "./run-journal.mjs" */
 
 /**
  * Refusal codes owned by `tester` mode.
@@ -52,12 +52,13 @@ import { normalizeText } from "./parse.mjs";
 export const TESTER_REFUSAL_CODES = Object.freeze([
   "run_dir_invalid",
   "execution_unknown",
+  "execution_closed",
+  "execution_busy",
   "cap_reached",
   "origin_forbidden",
   "command_refused",
   "request_refused",
   "report_invalid",
-  "secret_detected",
 ]);
 
 /**
@@ -98,15 +99,9 @@ export const TESTER_REFUSAL_CODES = Object.freeze([
  *   testerRequest: (args: readonly string[], ctx: TesterCoreInput) => TesterCommandResult | Promise<TesterCommandResult>,
  *   readGuard: (execDir: string) => TesterGuard | null,
  *   withExecutionLock: typeof withExecutionLock,
- *   exists: typeof existsSync,
- *   readRunFile: typeof readRunFile,
  *   platformContext?: PlatformContext,
  * }} TesterDeps
  */
-
-const MAX_REPORT_BYTES = 262144;
-const VALID_REPORT_RESULTS = new Set(["passed", "failed", "blocked"]);
-const REPORT_ALLOWED_LABELS = new Set(["Expected", "Seen", "Why", "Evidence"]);
 
 /** @type {TesterDeps} */
 export const TESTER_DEFAULT_DEPS = {
@@ -114,8 +109,6 @@ export const TESTER_DEFAULT_DEPS = {
   testerRequest: (args, ctx) => testerRequest(args, /** @type {TesterCoreContext} */ (ctx)),
   readGuard: (execDir) => /** @type {TesterGuard | null} */ (/** @type {unknown} */ (readGuard(execDir))),
   withExecutionLock,
-  exists: existsSync,
-  readRunFile,
 };
 
 /**
@@ -133,7 +126,7 @@ function refuse(action, refusal) {
  * @param {TesterDeps} deps
  * @param {V2Context} ctx
  * @param {string} action
- * @returns {{ ok: true, runDir: string, runMeta: Record<string, unknown> } | { ok: false, result: V2Result }}
+ * @returns {{ ok: true, runDir: string, run: Run } | { ok: false, result: V2Result }}
  */
 function requireRunDir(deps, ctx, action) {
   const rawDir = ctx.options.dir;
@@ -141,36 +134,26 @@ function requireRunDir(deps, ctx, action) {
     throw usageError(`\`tester ${action}\` requires \`--dir <run-dir>\`.`, { mode: "tester", action });
   }
   const runDir = resolve(ctx.cwd, rawDir.trim());
-  if (!deps.exists(runDir)) {
-    return {
-      ok: false,
-      result: refuse(action, {
-        code: "run_dir_invalid",
-        dir: runDir,
-        hint: `Run directory \`${runDir}\` does not exist; run \`qa.mjs execute plan\` first.`,
-      }),
-    };
-  }
-  const read = deps.readRunFile(runDir, "run.json", {
-    by: "execute plan",
-    restart: "execute plan",
-    missing: `no run.json in ${runDir}: run \`execute plan\` first`,
-  });
-  if (read.error || !read.value || typeof read.value !== "object" || Array.isArray(read.value)) {
-    return {
-      ok: false,
-      result: refuse(action, {
-        code: "run_dir_invalid",
-        dir: runDir,
-        hint: read.error ?? `Invalid \`run.json\` in \`${runDir}\`.`,
-      }),
-    };
-  }
-  return { ok: true, runDir, runMeta: /** @type {Record<string, unknown>} */ (read.value) };
+  const opened = openRun(runDir);
+  if (!opened.ok) return { ok: false, result: refuse(action, { code: "run_dir_invalid", dir: runDir, hint: opened.hint }) };
+  return { ok: true, runDir, run: opened.run };
 }
 
 /**
- * Maps a `TesterUsageError` or `GuardUnreadableError` thrown by `tester-core` / `execution-guard`.
+ * The refusal of every command for an Execution that has ended. It doesn't say why or what comes next:
+ * its Tester has nothing left to do.
+ * @param {string} action
+ * @param {string} executionId
+ * @returns {V2Result}
+ */
+const refuseClosed = (action, executionId) => refuse(action, {
+  code: "execution_closed",
+  execution_id: executionId,
+  hint: `Execution \`${executionId}\` has ended, so nothing more is accepted for it, not even a report. Stop now and reply \`FAILED: the Execution has ended\`.`,
+});
+
+/**
+ * Maps a `TesterUsageError`, `GuardUnreadableError` or `LockBusyError` thrown by `tester-core` / `execution-guard`.
  * @param {unknown} err
  * @param {string} action
  * @returns {V2Result}
@@ -179,6 +162,7 @@ function mapThrownTesterError(err, action) {
   if (isTesterUsageError(err)) {
     throw usageError(err.message, { mode: "tester", action, kind: err.kind, ...err.detail });
   }
+  if (isLockBusyError(err)) return refuse(action, { code: "execution_busy", hint: err.message });
   if (err instanceof Error && "code" in err && err.code === "guard_unreadable") {
     const g = /** @type {GuardUnreadableError} */ (err);
     return refuse(action, {
@@ -206,7 +190,8 @@ function mapCoreRefusal(action, executionId, res) {
   const stopped = typeof json.stopped === "string" ? json.stopped : typeof first?.stopped === "string" ? first.stopped : undefined;
   const rawMessage = typeof first?.message === "string" ? first.message : undefined;
 
-  if (rawCode === "not_open" || rawCode === "closed" || rawCode === "unknown_execution") {
+  if (rawCode === "closed") return refuseClosed(action, executionId);
+  if (rawCode === "not_open" || rawCode === "unknown_execution") {
     return refuse(action, {
       code: "execution_unknown",
       execution_id: executionId,
@@ -218,6 +203,7 @@ function mapCoreRefusal(action, executionId, res) {
     return refuse(action, {
       code: "cap_reached",
       execution_id: executionId,
+      stopped: "action-cap",
       ...(rawCode && { cause: rawCode }),
       hint: rawMessage ?? `Action cap reached for execution \`${executionId}\`.`,
     });
@@ -227,13 +213,14 @@ function mapCoreRefusal(action, executionId, res) {
       code: "origin_forbidden",
       execution_id: executionId,
       ...(rawCode && { cause: rawCode }),
+      ...(stopped && { stopped }),
       ...(first?.origin !== undefined ? { origin: first.origin } : json.origin !== undefined ? { origin: json.origin } : {}),
       hint: rawMessage ?? (typeof json.error === "string" ? json.error : undefined) ?? `Target origin forbidden for execution \`${executionId}\`.`,
     });
   }
 
   const fallbackCode = action === "do" ? "command_refused" : "request_refused";
-  const detail = rawMessage ?? (typeof json.error === "string" ? json.error : undefined);
+  const detail = [rawMessage, json.error, first?.error].find((text) => typeof text === "string");
   const cause = rawCode ?? stopped;
   const stopHint = stopped === "no-access"
     ? `Execution \`${executionId}\` stopped (${stopped}): ${detail ?? "login state expired or redirected to sign-in."}`
@@ -398,105 +385,6 @@ function isDirectReportTarget(inputPath, execDir) {
 }
 
 /**
- * Validates v2 Tester Markdown report grammar against guard outcome (`used` / `stopped`).
- * @param {string} text
- * @param {{ used?: number, stopped?: ExecutionGuardStop | null }} guard
- * @returns {{ ok: true } | { ok: false, problems: Array<{ line?: number, message: string }> }}
- */
-export function validateTesterReportContent(text, guard) {
-  if (Buffer.byteLength(text, "utf8") > MAX_REPORT_BYTES) {
-    return { ok: false, problems: [{ message: `Report exceeds ${MAX_REPORT_BYTES} bytes.` }] };
-  }
-  const normalized = normalizeText(text);
-  const lines = normalized.split("\n");
-  const open = lines.findIndex((l) => l.trim() !== "");
-  if (open < 0 || lines[open].trim() !== "```yaml") {
-    return { ok: false, problems: [{ line: Math.max(open, 0) + 1, message: "Report must open with a `yaml` fenced block." }] };
-  }
-  const close = lines.findIndex((l, i) => i > open && l.trim() === "```");
-  if (close < 0) {
-    return { ok: false, problems: [{ line: open + 1, message: "Report `yaml` fenced block is never closed." }] };
-  }
-
-  const yaml = parseYaml(lines.slice(open + 1, close).join("\n"), open + 2);
-  /** @type {Array<{ line?: number, message: string }>} */
-  const problems = [];
-  for (const err of yaml.errors) {
-    problems.push({ line: err.line, message: `Invalid YAML in report header: ${err.message}` });
-  }
-  const d = yaml.data;
-  const result = d.result;
-  if (typeof result !== "string" || !VALID_REPORT_RESULTS.has(result)) {
-    problems.push({ line: yaml.keyLines.result ?? open + 2, message: "`result` must be `passed`, `failed`, or `blocked`." });
-  }
-  if (!Number.isSafeInteger(d.reached) || /** @type {number} */ (d.reached) < 0) {
-    problems.push({ line: yaml.keyLines.reached ?? open + 2, message: "`reached` must be a non-negative integer." });
-  } else if ((result === "passed" || result === "failed") && /** @type {number} */ (d.reached) < 1) {
-    problems.push({ line: yaml.keyLines.reached ?? open + 2, message: "A `passed` or `failed` report must have `reached >= 1`." });
-  }
-
-  if (result === "blocked") {
-    if (typeof d.reason !== "string" || d.reason.trim() === "") {
-      problems.push({ line: yaml.keyLines.reason ?? open + 2, message: "A `blocked` report requires a non-empty `reason`." });
-    } else if (GUARD_ONLY_STOPS.includes(/** @type {ExecutionGuardStop} */ (d.reason)) && d.reason !== guard.stopped) {
-      problems.push({ line: yaml.keyLines.reason ?? open + 2, message: `Reason \`${d.reason}\` can only be reported when the guard stopped with it.` });
-    }
-  } else if (d.reason !== undefined) {
-    problems.push({ line: yaml.keyLines.reason ?? open + 2, message: "`reason` is only allowed when `result` is `blocked`." });
-  }
-
-  const { used, stopped } = guardOutcome(/** @type {ExecutionGuard} */ (/** @type {unknown} */ (guard)));
-  if ((result === "passed" || result === "failed") && !stopped && used < 1) {
-    problems.push({ message: "A `passed` or `failed` report requires at least one counted action." });
-  }
-
-  /** @type {Map<string, string>} */
-  const sections = new Map();
-  /** @type {string | null} */
-  let currentLabel = null;
-  for (let i = close + 1; i < lines.length; i++) {
-    const lineText = lines[i];
-    if (/^\s*(?:```|~~~)/.test(lineText) || /^#{1,6}(?:\s|$)/.test(lineText)) {
-      problems.push({ line: i + 1, message: "Report prose after the `yaml` block must not contain headings or code fences." });
-      continue;
-    }
-    const labelMatch = /^\*\*([A-Za-z]+)\.\*\*(?:\s+(.*))?$/.exec(lineText);
-    if (labelMatch) {
-      const labelName = labelMatch[1];
-      if (!REPORT_ALLOWED_LABELS.has(labelName) || sections.has(labelName)) {
-        problems.push({ line: i + 1, message: "Labels must be `Expected`, `Seen`, `Why`, or `Evidence`, at most once each." });
-      } else {
-        sections.set(labelName, labelMatch[2] ?? "");
-        currentLabel = labelName;
-      }
-    } else if (/^\*\*[^*]+\.\*\*/.test(lineText)) {
-      problems.push({ line: i + 1, message: "Labels must be `Expected`, `Seen`, `Why`, or `Evidence`, at most once each." });
-    } else if (currentLabel) {
-      sections.set(currentLabel, `${sections.get(currentLabel)}\n${lineText}`);
-    } else if (lineText.trim() !== "") {
-      problems.push({ line: i + 1, message: "Report prose must open with a label (`**Expected.**`, `**Seen.**`, `**Why.**`, or `**Evidence.**`)." });
-    }
-  }
-
-  if (result === "failed") {
-    if (!sections.get("Expected")?.trim()) problems.push({ line: close + 1, message: "A `failed` report requires non-empty `**Expected.**`." });
-    if (!sections.get("Seen")?.trim()) problems.push({ line: close + 1, message: "A `failed` report requires non-empty `**Seen.**`." });
-    if (sections.has("Why")) problems.push({ line: close + 1, message: "`failed` reports must not include `**Why.**`." });
-  } else if (result === "blocked") {
-    if (!sections.get("Why")?.trim()) problems.push({ line: close + 1, message: "A `blocked` report requires non-empty `**Why.**`." });
-    if (sections.has("Expected") || sections.has("Seen")) {
-      problems.push({ line: close + 1, message: "`blocked` reports must not include `**Expected.**` or `**Seen.**`." });
-    }
-  } else if (result === "passed") {
-    if (sections.has("Expected") || sections.has("Why")) {
-      problems.push({ line: close + 1, message: "`passed` reports must not include `**Expected.**` or `**Why.**`." });
-    }
-  }
-
-  return problems.length === 0 ? { ok: true } : { ok: false, problems };
-}
-
-/**
  * Atomically writes `content` to `<execDir>/tester.report.md` using `O_NOFOLLOW`, refusing symlinks.
  * @param {string} execDir
  * @param {string} content
@@ -569,7 +457,7 @@ function runReport(deps, [executionId], ctx) {
     });
   }
 
-  return deps.withExecutionLock(execDir, () => {
+  const report = () => deps.withExecutionLock(execDir, () => {
     /** @type {TesterGuard | null} */
     let guard;
     try {
@@ -584,29 +472,34 @@ function runReport(deps, [executionId], ctx) {
         hint: `Execution \`${executionId}\` is not open in \`${runDir}\`.`,
       });
     }
+    if (guard.closed) return refuseClosed("report", executionId);
 
-    const { knownSecrets, headerNames } = guardSecrets(/** @type {ExecutionGuard} */ (/** @type {unknown} */ (guard)));
-    const cred = credentialIn(rawContent, knownSecrets);
-    if (cred !== null || tokenIn(rawContent) !== null || URL_QUERY_CREDENTIAL.test(rawContent)) {
-      return refuse("report", {
-        code: "secret_detected",
-        execution_id: executionId,
-        hint: "Report content contains a credential or query-string secret; remove it before submitting.",
-      });
+    const { knownSecrets, headerNames, missing } = guardSecrets(/** @type {ExecutionGuard} */ (/** @type {unknown} */ (guard)));
+    if (missing !== null) {
+      return refuse("report", { code: "report_invalid", cause: "password_unavailable", execution_id: executionId, access: missing, hint: unreadableTypedPassword(missing) });
     }
-
-    const validated = validateTesterReportContent(rawContent, guard);
-    if (!validated.ok) {
+    const rowNames = runnableRows(dirRes.run.manual_queue.find((item) => item.id === executionId) ?? {});
+    const invalid = (/** @type {readonly ReportProblem[]} */ found) => {
+      // A YAML problem quotes its line.
+      const problems = found.map((p) => ({ ...p, message: scrubText(p.message, knownSecrets, headerNames) }));
       return refuse("report", {
         code: "report_invalid",
         execution_id: executionId,
-        problems: validated.problems,
-        hint: validated.problems.map((p) => (p.line ? `line ${p.line}: ${p.message}` : p.message)).join(" "),
+        problems,
+        hint: problems.map((p) => (p.line ? `line ${p.line}: ${p.message}` : p.message)).join(" "),
       });
-    }
+    };
+    const draft = readTesterReport(rawContent, rowNames);
+    if (!draft.ok) return invalid(draft.problems);
+    const unproven = evidenceProblems(draft.report, /** @type {GuardEvidence} */ (/** @type {unknown} */ (guard)));
+    if (unproven.length > 0) return invalid(unproven);
 
-    const cleaned = stripUrlQueries(normalizeText(rawContent));
-    const written = writeReportAtomic(execDir, cleaned);
+    // What is checked last is what is saved: `execute record` reads the same text.
+    const masked = maskReport(rawContent, knownSecrets, headerNames);
+    const saved = readTesterReport(masked.text, rowNames);
+    const unusable = saved.ok ? lengthProblems(saved.report) : saved.problems;
+    if (unusable.length > 0) return invalid(unusable);
+    const written = writeReportAtomic(execDir, masked.text);
     if (!written.ok) {
       return refuse("report", {
         code: "report_invalid",
@@ -643,9 +536,15 @@ function runReport(deps, [executionId], ctx) {
         ok: true,
         execution_id: executionId,
         report_path: written.file,
+        ...masked.notice,
       },
     };
   });
+  try {
+    return report();
+  } catch (err) {
+    return mapThrownTesterError(err, "report");
+  }
 }
 
 /**

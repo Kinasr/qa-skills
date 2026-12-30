@@ -1,8 +1,8 @@
 // @ts-check
 // The shared half of the JVM adapters (`runners/gradle.mjs`, `runners/maven.mjs`): find the test
-// file's module, render its class#method selector, move prior `TEST-*.xml` aside before every
-// invocation and treat only a re-created file as fresh, and turn JUnit XML into per-instance
-// attempts. The attempt rules stay in lib/test-runner.mjs, unchanged.
+// file's module, render its class#method selector, move the prior `TEST-*.xml` of every class in the
+// selected chain aside before every invocation and treat only a re-created file as fresh, and turn
+// JUnit XML into per-instance attempts. The attempt rules stay in lib/test-runner.mjs, unchanged.
 //
 // The JVM runner spike pinned the facts this module uses:
 //   - Gradle names a testcase `flaky()`, Surefire names it `flaky`; the whole `name` is the
@@ -14,7 +14,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isContained } from "../paths.mjs";
-import { attemptRules } from "../test-runner.mjs";
 /** @import { AutomationAttempt, AutomationSelection, RunnerResult } from "../test-runner.mjs" */
 /** @import { TestRunner } from "./descriptors.mjs" */
 
@@ -25,8 +24,9 @@ import { attemptRules } from "../test-runner.mjs";
 
 /**
  * The class and method a selector names. `classPath` is the binary class chain (`Outer$Inner`), as
- * both tools select a nested class; `outer` is the top-level class's fully qualified name.
- * @typedef {{ pkg: string, classPath: string, method: string, fqcn: string, outer: string }} JvmTarget
+ * both tools select a nested class; `chain` is the fully qualified binary name of each class in it,
+ * top-level first.
+ * @typedef {{ pkg: string, classPath: string, method: string, fqcn: string, chain: string[] }} JvmTarget
  */
 
 const XML_ENTITIES = /** @type {const} */ ({
@@ -197,14 +197,29 @@ function attemptsOf(testcase, id, diagnostics) {
 }
 
 /**
+ * A testcase's name, then without what is added to a parameterized test's invocation: `method` and
+ * its parameter types, which Surefire puts first (`access(String, int) Admin`), JUnit's `[1] ` index,
+ * and its quotes around a text argument.
+ * @param {string} name
+ * @param {string} [method]
+ * @returns {string[]}
+ */
+function testcaseNames(name, method) {
+  const own = method && name.startsWith(`${method}(`) ? name.slice(method.length).match(/^\([^()]*\)\s+(.+)$/s)?.[1] : undefined;
+  const bare = (own ?? name).replace(/^\[\d+\]\s+/, "");
+  return [...new Set([name, ...(own === undefined ? [] : [own]), bare, bare.replace(/^"(.*)"$/, "$1")])];
+}
+
+/**
  * The per-instance attempts of one JUnit XML report. A testcase's instance id is
  * `<module>:<classname>#<testcase name>`; the whole name is kept. Surefire names a class-level
  * setup failure (`@BeforeAll`) `""`, so an empty name with a classname is still an instance.
  * @param {string} text
- * @param {{ module: string }} options
+ * @param {{ module: string, namesRows?: boolean, method?: string }} options `namesRows` also reports each
+ *   testcase's name; `method` is the test's own, for a report that writes it before the name.
  * @returns {RunnerResult}
  */
-export function parseJUnitReport(text, { module }) {
+export function parseJUnitReport(text, { module, namesRows, method }) {
   const cases = junitCases(text);
   if (!cases) return { instances: {}, reason: "runner-error", diagnostics: ["The JUnit XML report is not parseable"] };
   /** @type {RunnerResult} */
@@ -219,6 +234,7 @@ export function parseJUnitReport(text, { module }) {
       id = `${baseId}#${n}`;
     }
     parsed.instances[id] = attemptsOf(testcase, id, parsed.diagnostics);
+    if (namesRows) (parsed.names ??= {})[id] = testcaseNames(testcase.name, method);
   }
   return parsed;
 }
@@ -233,6 +249,7 @@ export function parseJUnitReport(text, { module }) {
 export function mergeRunnerResult(into, from) {
   for (const [id, attempts] of Object.entries(from.instances)) into.instances[id] = [...(into.instances[id] ?? []), ...attempts];
   into.diagnostics.push(...from.diagnostics);
+  if (from.names) into.names = { ...into.names, ...from.names };
   if (from.reason) into.reason = from.reason;
   return into;
 }
@@ -249,7 +266,8 @@ export function jvmTarget(selection) {
   const pkg = selection.package ?? "";
   const qualified = (/** @type {string} */ name) => [pkg, name].filter(Boolean).join(".");
   const classPath = classes.join("$");
-  return { pkg, classPath, method, fqcn: qualified(classPath), outer: qualified(classes[0] ?? "") };
+  const chain = (classes.length ? classes : [""]).map((_, i, all) => qualified(all.slice(0, i + 1).join("$")));
+  return { pkg, classPath, method, fqcn: qualified(classPath), chain };
 }
 
 /**
@@ -306,7 +324,20 @@ export function reportDirectory(cwd, module, parts) {
 }
 
 /**
- * Move any prior report for the selected class into the run's `prior/<module>/` directory, so only
+ * The report of each class in a selection's chain, top-level first. Gradle 9.9.3 and Surefire 3.0.0,
+ * 3.2.5 and 3.5.2 write one per class, so a class-level failure is in its own class's file, and no
+ * class below a failed setup gets one. Surefire 2.22.2, 3.5.5 and 3.7.0 write every testcase into the
+ * top-level class's. All of them are moved aside and read, so an old file of either form is never read.
+ * @param {string} directory
+ * @param {AutomationSelection} selection
+ * @returns {string[]}
+ */
+export function classReports(directory, selection) {
+  return jvmTarget(selection).chain.map((name) => join(directory, `TEST-${name}.xml`));
+}
+
+/**
+ * Move any prior report for a class into the run's `prior/<module>/` directory, so only
  * a file that exists again after the invocation is fresh. Never mtime or a hash.
  * @param {string} report
  * @param {string} priorDir
@@ -339,14 +370,35 @@ export function copyFreshReport(report, outDir) {
  * Read a fresh report, with a runner error rather than a throw when it is unreadable.
  * @param {string} report
  * @param {string} module
+ * @param {boolean} [namesRows]
+ * @param {string} [method]
  * @returns {RunnerResult}
  */
-export function readFreshReport(report, module) {
+export function readFreshReport(report, module, namesRows, method) {
   try {
-    return parseJUnitReport(readFileSync(report, "utf8"), { module });
+    return parseJUnitReport(readFileSync(report, "utf8"), { module, namesRows, method });
   } catch {
     return { instances: {}, reason: "runner-error", diagnostics: ["Missing or unreadable JUnit XML report"] };
   }
+}
+
+/**
+ * Copy and read every re-created report of a chain as one result. A runner error from any of them
+ * stays, whatever the others read.
+ * @param {readonly string[]} reports
+ * @param {string} outDir
+ * @param {string} module
+ * @param {boolean} [namesRows]
+ * @param {string} [method]
+ * @returns {RunnerResult | null} null when no report is fresh
+ */
+export function readFreshReports(reports, outDir, module, namesRows, method) {
+  const fresh = reports.filter((report) => copyFreshReport(report, outDir));
+  if (!fresh.length) return null;
+  return fresh.reduce(
+    (into, report) => mergeRunnerResult(into, readFreshReport(report, module, namesRows, method)),
+    /** @type {RunnerResult} */ ({ instances: {}, diagnostics: [] }),
+  );
 }
 
 /**
@@ -358,24 +410,4 @@ export function readFreshReport(report, module) {
  */
 export function runnerEnvironment(env, origin, names) {
   return { ...env, ...Object.fromEntries(names.map((name) => [name, origin])) };
-}
-
-/**
- * True when the latest attempt of every instance passed, so a Gradle re-invocation is unnecessary.
- * @param {RunnerResult} parsed
- * @returns {boolean}
- */
-export function lastAttemptPassed(parsed) {
-  const latest = attemptRules(parsed.instances).attempts.at(-1);
-  return latest?.result === "passed";
-}
-
-/**
- * The runner's own output as bounded diagnostics, before lib/test-runner.mjs redacts them.
- * @param {string | null | undefined} stdout
- * @param {string | null | undefined} stderr
- * @returns {string[]}
- */
-export function runnerOutput(stdout, stderr) {
-  return [stdout ?? "", stderr ?? ""].map((text) => text.trim()).filter(Boolean);
 }

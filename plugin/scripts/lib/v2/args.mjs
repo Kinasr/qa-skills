@@ -29,6 +29,75 @@ export function usageError(hint, facts = {}) {
 export const isUsageError = (error) => error instanceof Error && "refusal" in error;
 
 /**
+ * Parses a positive whole-number CLI option (`1..max`), returning `defaultValue` when omitted.
+ * @overload
+ * @param {unknown} raw
+ * @param {{ mode: string, action: string | null, option?: string, defaultValue: number, max?: number }} opts
+ * @returns {number}
+ */
+/**
+ * @overload
+ * @param {unknown} raw
+ * @param {{ mode: string, action: string | null, option?: string, defaultValue?: undefined, max?: number }} opts
+ * @returns {number | undefined}
+ */
+/**
+ * @param {unknown} raw
+ * @param {{ mode: string, action: string | null, option?: string, defaultValue?: number, max?: number }} opts
+ * @returns {number | undefined}
+ */
+export function parsePositiveIntOption(raw, { mode, action, option = "limit", defaultValue, max }) {
+  if (raw === undefined) return defaultValue;
+  const str = String(raw).trim();
+  const message =
+    max !== undefined
+      ? `\`--${option}\` must be a whole number from 1 to ${max}.`
+      : `\`--${option}\` must be a positive whole number.`;
+  if (!/^[1-9]\d*$/.test(str)) {
+    throw usageError(message, { mode, action, [option]: raw });
+  }
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n < 1 || (max !== undefined && n > max)) {
+    throw usageError(message, { mode, action, [option]: raw });
+  }
+  return n;
+}
+
+/**
+ * Parses a non-negative whole-number CLI option (`0..`), returning `defaultValue` (default `0`) when omitted.
+ * @overload
+ * @param {unknown} raw
+ * @param {{ mode: string, action: string | null, option?: string, defaultValue: undefined }} opts
+ * @returns {number | undefined}
+ */
+/**
+ * @overload
+ * @param {unknown} raw
+ * @param {{ mode: string, action: string | null, option?: string, defaultValue?: number }} opts
+ * @returns {number}
+ */
+/**
+ * @param {unknown} raw
+ * @param {{ mode: string, action: string | null, option?: string, defaultValue?: number | undefined }} opts
+ * @returns {number | undefined}
+ */
+export function parseNonNegativeIntOption(raw, opts) {
+  const { mode, action, option = "offset" } = opts;
+  const fallback = Object.hasOwn(opts, "defaultValue") ? opts.defaultValue : 0;
+  if (raw === undefined) return fallback;
+  const str = String(raw).trim();
+  const message = `\`--${option}\` must be a non-negative whole number.`;
+  if (!/^\d+$/.test(str)) {
+    throw usageError(message, { mode, action, [option]: raw });
+  }
+  const n = Number(str);
+  if (!Number.isSafeInteger(n) || n < 0) {
+    throw usageError(message, { mode, action, [option]: raw });
+  }
+  return n;
+}
+
+/**
  * One parsed call: the mode, the action (`null` for a mode without actions), the action entry,
  * its positionals and options, and `--root` when given.
  * @typedef {{

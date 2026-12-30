@@ -3,8 +3,9 @@
 // and scrubber inputs stay inside CLI callers; never emit resolved values.
 import { credentialSource, headerCredential, isHeaderCredentialSource } from "./access-note.mjs";
 import { readAccessSet, readAllAccessNotes } from "./access-read.mjs";
+import { validateAccessDocument } from "./access-validate.mjs";
 import { authKeyOf } from "./auth-template.mjs";
-import { authFiles, collectKnownSecrets, resolveAuthKey, resolveCredential } from "./credential-source.mjs";
+import { authFiles, authReadRefusal, collectKnownSecrets, readSecret, resolveAuthKey, resolveCredential } from "./credential-source.mjs";
 
 /** @import { AccessNote } from "./access-note.mjs" */
 /** @import { ParsedAccessNote } from "./access-read.mjs" */
@@ -170,6 +171,53 @@ export function loadKnownSecrets(root, notesOrKeys = undefined, { verifyIgnored 
   }
 
   return collectKnownSecrets(root, notes, { verifyIgnored });
+}
+
+/**
+ * Why the project's secrets can't all be loaded. Safe to print: no value, and no name of one.
+ * @typedef {{ reason: string, file?: string, access?: string, hint: string }} SecretsProblem
+ */
+
+/**
+ * `loadKnownSecrets` for a caller that must not go on without them: it says why when a file that holds
+ * or names them can't be read, or when the secret of an Access note in use can't be. A project with no
+ * credentials configured has none to load. An unset `expired_via` is fine, since that one is optional.
+ * @param {string} root The `.qa` directory.
+ * @returns {{ ok: true, secrets: KnownSecretsBundle } | { ok: false, problem: SecretsProblem }}
+ */
+export function loadAllKnownSecrets(root) {
+  /**
+   * @param {SecretsProblem} problem
+   * @returns {{ ok: false, problem: SecretsProblem }}
+   */
+  const fail = (problem) => ({ ok: false, problem });
+  const set = readAccessSet(root, { checkStanding: false, validate: false });
+  if (set.refusal) {
+    const file = typeof set.refusal.path === "string" ? set.refusal.path : "access.md";
+    return fail({ reason: set.refusal.code, file: `.qa/${file}`, hint: `\`.qa/${file}\` can't be read.` });
+  }
+  const auth = authReadRefusal(root);
+  if (auth) return fail({ reason: auth.code, ...(auth.file && { file: auth.file }), hint: `The Auth file \`${auth.file}\` can't be read.` });
+
+  const secrets = loadKnownSecrets(root);
+  // A note the reader can't parse is left out without a word, and its secret with it.
+  for (const file of [set.shared, set.local]) {
+    if (file === null || file.rel === "train/access.md") continue;
+    const checked = validateAccessDocument(file.rel, file.text, secrets.entries);
+    if (!checked.ok && checked.refusal.code !== "secret_detected") {
+      return fail({ reason: checked.refusal.code, file: `.qa/${file.rel}`, hint: `\`.qa/${file.rel}\` is not valid, so the credentials it names can't be found.` });
+    }
+  }
+  for (const note of set.notes) {
+    const login = typeof note.via === "string" && /^(?:auth|env|file):/.test(note.via)
+      ? readSecret(root, { key: note.key, via: note.via }).refusal
+      : undefined;
+    const refusal = login
+      ?? readHeaderCredential(root, note, { verifyIgnored: false }).refusal
+      ?? readExpiredHeaderCredential(root, note, { verifyIgnored: false }).refusal;
+    if (refusal) return fail({ reason: refusal.code, access: note.key, hint: `The credential of Access note \`${note.key}\` can't be read on this machine.` });
+  }
+  return { ok: true, secrets };
 }
 
 /**

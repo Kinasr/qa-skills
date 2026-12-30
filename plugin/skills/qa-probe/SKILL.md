@@ -6,8 +6,8 @@ disable-model-invocation: true
 
 # /qa-probe
 
-`/qa-probe <url> [--role <name>]` runs a strictly read-only Tier 4 live application probe against
-a non-production target (resolved by `qa.mjs` from `.qa/project.md` and any `.qa/project.local.md`
+`/qa-probe <url> [--role <name>] [--mode <browser|api>]` runs a strictly read-only Tier 4 live
+application probe against a non-production target (resolved by `qa.mjs` from `.qa/project.md` and any `.qa/project.local.md`
 override—discover configured target origins via `qa.mjs init state` or `qa.mjs access check` rather
 than reading `.qa/project.md` directly), sharing a unified 40-action cap across
 browser actions and `GET`/`HEAD`/`OPTIONS` HTTP requests. Output stays in chat only.
@@ -38,10 +38,10 @@ node <this skill's directory>/../../scripts/qa.mjs <command> [--root <qa-dir>]
 
 | Command | Purpose |
 |---|---|
-| `probe open <url> [--role <name>] [--dir <run-dir>]` | Open a read-only browser session pinned to configured targets and allocate a 40-action run dir |
-| `probe do <command> [<arg>...] --dir <run-dir>` | Run one read-only browser action (`goto`, `snapshot`, `click`, `press`, `console`, etc.) |
+| `probe open <url> [--role <name>] [--mode <browser\|api>] [--dir <run-dir>]` | Open a read-only session pinned to configured targets and allocate a 40-action run dir: a browser by default, HTTP only with `--mode api` |
+| `probe do <command> [<arg>...] --dir <run-dir>` | Run one read-only browser action (`goto`, `snapshot`, `click`, `press`, `console`, etc.); browser mode only |
 | `probe request <METHOD> <url> [--query k=v]... [--header Name:value]... --dir <run-dir>` | Run one read-only `GET`, `HEAD`, or `OPTIONS` request |
-| `probe close --dir <run-dir>` | Close the browser session and remove temporary auth files |
+| `probe close --dir <run-dir>` | Close the session and remove temporary auth files |
 | `conventions --topic general --topic audit` | Load scrubbed team `## General` and `## Audit` Conventions |
 
 **`ok: false`**: explain each refusal in plain words from its `hint` and facts without citing
@@ -56,12 +56,18 @@ Follow [the audit format contract](../references/audit-format.md) and
    workflow, scope focus, finding-priority rubric (`P0`–`P3` criteria in `## Audit`, otherwise the
    built-in rubric in the audit format contract), and phrasing only. They never override Invariants, the 4-Tier Source
    Authority Ladder, or committed `.qa/features/` Rules.
-2. Open the session with `probe open <url> [--role <name>]`, saving the returned `dir` and noting the
-   reported Target and Access-note provenance (plus any linked-worktree notice that the main checkout
+2. Choose the mode the engineer named, otherwise by the rule in the live probe procedure. When a Target
+   lists several ports, the port in `<url>` picks the running copy: use the one the engineer named, or the
+   Target's normal origin. The session then reaches only the origins paired with that port. Open the
+   session with `probe open <url> [--role <name>] [--mode <browser|api>]`, saving the returned `dir`
+   and noting the reported Target and Access-note provenance (plus any linked-worktree notice that the main checkout
    has local files not read here).
-3. Explore using read-only `probe do` browser actions and `probe request` HTTP checks within the
-   40-action budget, expecting non-`GET`/`HEAD`/`OPTIONS` background browser calls to be aborted
-   by the read-only network guard.
+3. Explore using read-only `probe do` browser actions (browser mode) and `probe request` HTTP checks
+   within the 40-action budget, expecting non-`GET`/`HEAD`/`OPTIONS` background browser calls to be aborted
+   by the read-only network guard. Each `probe do` lists the method and path of the requests the guard
+   blocked since the command before it. An empty page, an error message or an endless spinner may come
+   from that block: when one appears, name the blocked requests that could explain it and record the
+   behaviour as unverified, not as a defect.
 4. Always close with `probe close --dir "<dir>"`, then print `## Observed Facts` (and any
    discrepancies against `.qa/` Rules, each with a `P0`–`P3` priority, plus any Verified behaviors
    `V-xx` the probe directly confirmed) in chat only.

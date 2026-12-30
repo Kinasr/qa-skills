@@ -6,6 +6,13 @@ import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
+import {
+  compilePatchSafely,
+  compileRulePatches,
+  normalizeExpectHashes,
+  normalizeRetireRules,
+  normalizeUpsertRules,
+} from "./block-patch.mjs";
 import { buildGraph, byCodeUnit, byDiagnostic } from "./graph.mjs";
 import { loadWorkingGraph, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
@@ -14,10 +21,14 @@ import { validateRuleWrites } from "./rule-check.mjs";
 import { featurePathRefusal, fileKind, inGraph, toPosix } from "./schema.mjs";
 import { writeQaV2 } from "./write-qa.mjs";
 
+/** @import { NormalizedRulePatch, PatchError, ReadQaText } from "./block-patch.mjs" */
 /** @import { Diagnostic, Fragment } from "./parse.mjs" */
 /** @import { Graph } from "./graph.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
+
+/** @type {ReadonlySet<string>} */
+const FEATURE_WRITE_KEYS = new Set(["writes", "deletes", "upsert_rules", "retire", "expect_hashes"]);
 
 /**
  * Refusal codes owned by `feature` mode.
@@ -32,6 +43,8 @@ export const FEATURE_REFUSAL_CODES = Object.freeze([
   "legacy_feature_layout",
   "invalid_rules_filename",
   "feature_rules_missing",
+  "secret_detected",
+  "concurrent_modification",
 ]);
 
 /**
@@ -55,7 +68,7 @@ export const FEATURE_REFUSAL_CODES = Object.freeze([
  *   readFile: (path: string, encoding: "utf8") => string,
  *   readdir: (path: string, options: { withFileTypes: true }) => Array<{ name: string, isFile(): boolean, isDirectory(): boolean, isSymbolicLink?(): boolean }>,
  *   lstatSync?: (path: string) => { isSymbolicLink(): boolean },
- *   writeQa: (input: { root: string, writes: readonly GraphWriteEntry[], deletes?: readonly string[] }) => FeatureWriteResult,
+ *   writeQa: (input: { root: string, writes: readonly GraphWriteEntry[], deletes?: readonly string[], expect_hashes?: Readonly<Record<string, string | null>> }) => FeatureWriteResult,
  * }} FeatureFsDeps
  */
 
@@ -233,6 +246,89 @@ export function lintModifiedFeatures(fs, qaRoot, working, modifiedPaths, nextFra
 }
 
 /**
+ * Maps a `block-patch.mjs` `PatchError` to a `FeatureRefusal` per the command refusal mapping table.
+ * @param {PatchError} error
+ * @returns {FeatureRefusal}
+ */
+export function mapRulePatchError(error) {
+  /** @type {string} */
+  let code;
+  if (error.kind === "layout") {
+    code = error.code;
+  } else if (error.kind === "dual_write") {
+    code = "duplicate_path";
+  } else if (error.kind === "conflict" || error.kind === "render_error") {
+    code = "graph_rule_error";
+  } else {
+    code = "invalid_input";
+  }
+  return {
+    code,
+    hint: error.hint,
+    ...(error.field !== undefined && { field: error.field }),
+    ...(error.path !== undefined && { path: error.path }),
+    ...(error.paths !== undefined && { paths: error.paths }),
+    ...(error.id !== undefined && { id: error.id }),
+    ...(error.ids !== undefined && { ids: error.ids }),
+    ...(error.diagnostics !== undefined && { errors: error.diagnostics }),
+  };
+}
+
+/**
+ * Creates a `ReadQaText` callback wrapping `fs.readFile` and catching `ENOENT`.
+ * @param {string} root
+ * @param {Pick<FeatureFsDeps, "readFile">} fs
+ * @returns {ReadQaText}
+ */
+export function makeReadQaText(root, fs) {
+  return (relPath) => {
+    try {
+      return fs.readFile(join(root, ...relPath.split("/")), "utf8");
+    } catch (error) {
+      if (error instanceof Error && "code" in error && error.code === "ENOENT") {
+        return null;
+      }
+      throw error;
+    }
+  };
+}
+
+/**
+ * Validates `expect_hashes`, `upsert_rules`, and `retire` inputs shared by `feature write` and `audit settle`.
+ * @param {unknown} rawExpectHashes
+ * @param {unknown} rawUpsertRules
+ * @param {unknown} rawRetire
+ * @returns {{
+ *   ok: true,
+ *   expectHashes: Record<string, string | null> | undefined,
+ *   upsertRules: NormalizedRulePatch[],
+ *   retireIds: string[],
+ * } | { ok: false, refusal: FeatureRefusal }}
+ */
+export function normalizeRulePatchFields(rawExpectHashes, rawUpsertRules, rawRetire) {
+  const expectRes = normalizeExpectHashes(rawExpectHashes);
+  if (!expectRes.ok) return { ok: false, refusal: mapRulePatchError(expectRes.error) };
+
+  /** @type {NormalizedRulePatch[]} */
+  let upsertRules = [];
+  if (rawUpsertRules !== undefined) {
+    const upRes = normalizeUpsertRules(rawUpsertRules);
+    if (!upRes.ok) return { ok: false, refusal: mapRulePatchError(upRes.error) };
+    upsertRules = upRes.items;
+  }
+
+  /** @type {string[]} */
+  let retireIds = [];
+  if (rawRetire !== undefined) {
+    const retRes = normalizeRetireRules(rawRetire, new Set(upsertRules.map((u) => u.id)));
+    if (!retRes.ok) return { ok: false, refusal: mapRulePatchError(retRes.error) };
+    retireIds = retRes.ids;
+  }
+
+  return { ok: true, expectHashes: expectRes.expectHashes, upsertRules, retireIds };
+}
+
+/**
  * Executes `qa.mjs feature write --input <file>`.
  * @param {FeatureDeps} deps
  * @param {V2Context} ctx
@@ -257,21 +353,66 @@ function runWrite(deps, ctx) {
   }
 
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
-    return refuse({ code: "invalid_input", hint: "`--input` JSON must be an object `{ writes, deletes? }`." });
+    return refuse({
+      code: "invalid_input",
+      hint: "`--input` JSON must be an object `{ writes?, deletes?, upsert_rules?, retire?, expect_hashes? }`.",
+    });
   }
 
   const record = /** @type {Record<string, unknown>} */ (payload);
-  const checked = normalizeGraphChangeset(ctx.root, record.writes, record.deletes, true);
+  for (const key of Object.keys(record)) {
+    if (!FEATURE_WRITE_KEYS.has(key)) {
+      return refuse({
+        code: "invalid_input",
+        field: key,
+        hint: `Unknown field \`${key}\` in \`feature write\` payload; allowed keys are \`writes\`, \`deletes\`, \`upsert_rules\`, \`retire\`, \`expect_hashes\`.`,
+      });
+    }
+  }
+
+  const checked = normalizeGraphChangeset(ctx.root, record.writes ?? [], record.deletes, true);
   if (!checked.ok) return refuse(checked.refusal);
+
+  const patches = normalizeRulePatchFields(record.expect_hashes, record.upsert_rules, record.retire);
+  if (!patches.ok) return refuse(patches.refusal);
+
+  const totalOps =
+    checked.writes.length + checked.deletes.length + patches.upsertRules.length + patches.retireIds.length;
+  if (totalOps === 0) {
+    return refuse({
+      code: "invalid_input",
+      hint: "`feature write` requires at least one operation in `writes`, `deletes`, `upsert_rules`, or `retire`.",
+    });
+  }
 
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse(working.refusal);
 
-  const modifiedRelPaths = [...checked.writes.map((w) => w.path), ...checked.deletes];
+  /** @type {GraphWriteEntry[]} */
+  let allWrites = [...checked.writes];
+  if (patches.upsertRules.length > 0 || patches.retireIds.length > 0) {
+    const safeCompiled = compilePatchSafely(
+      () =>
+        compileRulePatches({
+          upsertRules: patches.upsertRules,
+          retireIds: patches.retireIds,
+          graph: working.graph,
+          readText: makeReadQaText(ctx.root, deps.fs),
+          wholeFilePaths: [...checked.writes.map((w) => w.path), ...checked.deletes],
+        }),
+      "Rules",
+    );
+    if (!safeCompiled.ok) return refuse(safeCompiled.refusal);
+    const compiled = safeCompiled.value;
+    if (!compiled.ok) return refuse(mapRulePatchError(compiled.error));
+    allWrites = [...allWrites, ...compiled.writes];
+  }
+
+  const modifiedRelPaths = [...allWrites.map((w) => w.path), ...checked.deletes];
   const untouched = collectUntouchedFragments(ctx.root, deps.fs, new Set(modifiedRelPaths));
   if (!untouched.ok) return refuse(untouched.refusal);
   const untouchedFragments = untouched.fragments;
-  const nextFragments = checked.writes.map((w) => parseFile(w.path, w.content));
+  const nextFragments = allWrites.map((w) => parseFile(w.path, w.content));
 
   const ruleCheck = validateRuleWrites({
     nextFragments,
@@ -290,8 +431,9 @@ function runWrite(deps, ctx) {
 
   const writeRes = deps.fs.writeQa({
     root: ctx.root,
-    writes: checked.writes,
+    writes: allWrites,
     deletes: checked.deletes,
+    ...(patches.expectHashes !== undefined && { expect_hashes: patches.expectHashes }),
   });
   if (!writeRes.ok) return refuse(writeRes.refusal);
 

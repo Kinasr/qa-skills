@@ -16,17 +16,23 @@ export function carrierNames(annotationMap, role) {
 }
 
 // Repository-relative paths of every file under the module paths that `keep` accepts, each listed
-// once. An unreadable directory is skipped, never fatal.
+// once. An unreadable directory is skipped, never fatal. A folder `enter` rejects is not read at all;
+// it is given the folder's repository-relative path with a trailing `/`, or "" for the repository.
 /**
  * @param {string} repo
  * @param {readonly string[]} modulePaths
  * @param {(name: string) => boolean} keep
+ * @param {(folder: string) => boolean} [enter]
  * @returns {string[]}
  */
-export function filesUnder(repo, modulePaths, keep) {
+export function filesUnder(repo, modulePaths, keep, enter = () => true) {
   const out = new Set();
+  /** @param {string} abs */
+  const pathInRepo = (abs) => relative(repo, abs).split(sep).join("/");
   /** @param {string} dir */
   const walk = (dir) => {
+    const folder = pathInRepo(dir);
+    if (!enter(folder && `${folder}/`)) return;
     let entries;
     try {
       entries = readdirSync(dir, { withFileTypes: true });
@@ -36,7 +42,7 @@ export function filesUnder(repo, modulePaths, keep) {
     for (const e of entries) {
       const abs = join(dir, e.name);
       if (e.isDirectory()) walk(abs);
-      else if (e.isFile() && keep(e.name)) out.add(relative(repo, abs).split(sep).join("/"));
+      else if (e.isFile() && keep(e.name)) out.add(pathInRepo(abs));
     }
   };
   for (const p of modulePaths) {

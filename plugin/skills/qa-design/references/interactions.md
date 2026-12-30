@@ -10,8 +10,8 @@ Split a Feature's `.qa/features/<feature>/<scenario>.md` files across two comple
 
 - **Atomic scenario files** (`<topic>.md` or `<rule-group>.md`): test one Rule's partitions,
   boundary limits, permissions, and negative conditions cleanly. Each Atomic case verifies a single
-  target Rule (`verifies`) and lists setup or read-surface Rules separately under `requires` and
-  `observed_via`.
+  target Rule (`verifies`), except a "Repeat for" table whose rows check different Rules, and lists
+  setup or read-surface Rules separately under `requires` and `observed_via`.
 - **Multi-Rule Flow scenario files** (`<journey>.md` or `flow-<name>.md`): test end-to-end user
   journeys or clusters of interacting Rules. Each Flow case verifies the interacting Rules
   together (`verifies`) and asserts only what the combined interaction produces, without repeating

@@ -228,21 +228,22 @@ export function cacheAfterCommand({ execDir, session, command, text, url, tab, k
 
 /**
  * One admitted element action's evidence. Each surface is scrubbed before it is bounded, and any
- * cut carries a marker.
+ * cut carries a marker. `dropped` means `ref` is the element a drag ended on.
  * @param {{
  *   nodes: readonly SnapshotNode[] | null,
  *   ref: string,
  *   text: string,
  *   typed: string | undefined,
  *   probe: { ok: true, value: unknown } | { ok: false },
+ *   dropped?: boolean,
  *   knownSecrets?: readonly KnownSecretInput[],
  *   headerNames?: readonly string[],
  * }} input
  * @returns {ExecutionEvidence}
  */
-export function elementEvidence({ nodes, ref, text, typed, probe, knownSecrets = [], headerNames = [] }) {
+export function elementEvidence({ nodes, ref, text, typed, probe, dropped = false, knownSecrets = [], headerNames = [] }) {
   const aria = ariaText(nodes ? ariaPathOf(nodes, ref) : null, typed, knownSecrets, headerNames);
-  const locator = locatorExpression(text, typed, knownSecrets, headerNames) ?? { text: "unavailable", truncated: false };
+  const locator = locatorExpression(text, typed, knownSecrets, headerNames, { dropped }) ?? { text: "unavailable", truncated: false };
   const excerpt = probe.ok ? excerptOf(probe.value, typed, knownSecrets, headerNames) : { value: /** @type {const} */ ("unavailable"), truncated: false };
   /** @type {ExecutionEvidence} */
   const evidence = { aria: aria.text, locator: locator.text, excerpt: excerpt.value };
@@ -257,19 +258,22 @@ export function elementEvidence({ nodes, ref, text, typed, probe, knownSecrets =
 
 /**
  * Only the locator expression of the emitted action statement, never the action or its arguments.
- * An unknown or unbalanced form is unavailable, never guessed by splitting strings.
+ * An unknown or unbalanced form is unavailable, never guessed by splitting strings. With `dropped`,
+ * it is the locator a `dragTo` was given.
  * @param {string} text
  * @param {string | undefined} typed
  * @param {readonly KnownSecretInput[]} [knownSecrets]
  * @param {readonly string[]} [headerNames]
+ * @param {{ dropped?: boolean }} [options]
  * @returns {BoundedText | null}
  */
-export function locatorExpression(text, typed, knownSecrets = [], headerNames = []) {
+export function locatorExpression(text, typed, knownSecrets = [], headerNames = [], { dropped = false } = {}) {
   const section = sectionsOf(text).find((part) => part.name === "Ran Playwright code");
   if (!section) return null;
   const statement = statementOf(section.body);
   if (!statement) return null;
-  const chain = chainOf(statement.replace(/^await\s+page\./, ""));
+  const call = statement.replace(/^await\s+page\./, "");
+  const chain = dropped ? dropChainOf(call) : chainOf(call);
   if (!chain) return null;
   const locator = scrubEvidence(maskTyped(chain, typed), knownSecrets, headerNames);
   if (locator.length > MAX_LOCATOR_CHARS) return { text: `${locator.slice(0, MAX_LOCATOR_CHARS - 1)}…`, truncated: true };
@@ -324,6 +328,37 @@ function balanced(text) {
  * @returns {string | null}
  */
 function chainOf(rest) {
+  const segments = segmentsOf(rest);
+  if (!segments || segments.length < 2 || !ACTION_METHODS.has(methodOf(segments[segments.length - 1]))) return null;
+  return locatorsOf(segments.slice(0, -1));
+}
+
+/**
+ * The locator inside the `dragTo(page.…)` that ends a `page.` call chain, or null.
+ * @param {string} rest
+ * @returns {string | null}
+ */
+function dropChainOf(rest) {
+  const given = /^dragTo\(page\.([\s\S]*)\)$/.exec(segmentsOf(rest)?.at(-1) ?? "")?.[1];
+  const segments = given === undefined ? null : segmentsOf(given);
+  return segments && locatorsOf(segments);
+}
+
+/** @param {string} segment @returns {string} */
+const methodOf = (segment) => /^[A-Za-z_$][\w$]*/.exec(segment)?.[0] ?? "";
+
+/**
+ * @param {readonly string[]} segments
+ * @returns {string | null}
+ */
+const locatorsOf = (segments) => (segments.every((segment) => LOCATOR_METHODS.has(methodOf(segment))) ? segments.join(".") : null);
+
+/**
+ * The calls of a chain, such as `getByRole('list')` and `first()`, or null when it is not one.
+ * @param {string} rest
+ * @returns {string[] | null}
+ */
+function segmentsOf(rest) {
   /** @type {string[]} */
   const segments = [];
   let at = 0;
@@ -336,16 +371,10 @@ function chainOf(rest) {
     if (end === -1) return null;
     segments.push(rest.slice(at - name.length, end));
     at = end;
-    if (at === rest.length) break;
+    if (at === rest.length) return segments;
     if (rest[at] !== ".") return null;
     at += 1;
   }
-  if (segments.length < 2) return null;
-  const nameOf = (/** @type {string} */ segment) => /^[A-Za-z_$][\w$]*/.exec(segment)?.[0] ?? "";
-  if (!ACTION_METHODS.has(nameOf(segments[segments.length - 1]))) return null;
-  const locators = segments.slice(0, -1);
-  if (!locators.every((segment) => LOCATOR_METHODS.has(nameOf(segment)))) return null;
-  return locators.join(".");
 }
 
 /**

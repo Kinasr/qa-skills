@@ -16,25 +16,26 @@ import {
   credentialEnvRefusal,
   fileStanding,
   isGitRepoDir,
-  resetFileStandingCache,
   resolveAuthKey,
 } from "../credential-source.mjs";
 import { shownKey } from "../credentials.mjs";
 import { isMap } from "../dialect.mjs";
 import { runGit } from "../git.mjs";
 import { inspectRepository, repositoryOf, scrubGitStderr } from "../git-tree-raw.mjs";
-import { appendIgnoreLine } from "../gitignore-line.mjs";
+import { appendIgnoreLines } from "../gitignore-line.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { resolvesInside } from "../paths.mjs";
 import { isUsageError, usageError } from "./args.mjs";
-import { resolveRepoQaPrefix } from "./init.mjs";
+import { addIgnoreLines, resolveRepoQaPrefix, trackedLocalRefusal, unignoredLocalRefusal } from "./init.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
 import { normalizeText } from "./parse.mjs";
 import { PASSTHROUGH_WRITE_CODES } from "./schema.mjs";
+import { readPortOption, resolveTarget } from "./target-instance.mjs";
 import { checkAccessCoherence, scanTextForSecrets, validateAccessDocument, writeQaV2 } from "./write-qa.mjs";
 
 /** @import { AccessCoherenceNote, ValidatedAccessNote } from "../access-validate.mjs" */
 /** @import { AuthLocation, CredentialSourceRefusal } from "../credential-source.mjs" */
+/** @import { TargetInstance } from "./target-instance.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
 
@@ -45,6 +46,7 @@ import { checkAccessCoherence, scanTextForSecrets, validateAccessDocument, write
 export const ACCESS_REFUSAL_CODES = Object.freeze([
   "target_required",
   "target_unknown",
+  "target_port_undeclared",
   "access_invalid",
   "access_local_invalid",
   "access_local_requires_access_md",
@@ -92,7 +94,7 @@ export const ACCESS_REFUSAL_CODES = Object.freeze([
  *   exists: (path: string) => boolean,
  *   readFile: (path: string, encoding: "utf8") => string,
  *   realpath: (path: string) => string,
- *   writeQa: (input: { root: string, writes: readonly { path: string, content: string, absent?: boolean }[], deletes?: readonly string[] }) => AccessWriteResult,
+ *   writeQa: (input: { root: string, writes: readonly { path: string, content: string, absent?: boolean }[], deletes?: readonly string[], check_only?: boolean }) => AccessWriteResult,
  * }} AccessFsDeps
  */
 
@@ -103,7 +105,7 @@ export const ACCESS_REFUSAL_CODES = Object.freeze([
  *   inspectRepository?: typeof inspectRepository,
  *   isGitRepoDir: (dir: string) => boolean,
  *   runGit: (dir: string, args: readonly string[]) => { status: number | null, stdout: string, stderr: string },
- *   appendIgnoreLine: (top: string, line: string) => { added: boolean },
+ *   appendIgnoreLines: (top: string, lines: readonly string[]) => { added: boolean },
  * }} AccessGitDeps
  */
 
@@ -150,7 +152,7 @@ export const ACCESS_DEFAULT_DEPS = {
     inspectRepository,
     isGitRepoDir,
     runGit,
-    appendIgnoreLine,
+    appendIgnoreLines,
   },
   credentials: {
     loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
@@ -235,48 +237,19 @@ function summarizeAccessNote(note, targetOrigin) {
 }
 
 /**
- * Resolves optional `--target <name>` against `ctx.project.targets`.
- * Auto-selects the sole target when `targets` has 1 entry, returns `null` when `targets` is empty,
- * and refuses `target_required` when multiple targets exist and `--target` is omitted.
+ * The Target `access check` looks at, `null` when the project has none and none was asked for.
  * @param {V2Context} ctx
- * @returns {{ ok: true, target: string | null, origin: string | null } | { ok: false, refusal: AccessRefusal }}
+ * @returns {{ ok: true, target: TargetInstance | null } | { ok: false, refusal: AccessRefusal }}
  */
-function resolveTarget(ctx) {
-  const targetNames = Object.keys(ctx.project.targets);
+function checkedTarget(ctx) {
+  const where = { mode: "access", action: "check" };
   const rawTarget = ctx.options.target;
-  if (rawTarget !== undefined) {
-    if (typeof rawTarget !== "string" || rawTarget.trim() === "") {
-      throw usageError("`--target <name>` requires a non-empty target name.", { mode: "access", action: "check" });
-    }
-    const name = rawTarget.trim();
-    if (!Object.hasOwn(ctx.project.targets, name)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "target_unknown",
-          target: name,
-          known_targets: targetNames,
-          hint: `Unknown target \`${name}\`; configured targets: ${targetNames.length ? targetNames.join(", ") : "none"}.`,
-        },
-      };
-    }
-    return { ok: true, target: name, origin: new URL(ctx.project.targets[name]).origin };
+  if (rawTarget !== undefined && (typeof rawTarget !== "string" || rawTarget.trim() === "")) {
+    throw usageError("`--target <name>` requires a non-empty target name.", where);
   }
-  if (targetNames.length === 1) {
-    const only = targetNames[0];
-    return { ok: true, target: only, origin: new URL(ctx.project.targets[only]).origin };
-  }
-  if (targetNames.length > 1) {
-    return {
-      ok: false,
-      refusal: {
-        code: "target_required",
-        targets: targetNames,
-        hint: `Multiple targets are configured (${targetNames.join(", ")}); pass \`--target <name>\`.`,
-      },
-    };
-  }
-  return { ok: true, target: null, origin: null };
+  const port = readPortOption(ctx.options.port, where);
+  if (rawTarget === undefined && port === undefined && Object.keys(ctx.project.targets).length === 0) return { ok: true, target: null };
+  return resolveTarget(ctx, { ...(rawTarget !== undefined && { target: rawTarget.trim() }), ...(port !== undefined && { port }) });
 }
 
 /**
@@ -505,8 +478,9 @@ function runCheck(deps, ctx) {
   if (overlay.project_local_refusal !== null) return refuse(overlay.project_local_refusal);
   if (overlay.access_local_refusal !== null) return refuse(overlay.access_local_refusal);
 
-  const targetRes = resolveTarget(ctx);
+  const targetRes = checkedTarget(ctx);
   if (!targetRes.ok) return refuse(targetRes.refusal);
+  const { target } = targetRes;
 
   const knownSecrets = safeKnownSecrets(deps, ctx.root);
   /** @type {string | null} */
@@ -624,7 +598,7 @@ function runCheck(deps, ctx) {
     }
   } else {
     const localEntries = accessSet.local?.access_notes ?? [];
-    localNotes = localEntries.map((e) => ({ key: e.key, title: e.statement ?? e.key, line: e.line, data: e.data }));
+    localNotes = localEntries.map((e) => ({ key: e.key, title: e.statement ?? e.key, line: e.line, data: e.data, ...(e.ranged && { ranged: true }) }));
     if (ctx.options.input !== undefined && localNotes.length > 0) {
       const localKeySet = new Set(localNotes.map((n) => n.key));
       /** @type {AccessCoherenceNote[]} */
@@ -661,9 +635,13 @@ function runCheck(deps, ctx) {
     }
   }
 
-  const summaries = combinedNotes.map((n) => summarizeAccessNote(n, targetRes.origin));
-  if (targetRes.origin !== null && summaries.length > 0 && !summaries.some((s) => s.matches_target === true)) {
+  const summaries = combinedNotes.map((n) => summarizeAccessNote(n, target?.origin ?? null));
+  if (target !== null && summaries.length > 0 && !summaries.some((s) => s.matches_target === true)) {
     warnings.push("no_notes_for_target");
+  }
+  // A saved login may hold `localStorage`, which belongs to one origin.
+  if (combinedNotes.some((n) => n.ranged && isMap(n.data.identifiers) && n.data.identifiers.login_state !== undefined)) {
+    warnings.push("login_state_on_port_range");
   }
 
   const standingCheck = checkSecretFileStanding(deps, ctx.root, sharedNotes, combinedNotes, warnings);
@@ -677,7 +655,8 @@ function runCheck(deps, ctx) {
       mode: "access",
       action: "check",
       ok: true,
-      target: targetRes.target,
+      target: target?.slug ?? null,
+      ...(target?.declared && { origin: target.origin }),
       notes: summaries,
       warnings,
       ...(standingCheck.gitError && { git_error: standingCheck.gitError }),
@@ -786,24 +765,11 @@ function runApply(deps, ctx) {
         });
       }
     }
-    if (hasAccessLocalMd || wantsGitignoreLocal) {
-      const localTargetsToCheck = hasAccessLocalMd
-        ? ["access.local.md"]
-        : ["project.local.md", "access.local.md"];
-      for (const localName of localTargetsToCheck) {
-        const localRel = `${repoInfo.relQa}/${localName}`;
-        const standing = fileStanding(
-          repoInfo.top,
-          localRel,
-          { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
-          { skipOutsideRepo: true },
-        );
-        if (standing?.code === "local_overlay_tracked") {
-          return refuse({ ...standing, path: localName, hint: standing.message });
-        }
-      }
-    }
   }
+  // The local files this call writes, or offers to ignore.
+  const localNames = hasAccessLocalMd ? ["access.local.md"] : wantsGitignoreLocal ? ["project.local.md", "access.local.md"] : [];
+  const trackedRefusal = trackedLocalRefusal(repoInfo, localNames);
+  if (trackedRefusal !== null) return refuse(trackedRefusal);
 
   const knownSecrets = safeKnownSecrets(deps, ctx.root);
   /** @type {ValidatedAccessNote[]} */
@@ -885,47 +851,24 @@ function runApply(deps, ctx) {
     writes.push({ path: "access.local.md", content: accessLocalMd });
   }
 
-  let gitignoreUpdated = false;
-  if (repoInfo !== null) {
-    /** @type {string[]} */
-    const linesToAdd = [];
-    if (wantsGitignoreAuth) {
-      linesToAdd.push(`/${repoInfo.relQa}/auth`);
-    }
-    if (wantsGitignoreLocal) {
-      linesToAdd.push(`/${repoInfo.relQa}/project.local.md`, `/${repoInfo.relQa}/access.local.md`);
-    }
-    for (const line of linesToAdd) {
-      try {
-        const res = deps.git.appendIgnoreLine(repoInfo.top, line);
-        if (res.added) gitignoreUpdated = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return refuse({ code: "write_failed", path: ".gitignore", hint: `Could not update \`.gitignore\`: ${msg}` });
-      }
-    }
-    if (linesToAdd.length > 0) {
-      resetFileStandingCache(repoInfo.top);
-    }
+  // Every refusal that can be known comes before `.gitignore` changes, as in `init apply`.
+  /** @type {string[]} */
+  const ignoreLines = [];
+  if (repoInfo !== null && wantsGitignoreAuth) {
+    ignoreLines.push(`/${repoInfo.relQa}/auth`);
+  }
+  if (repoInfo !== null && wantsGitignoreLocal) {
+    ignoreLines.push(`/${repoInfo.relQa}/project.local.md`, `/${repoInfo.relQa}/access.local.md`);
+  }
+  const unignored = unignoredLocalRefusal(repoInfo, localNames, ignoreLines);
+  if (unignored !== null) return refuse(unignored);
+  if (writes.length > 0) {
+    const checked = deps.fs.writeQa({ root: ctx.root, writes, check_only: true });
+    if (!checked.ok) return refuse(mapWriteRefusal(checked.refusal));
   }
 
-  if (repoInfo !== null && (hasAccessLocalMd || wantsGitignoreLocal)) {
-    const localTargetsToCheck = hasAccessLocalMd
-      ? ["access.local.md"]
-      : ["project.local.md", "access.local.md"];
-    for (const localName of localTargetsToCheck) {
-      const localRel = `${repoInfo.relQa}/${localName}`;
-      const standing = fileStanding(
-        repoInfo.top,
-        localRel,
-        { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
-        { skipOutsideRepo: true },
-      );
-      if (standing !== null) {
-        return refuse({ ...standing, path: localName, hint: standing.message });
-      }
-    }
-  }
+  const ignored = addIgnoreLines(deps.git.appendIgnoreLines, repoInfo, localNames, ignoreLines);
+  if (ignored.refusal) return refuse(ignored.refusal);
 
   /** @type {string[]} */
   let written = [];
@@ -942,7 +885,7 @@ function runApply(deps, ctx) {
       action: "apply",
       ok: true,
       written,
-      gitignore_updated: gitignoreUpdated,
+      gitignore_updated: ignored.added,
     },
   };
 }
@@ -954,12 +897,12 @@ function runApply(deps, ctx) {
  */
 export function accessMode(deps = ACCESS_DEFAULT_DEPS) {
   return {
-    usage: "access <check [--target <name>] [--input <file>] | apply --input <file>>",
+    usage: "access <check [--target <name>] [--port <n>] [--input <file>] | apply --input <file>>",
     localOverlayPolicy: "report",
     actions: {
       check: {
-        usage: "access check [--target <name>] [--input <file>]",
-        options: { target: "value", input: "value" },
+        usage: "access check [--target <name>] [--port <n>] [--input <file>]",
+        options: { target: "value", port: "value", input: "value" },
         positionals: { min: 0, max: 0 },
         localOverlayPolicy: "report",
         run: (_args, ctx) => runCheck(deps, ctx),

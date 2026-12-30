@@ -8,20 +8,32 @@
 // `writeQaV2`.
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { caseSectionRanges } from "../case-sections.mjs";
+import { caseSectionRanges, markFences } from "../case-sections.mjs";
 import { scrubText } from "../credentials.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
-import { splitFile } from "../markdown.mjs";
 import { isSafeRelativePath, resolvesInside } from "../paths.mjs";
-import { isUsageError, usageError } from "./args.mjs";
+import { isUsageError, parseNonNegativeIntOption, parsePositiveIntOption, usageError } from "./args.mjs";
+import { isAuditPath } from "./audit-schema.mjs";
+import { parseAudit } from "./audit-parse.mjs";
+import {
+  compileCasePatches,
+  normalizeDeleteCases,
+  normalizeExpectHashes,
+  normalizeUpsertCases,
+  rewriteBlockYamlKeys,
+} from "./block-patch.mjs";
+import { scanBlocks } from "./block-scan.mjs";
 import { createConventionsScrubber, readConventionsTopics, readPriorityRubric } from "./conventions.mjs";
-import { collectUntouchedFragments, lintModifiedFeatures } from "./feature.mjs";
+import { collectUntouchedFragments, lintModifiedFeatures, makeReadQaText } from "./feature.mjs";
 import { buildGraph, byCodeUnit, byDiagnostic, inbound, lookup, outbound } from "./graph.mjs";
-import { classifyFeatureStatus, loadWorkingGraph } from "./graph-index.mjs";
+import { classifyFeatureStatus, loadWorkingGraph, scanWorkingFeatureFiles } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { WINDOWS_RESERVED_STEM_REGEX, isValidFeatureSlug } from "./id-rules.mjs";
 import { CASE_ID } from "./keys.mjs";
 import { canonicalText, normalizeText, parseFile } from "./parse.mjs";
+import { collectCaseNeighborhood, resolveImpactTargets } from "./plan-engine.mjs";
+import { parsePlan } from "./plan-parse.mjs";
+import { isOpenPlanPath } from "./plan-schema.mjs";
 import { extractRawCaseBlocks } from "./proof-verify.mjs";
 import {
   CASE_PRIORITY_VALUES,
@@ -29,7 +41,6 @@ import {
   PASSTHROUGH_WRITE_CODES,
   featurePathRefusal,
   fileKind,
-  stripCaseYamlKeys,
   toPosix,
 } from "./schema.mjs";
 import { checkAutomationKeys, requireWriteSchemaVersion } from "./schema-guard.mjs";
@@ -37,10 +48,17 @@ import { writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ConventionsTopic } from "../conventions-parse.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
-/** @import { CaseNode, Diagnostic, Fragment, RuleNode } from "./parse.mjs" */
+/** @import { AuditDoc } from "./audit-parse.mjs" */
+/** @import { CompileCasePatchesResult, NormalizedCasePatch, PatchError } from "./block-patch.mjs" */
+/** @import { ScannedBlock } from "./block-scan.mjs" */
+/** @import { Graph } from "./graph.mjs" */
 /** @import { IndexDeps, WorkingGraph } from "./graph-index.mjs" */
 /** @import { V2Context, V2Mode, V2Result } from "./modes.mjs" */
+/** @import { CaseNode, Diagnostic, Fragment, RuleNode } from "./parse.mjs" */
+/** @import { OpenPlanDoc } from "./plan-schema.mjs" */
+/** @import { RawCaseBlock } from "./proof-verify.mjs" */
 /** @import { CasePriority } from "./schema.mjs" */
+/** @import { Project } from "./schema-guard.mjs" */
 
 /**
  * Refusal codes owned by `design` mode.
@@ -54,7 +72,9 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
   "case_not_found",
   "design_invalid_payload",
   "design_lint_failed",
+  "secret_detected",
   "write_failed",
+  "concurrent_modification",
 ]);
 
 /**
@@ -76,7 +96,7 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
  * File-system and transactional writer dependencies for `designMode`.
  * @typedef {IndexDeps & {
  *   exists: (path: string) => boolean,
- *   writeQa: (input: { root: string, writes: readonly DesignWriteEntry[], deletes?: readonly string[] }) => DesignWriteResult,
+ *   writeQa: (input: { root: string, writes: readonly DesignWriteEntry[], deletes?: readonly string[], expect_hashes?: Readonly<Record<string, string | null>> }) => DesignWriteResult,
  * }} DesignFsDeps
  */
 
@@ -106,6 +126,7 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
  *   verifies: string[],
  *   requires: string[],
  *   observed_via: string[],
+ *   automation?: "never",
  *   summary: string,
  * }} DesignSiblingCase
  */
@@ -119,17 +140,57 @@ export const DESIGN_REFUSAL_CODES = Object.freeze([
  * Parsed case block summary and section partition extracted from raw scenario Markdown.
  * @typedef {{
  *   id: string,
+ *   lead: string,
  *   summary: string,
  *   sections: Array<{ kind: import("../case-sections.mjs").CaseSectionKind, text: string }>,
  * }} ExtractedCaseProse
+ */
+
+/**
+ * Diagnostic emitted during `design write` validation, combining graph/parser diagnostics with
+ * preservation, prose/section, and active-deletion checks.
+ * @typedef {Diagnostic & { hint?: string, missing_sections?: string[], automates?: string[], plans?: string[] }} DesignWriteDiagnostic
  */
 
 const DESIGN_CONVENTIONS_TOPICS = /** @type {readonly ConventionsTopic[]} */ (["general", "test-design"]);
 const MAX_SUMMARY_CHARS = 240;
 const DEFAULT_CLASSIFY_LIMIT = 50;
 const MAX_CLASSIFY_LIMIT = 200;
-const CASE_HEADING = /^### (.*)$/;
-const CASE_SECTION_BOUNDARY = /^#{1,2}(?:\s|$)/;
+const CASE_LEAD_RE = /^As\s+[^,\s][^,\n]*,\s*\S/;
+const DESIGN_WRITE_KEYS = new Set([
+  "writes",
+  "deletes",
+  "upsert_cases",
+  "modify",
+  "delete",
+  "confirm_delete_active",
+  "expect_hashes",
+]);
+const PRESERVED_PATCH_LAYOUT_CODES = new Set([
+  "path_traversal",
+  "legacy_feature_layout",
+  "invalid_rules_filename",
+  "reserved_rules_filename",
+  "path_case_collision",
+]);
+const REQUIRED_CASE_SECTIONS = /** @type {const} */ ([
+  { kind: "preconditions", label: "**Preconditions.**" },
+  { kind: "steps", label: "**Steps.**" },
+  { kind: "expected", label: "**Expected result.**" },
+]);
+/** @type {Readonly<Record<string, string>>} */
+const DESIGN_WRITE_DIAGNOSTIC_HINTS = Object.freeze({
+  case_delete_active:
+    "Test Case has active `automates:` bindings or open release plan references; pass `confirm_delete_active: true` or `--confirm-delete-active` to delete it.",
+  case_modify_undeclared:
+    "Existing Test Case was modified without declaring its ID in `modify`; add the `tc_<8>` ID to `modify` or restore the original block verbatim.",
+  case_delete_undeclared:
+    "Existing Test Case was removed without declaring its ID in `delete`; add the `tc_<8>` ID to `delete` or keep the existing block.",
+  case_lead_invalid:
+    "Start each new or modified Test Case prose lead with `As <Role>, <action...>`.",
+  case_sections_missing:
+    "Include non-empty `**Preconditions.**`, `**Steps.**`, and `**Expected result.**` sections in each new or modified Test Case.",
+});
 
 /** @type {DesignDeps} */
 export const DESIGN_DEFAULT_DEPS = {
@@ -216,28 +277,7 @@ function extractProseLines(rawBlock) {
     while (idx < lines.length && !/^```\s*$/.test(lines[idx])) idx++;
     if (idx < lines.length) idx++;
   }
-  /** @type {Array<{ text: string, labelEligible: boolean }>} */
-  const labeled = [];
-  /** @type {{ char: string, len: number } | null} */
-  let fence = null;
-  for (const text of lines.slice(idx)) {
-    if (fence !== null) {
-      labeled.push({ text, labelEligible: false });
-      const close = /^\s*(`+|~+)\s*$/.exec(text);
-      if (close && close[1][0] === fence.char && close[1].length >= fence.len) {
-        fence = null;
-      }
-      continue;
-    }
-    const open = /^\s*(`{3,}|~{3,})(.*)$/.exec(text);
-    if (open && !(open[1][0] === "`" && open[2].includes("`"))) {
-      fence = { char: open[1][0], len: open[1].length };
-      labeled.push({ text, labelEligible: false });
-      continue;
-    }
-    labeled.push({ text, labelEligible: true });
-  }
-  return labeled;
+  return markFences(lines.slice(idx));
 }
 
 /**
@@ -266,19 +306,113 @@ function extractCaseProseMap(relPath, content) {
     const summary = canonicalLead.length > MAX_SUMMARY_CHARS
       ? `${canonicalLead.slice(0, MAX_SUMMARY_CHARS - 3)}...`
       : canonicalLead;
-    out.set(id, { id, summary, sections });
+    out.set(id, { id, lead, summary, sections });
   }
   return out;
 }
 
 /**
- * Executes `qa.mjs design brief <feature>`.
+ * Reads scenario prose only for `caseNodes` and builds capped sibling Test Case summaries.
+ * @param {DesignDeps} deps
+ * @param {string} root
+ * @param {Graph} graph
+ * @param {readonly CaseNode[]} caseNodes
+ * @returns {DesignSiblingCase[]}
+ */
+export function buildSiblingCases(deps, root, graph, caseNodes) {
+  /** @type {Map<string, ExtractedCaseProse>} */
+  const proseByCaseId = new Map();
+  for (const relPath of new Set(caseNodes.map((c) => c.path))) {
+    try {
+      const content = deps.fs.readFile(join(root, ...relPath.split("/")), "utf8");
+      for (const [id, parsedCase] of extractCaseProseMap(relPath, content)) {
+        proseByCaseId.set(id, parsedCase);
+      }
+    } catch {
+      // Unreadable scenario files leave summary empty; `loadWorkingGraph` reports unreadables.
+    }
+  }
+  return caseNodes.map((c) => ({
+    id: c.id,
+    title: c.title,
+    priority: c.priority,
+    verifies: outbound(graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit),
+    requires: outbound(graph, c.id, "requires").map((e) => e.to).sort(byCodeUnit),
+    observed_via: outbound(graph, c.id, "observed_via").map((e) => e.to).sort(byCodeUnit),
+    ...(c.automation && { automation: c.automation }),
+    summary: proseByCaseId.get(c.id)?.summary ?? "",
+  }));
+}
+
+/**
+ * One Rule of a Feature as a brief lists it.
+ * @typedef {{
+ *   id: string,
+ *   feature: string,
+ *   path: string,
+ *   line: number,
+ *   title: string,
+ *   statement: string,
+ *   elaboration?: string,
+ *   depends_on: string[],
+ *   covered: boolean,
+ * }} BriefRule
+ */
+
+/**
+ * The Rules of `feature` in ID order, each with whether a case verifies it.
+ * @param {WorkingGraph} working
+ * @param {string} feature
+ * @returns {BriefRule[]}
+ */
+export function buildBriefRules(working, feature) {
+  const uncovered = new Set(
+    lintGraph(working.graph, working.project).filter((d) => d.code === "rule_uncovered").flatMap((d) => d.ids),
+  );
+  return working.graph.nodes
+    .filter(/** @returns {n is RuleNode} */ (n) => n.kind === "rule" && n.feature === feature)
+    .sort((a, b) => byCodeUnit(a.id, b.id))
+    .map((r) => ({
+      id: r.id,
+      feature: r.feature,
+      path: r.path,
+      line: r.line,
+      title: r.title,
+      statement: r.statement,
+      ...(r.elaboration && { elaboration: r.elaboration }),
+      depends_on: inbound(working.graph, r.id, "dependency").map((e) => e.from).sort(byCodeUnit),
+      covered: !uncovered.has(r.id),
+    }));
+}
+
+/**
+ * Executes `qa.mjs design brief <feature> [--summary-only] [--limit <n>] [--offset <m>]`.
  * @param {DesignDeps} deps
  * @param {readonly string[]} args
  * @param {V2Context} ctx
  * @returns {V2Result}
  */
 function runBrief(deps, args, ctx) {
+  const summaryOnly = ctx.options["summary-only"] === true;
+  const limit = parsePositiveIntOption(ctx.options.limit, {
+    mode: "design",
+    action: "brief",
+    option: "limit",
+    defaultValue: undefined,
+  });
+  const offsetOpt = parseNonNegativeIntOption(ctx.options.offset, {
+    mode: "design",
+    action: "brief",
+    option: "offset",
+    defaultValue: undefined,
+  });
+  if (summaryOnly && (limit !== undefined || offsetOpt !== undefined)) {
+    throw usageError("Cannot combine `--summary-only` with `--limit` or `--offset`.", {
+      mode: "design",
+      action: "brief",
+    });
+  }
+
   const feature = args[0].trim();
   if (!isValidFeatureSlug(feature)) {
     return refuse({
@@ -294,11 +428,7 @@ function runBrief(deps, args, ctx) {
   const statusRefusal = featureStatusRefusal(working, feature);
   if (statusRefusal) return refuse(statusRefusal);
 
-  const ruleNodes = working.graph.nodes
-    .filter((n) => n.kind === "rule" && n.feature === feature)
-    .sort((a, b) => byCodeUnit(a.id, b.id));
-
-  if (ruleNodes.length === 0) {
+  if (!working.graph.nodes.some((n) => n.kind === "rule" && n.feature === feature)) {
     return refuse({
       code: "zero_rules",
       feature,
@@ -306,26 +436,7 @@ function runBrief(deps, args, ctx) {
     });
   }
 
-  const allDiagnostics = lintGraph(working.graph, working.project);
-  const uncoveredAll = new Set(
-    allDiagnostics.filter((d) => d.code === "rule_uncovered").flatMap((d) => d.ids),
-  );
-
-  const rules = ruleNodes.map((n) => {
-    const r = /** @type {RuleNode} */ (n);
-    return {
-      id: r.id,
-      feature: r.feature,
-      path: r.path,
-      line: r.line,
-      title: r.title,
-      statement: r.statement,
-      ...(r.elaboration && { elaboration: r.elaboration }),
-      depends_on: inbound(working.graph, r.id, "dependency").map((e) => e.from).sort(byCodeUnit),
-      covered: !uncoveredAll.has(r.id),
-    };
-  });
-
+  const rules = buildBriefRules(working, feature);
   const uncoveredRules = rules.filter((r) => !r.covered).map((r) => r.id).sort(byCodeUnit);
   const { scrubConventions } = createConventionsScrubber(deps, ctx.root);
   const conventions = readConventionsTopics(deps, ctx.root, DESIGN_CONVENTIONS_TOPICS, scrubConventions);
@@ -335,29 +446,51 @@ function runBrief(deps, args, ctx) {
     .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case" && n.feature === feature)
     .sort((a, b) => byCodeUnit(a.id, b.id));
 
-  /** @type {Map<string, ExtractedCaseProse>} */
-  const proseByCaseId = new Map();
-  for (const relPath of new Set(caseNodes.map((c) => c.path))) {
-    try {
-      const content = deps.fs.readFile(join(ctx.root, ...relPath.split("/")), "utf8");
-      for (const [id, parsedCase] of extractCaseProseMap(relPath, content)) {
-        proseByCaseId.set(id, parsedCase);
-      }
-    } catch {
-      // Unreadable scenario files leave summary empty; `loadWorkingGraph` reports unreadables.
-    }
+  if (summaryOnly) {
+    return {
+      exit: 0,
+      json: {
+        mode: "design",
+        action: "brief",
+        ok: true,
+        feature,
+        summary_only: true,
+        rules_count: rules.length,
+        uncovered_rules: uncoveredRules,
+        uncovered_rules_count: uncoveredRules.length,
+        sibling_cases_count: caseNodes.length,
+        by_priority: countByPriority(caseNodes),
+        conventions,
+        rubric,
+      },
+    };
   }
 
-  /** @type {DesignSiblingCase[]} */
-  const siblingCases = caseNodes.map((c) => ({
-    id: c.id,
-    title: c.title,
-    priority: c.priority,
-    verifies: outbound(working.graph, c.id, "verifies").map((e) => e.to).sort(byCodeUnit),
-    requires: outbound(working.graph, c.id, "requires").map((e) => e.to).sort(byCodeUnit),
-    observed_via: outbound(working.graph, c.id, "observed_via").map((e) => e.to).sort(byCodeUnit),
-    summary: proseByCaseId.get(c.id)?.summary ?? "",
-  }));
+  if (limit !== undefined || offsetOpt !== undefined) {
+    const offset = offsetOpt ?? 0;
+    const pageCaseNodes = limit !== undefined ? caseNodes.slice(offset, offset + limit) : caseNodes.slice(offset);
+    const siblingCases = buildSiblingCases(deps, ctx.root, working.graph, pageCaseNodes);
+    return {
+      exit: 0,
+      json: {
+        mode: "design",
+        action: "brief",
+        ok: true,
+        feature,
+        rules,
+        uncovered_rules: uncoveredRules,
+        conventions,
+        rubric,
+        total_sibling_cases: caseNodes.length,
+        offset,
+        ...(limit !== undefined && { limit }),
+        has_more: offset + pageCaseNodes.length < caseNodes.length,
+        sibling_cases: siblingCases,
+      },
+    };
+  }
+
+  const siblingCases = buildSiblingCases(deps, ctx.root, working.graph, caseNodes);
 
   return {
     exit: 0,
@@ -376,30 +509,299 @@ function runBrief(deps, args, ctx) {
 }
 
 /**
- * Normalizes and validates `{ writes: [{ path, content }] }` for `design write`.
- * @param {string} root
- * @param {unknown} payload
- * @returns {{ ok: true, writes: DesignWriteEntry[], features: string[] } | { ok: false, refusal: DesignRefusal }}
+ * Validates and deduplicates an optional `tc_<8>[]` ID list (`modify` or `delete`) from a `design write` payload.
+ * @param {unknown} raw
+ * @param {"modify" | "delete"} field
+ * @returns {{ ok: true, ids: Set<string> } | { ok: false, refusal: DesignRefusal }}
  */
-function normalizeDesignPayload(root, payload) {
-  if (!isPlainObject(payload) || payload.deletes !== undefined || !Array.isArray(payload.writes) || payload.writes.length === 0) {
+function normalizeCaseIdList(raw, field) {
+  /** @type {Set<string>} */
+  const ids = new Set();
+  if (raw === undefined) return { ok: true, ids };
+  if (!Array.isArray(raw)) {
     return {
       ok: false,
       refusal: {
         code: "design_invalid_payload",
-        hint: "`--input` JSON must be `{ writes: [{ path, content }] }` with at least one scenario write under `features/`.",
+        field,
+        hint: `\`${field}\` must be an array of \`tc_<8>\` Test Case IDs.`,
+      },
+    };
+  }
+  for (const id of raw) {
+    if (typeof id !== "string" || !CASE_ID.test(id)) {
+      const display = typeof id === "string" ? id : (JSON.stringify(id) ?? String(id));
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field,
+          hint: `Invalid Test Case ID \`${display}\` in \`${field}\`; expected \`tc_<8>\`.`,
+        },
+      };
+    }
+    ids.add(id);
+  }
+  return { ok: true, ids };
+}
+
+/**
+ * Maps a `block-patch.mjs` `PatchError` into a `DesignRefusal`.
+ * @param {PatchError} error
+ * @returns {DesignRefusal}
+ */
+export function mapDesignPatchError(error) {
+  if (error.kind === "conflict") {
+    const diag = {
+      code: error.code,
+      severity: "error",
+      path: error.path ?? "",
+      line: 1,
+      ids: error.id ? [error.id] : (error.ids ?? []),
+      related: [],
+      hint: error.hint,
+    };
+    return { code: "design_lint_failed", diagnostics: [diag], hint: error.hint };
+  }
+  if (error.kind === "render_error") {
+    if (error.diagnostics && error.diagnostics.length > 0) {
+      const diagnostics = error.diagnostics.map((d) => ({
+        ...d,
+        hint: resolveDesignWriteHint(/** @type {DesignWriteDiagnostic} */ (d)),
+      }));
+      return { code: "design_lint_failed", diagnostics, hint: diagnostics[0].hint };
+    }
+    return {
+      code: "design_invalid_payload",
+      hint: error.hint,
+      ...(error.path !== undefined && { path: error.path }),
+    };
+  }
+  if (error.kind === "not_found") {
+    const caseIds = error.ids ?? (error.id ? [error.id] : undefined);
+    return {
+      code: "case_not_found",
+      ...(caseIds !== undefined && { case_ids: caseIds }),
+      ...(error.path !== undefined && { path: error.path }),
+      hint: error.hint,
+    };
+  }
+  if (error.kind === "layout") {
+    const code = PRESERVED_PATCH_LAYOUT_CODES.has(error.code) ? error.code : "design_invalid_payload";
+    return {
+      code,
+      hint: error.hint,
+      ...(error.field !== undefined && { field: error.field }),
+      ...(error.path !== undefined && { path: error.path }),
+      ...(error.paths !== undefined && { paths: error.paths }),
+      ...(error.id !== undefined && { case_id: error.id }),
+    };
+  }
+  const caseIds = error.ids ?? (error.id ? [error.id] : undefined);
+  return {
+    code: "design_invalid_payload",
+    hint: error.hint,
+    ...(error.field !== undefined && { field: error.field }),
+    ...(error.path !== undefined && { path: error.path }),
+    ...(error.paths !== undefined && { paths: error.paths }),
+    ...(caseIds !== undefined && { case_ids: caseIds }),
+  };
+}
+
+/**
+ * Validates one `.qa/`-relative scenario path (`features/<feature>/<scenario>.md`) for
+ * `design write` (`writes`, `deletes`, or `upsert_cases`), enforcing layout, feature slug,
+ * cross-platform stem, case-insensitive uniqueness (while allowing repeated exact-case paths
+ * across `upsert_cases`), and `.qa/` containment.
+ * @param {string} root
+ * @param {string} rawPath
+ * @param {Map<string, { field: "writes" | "deletes" | "upsert_cases", path: string }>} seenByLower
+ * @param {"writes" | "deletes" | "upsert_cases"} field
+ * @returns {{ ok: true, path: string, feature: string } | { ok: false, refusal: DesignRefusal }}
+ */
+function validateScenarioPath(root, rawPath, seenByLower, field) {
+  if (!isSafeRelativePath(rawPath)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        path: rawPath,
+        hint: `Unsafe path \`${rawPath}\`.`,
+      },
+    };
+  }
+  const relPath = toPosix(rawPath);
+  const layout = featurePathRefusal(relPath, { rejectRules: true });
+  if (layout) return { ok: false, refusal: layout };
+  const kind = fileKind(relPath);
+  if (!kind || kind.kind !== "case") {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        path: relPath,
+        hint: `Path \`${relPath}\` is not allowed in \`design write\`; each entry in \`${field}\` must be a \`.qa/\`-relative scenario file \`features/<feature>/<scenario>.md\`.`,
+      },
+    };
+  }
+  if (!isValidFeatureSlug(kind.feature)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "feature_unknown",
+        feature: kind.feature,
+        path: relPath,
+        hint: `Unknown or invalid feature slug \`${kind.feature}\`.`,
+      },
+    };
+  }
+  const stem = relPath.split("/")[2].slice(0, -".md".length);
+  if (stem.includes("..") || stem.endsWith(".") || WINDOWS_RESERVED_STEM_REGEX.test(stem)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        path: relPath,
+        hint: `Scenario filename \`${stem}.md\` is not cross-platform safe.`,
+      },
+    };
+  }
+  const lower = relPath.toLowerCase();
+  const prev = seenByLower.get(lower);
+  if (prev !== undefined) {
+    if (field === "upsert_cases" && prev.field === "upsert_cases") {
+      if (prev.path !== relPath) {
+        return {
+          ok: false,
+          refusal: {
+            code: "path_case_collision",
+            path: relPath,
+            paths: [prev.path, relPath].sort(byCodeUnit),
+            hint: `Mixed casing for scenario path \`${relPath}\` vs \`${prev.path}\` in \`upsert_cases\`.`,
+          },
+        };
+      }
+    } else {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          path: relPath,
+          hint:
+            prev.field === field
+              ? `Duplicate or overlapping scenario path \`${relPath}\` in \`writes\`/\`deletes\`.`
+              : `Path \`${relPath}\` cannot appear in both \`${prev.field}\` and \`${field}\`.`,
+        },
+      };
+    }
+  } else {
+    seenByLower.set(lower, { field, path: relPath });
+  }
+  if (!resolvesInside(root, relPath)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "write_failed",
+        path: relPath,
+        hint: `Path \`${relPath}\` traverses a symlink or resolves outside \`.qa/\`.`,
+      },
+    };
+  }
+  return { ok: true, path: relPath, feature: kind.feature };
+}
+
+/**
+ * Normalizes and validates `{ writes?, deletes?, upsert_cases?, modify?, delete?, confirm_delete_active?, expect_hashes? }` for `design write`.
+ * @param {string} root
+ * @param {unknown} payload
+ * @returns {{
+ *   ok: true,
+ *   writes: DesignWriteEntry[],
+ *   deletes: string[],
+ *   upsertCases: NormalizedCasePatch[],
+ *   writeFeatures: string[],
+ *   modifyIds: Set<string>,
+ *   deleteIds: Set<string>,
+ *   confirmDeleteActive: boolean,
+ *   expectHashes: Record<string, string | null> | undefined,
+ * } | { ok: false, refusal: DesignRefusal }}
+ */
+export function normalizeDesignPayload(root, payload) {
+  if (!isPlainObject(payload)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        hint: "`--input` JSON must be `{ writes?, deletes?, upsert_cases?, modify?, delete?, confirm_delete_active?, expect_hashes? }` with at least one operation.",
+      },
+    };
+  }
+  for (const key of Object.keys(payload)) {
+    if (!DESIGN_WRITE_KEYS.has(key)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: key,
+          hint: `Unknown key \`${key}\` in \`design write\` payload; allowed keys are \`writes\`, \`deletes\`, \`upsert_cases\`, \`modify\`, \`delete\`, \`confirm_delete_active\`, \`expect_hashes\`.`,
+        },
+      };
+    }
+  }
+  if (payload.writes !== undefined && !Array.isArray(payload.writes)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        field: "writes",
+        hint: "`writes` must be an array of `{ path, content }` scenario objects.",
+      },
+    };
+  }
+  if (payload.deletes !== undefined && !Array.isArray(payload.deletes)) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        field: "deletes",
+        hint: "`deletes` must be an array of `.qa/`-relative scenario paths.",
+      },
+    };
+  }
+  if (payload.confirm_delete_active !== undefined && typeof payload.confirm_delete_active !== "boolean") {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        field: "confirm_delete_active",
+        hint: "`confirm_delete_active` must be a boolean when provided.",
       },
     };
   }
 
+  const expectRes = normalizeExpectHashes(payload.expect_hashes);
+  if (!expectRes.ok) {
+    return { ok: false, refusal: mapDesignPatchError(expectRes.error) };
+  }
+  if (expectRes.expectHashes !== undefined) {
+    for (const relPath of Object.keys(expectRes.expectHashes)) {
+      const layout = featurePathRefusal(relPath);
+      if (layout) return { ok: false, refusal: layout };
+    }
+  }
+
+  const rawWrites = payload.writes ?? [];
+  const rawDeletes = payload.deletes ?? [];
+  /** @type {Map<string, { field: "writes" | "deletes" | "upsert_cases", path: string }>} */
+  const seenByLower = new Map();
   /** @type {Set<string>} */
-  const seenLower = new Set();
-  /** @type {Set<string>} */
-  const features = new Set();
+  const writeFeatures = new Set();
   /** @type {DesignWriteEntry[]} */
   const writes = [];
+  /** @type {string[]} */
+  const deletes = [];
 
-  for (const entry of payload.writes) {
+  for (const entry of rawWrites) {
     if (!isPlainObject(entry) || typeof entry.path !== "string" || typeof entry.content !== "string") {
       return {
         ok: false,
@@ -410,79 +812,110 @@ function normalizeDesignPayload(root, payload) {
         },
       };
     }
-    if (!isSafeRelativePath(entry.path)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "design_invalid_payload",
-          path: entry.path,
-          hint: `Unsafe path \`${entry.path}\`.`,
-        },
-      };
-    }
-    const relPath = toPosix(entry.path);
-    const layout = featurePathRefusal(relPath, { rejectRules: true });
-    if (layout) return { ok: false, refusal: layout };
-    const kind = fileKind(relPath);
-    if (!kind || kind.kind !== "case") {
-      return {
-        ok: false,
-        refusal: {
-          code: "design_invalid_payload",
-          path: relPath,
-          hint: `Path \`${relPath}\` is not allowed in \`design write\`; each write must be a \`.qa/\`-relative scenario file \`features/<feature>/<scenario>.md\`.`,
-        },
-      };
-    }
-    if (!isValidFeatureSlug(kind.feature)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "feature_unknown",
-          feature: kind.feature,
-          path: relPath,
-          hint: `Unknown or invalid feature slug \`${kind.feature}\`.`,
-        },
-      };
-    }
-    const stem = relPath.split("/")[2].slice(0, -".md".length);
-    if (stem.includes("..") || stem.endsWith(".") || WINDOWS_RESERVED_STEM_REGEX.test(stem)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "design_invalid_payload",
-          path: relPath,
-          hint: `Scenario filename \`${stem}.md\` is not cross-platform safe.`,
-        },
-      };
-    }
-    const lower = relPath.toLowerCase();
-    if (seenLower.has(lower)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "design_invalid_payload",
-          path: relPath,
-          hint: `Duplicate scenario path \`${relPath}\` in \`writes\`.`,
-        },
-      };
-    }
-    seenLower.add(lower);
-    if (!resolvesInside(root, relPath)) {
-      return {
-        ok: false,
-        refusal: {
-          code: "write_failed",
-          path: relPath,
-          hint: `Path \`${relPath}\` traverses a symlink or resolves outside \`.qa/\`.`,
-        },
-      };
-    }
-    features.add(kind.feature);
-    writes.push({ path: relPath, content: entry.content });
+    const checked = validateScenarioPath(root, entry.path, seenByLower, "writes");
+    if (!checked.ok) return checked;
+    writeFeatures.add(checked.feature);
+    writes.push({ path: checked.path, content: entry.content });
   }
 
-  return { ok: true, writes, features: [...features].sort(byCodeUnit) };
+  for (const rawPath of rawDeletes) {
+    if (typeof rawPath !== "string") {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: "deletes",
+          hint: "Each entry in `deletes` must be a string `.qa/`-relative scenario path.",
+        },
+      };
+    }
+    const checked = validateScenarioPath(root, rawPath, seenByLower, "deletes");
+    if (!checked.ok) return checked;
+    deletes.push(checked.path);
+  }
+
+  /** @type {NormalizedCasePatch[]} */
+  let upsertCases = [];
+  if (payload.upsert_cases !== undefined) {
+    if (!Array.isArray(payload.upsert_cases)) {
+      return {
+        ok: false,
+        refusal: {
+          code: "design_invalid_payload",
+          field: "upsert_cases",
+          hint: "`upsert_cases` must be an array of case patch objects.",
+        },
+      };
+    }
+    for (const entry of payload.upsert_cases) {
+      if (isPlainObject(entry) && typeof entry.path === "string") {
+        const checked = validateScenarioPath(root, entry.path, seenByLower, "upsert_cases");
+        if (!checked.ok) return checked;
+        writeFeatures.add(checked.feature);
+      }
+    }
+    const ucRes = normalizeUpsertCases(payload.upsert_cases);
+    if (!ucRes.ok) return { ok: false, refusal: mapDesignPatchError(ucRes.error) };
+    upsertCases = ucRes.items;
+    for (const item of upsertCases) writeFeatures.add(item.feature);
+  }
+
+  const modifyRes = normalizeCaseIdList(payload.modify, "modify");
+  if (!modifyRes.ok) return modifyRes;
+  /** @type {Set<string>} */
+  let deleteIds = new Set();
+  if (payload.delete !== undefined) {
+    const delRes = normalizeDeleteCases(payload.delete);
+    if (!delRes.ok) return { ok: false, refusal: mapDesignPatchError(delRes.error) };
+    deleteIds = new Set(delRes.ids);
+  }
+
+  if (writes.length + deletes.length + upsertCases.length + deleteIds.size === 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        hint: "`--input` JSON must include at least one operation in `writes`, `deletes`, `upsert_cases`, or `delete`.",
+      },
+    };
+  }
+
+  const overlap = [...modifyRes.ids].filter((id) => deleteIds.has(id)).sort(byCodeUnit);
+  if (overlap.length > 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        case_ids: overlap,
+        hint: `Test Case ID(s) cannot appear in both \`modify\` and \`delete\`: ${overlap.join(", ")}.`,
+      },
+    };
+  }
+
+  const upsertIdSet = new Set(upsertCases.map((u) => u.id));
+  const modifyUpsertOverlap = [...modifyRes.ids].filter((id) => upsertIdSet.has(id)).sort(byCodeUnit);
+  if (modifyUpsertOverlap.length > 0) {
+    return {
+      ok: false,
+      refusal: {
+        code: "design_invalid_payload",
+        case_ids: modifyUpsertOverlap,
+        hint: `Test Case ID(s) cannot appear in both \`modify\` and \`upsert_cases\`: ${modifyUpsertOverlap.join(", ")}.`,
+      },
+    };
+  }
+
+  return {
+    ok: true,
+    writes,
+    deletes,
+    upsertCases,
+    writeFeatures: [...writeFeatures].sort(byCodeUnit),
+    modifyIds: modifyRes.ids,
+    deleteIds,
+    confirmDeleteActive: payload.confirm_delete_active === true,
+    expectHashes: expectRes.expectHashes,
+  };
 }
 
 /**
@@ -507,78 +940,139 @@ function mapWriteRefusal(refusal) {
 }
 
 /**
- * Executes `qa.mjs design write --input <file>`.
- * @param {DesignDeps} deps
- * @param {V2Context} ctx
- * @returns {V2Result}
+ * Resolves the user-facing hint for a `design write` diagnostic.
+ * @param {DesignWriteDiagnostic} d
+ * @returns {string}
  */
-function runWrite(deps, ctx) {
-  const inputOption = ctx.options.input;
-  if (typeof inputOption !== "string" || inputOption.trim() === "") {
-    throw usageError("`--input <file>` is required and must be a non-empty file path.", {
-      mode: "design",
-      action: "write",
-    });
-  }
+function resolveDesignWriteHint(d) {
+  return d.hint ?? LINT_CODES[d.code]?.hint ?? DESIGN_WRITE_DIAGNOSTIC_HINTS[d.code] ?? "Fix design lint errors before writing.";
+}
 
-  /** @type {unknown} */
-  let payload;
-  try {
-    payload = JSON.parse(ctx.readInput());
-  } catch (error) {
-    if (isUsageError(error)) throw error;
-    return refuse({
-      code: "design_invalid_payload",
-      hint: "`--input` file must contain valid JSON `{ writes: [{ path, content }] }`.",
-    });
-  }
+/**
+ * Collects existing-case preservation (`case_delete_undeclared`, `case_modify_undeclared`) and
+ * new/modified prose & section diagnostics (`case_lead_invalid`, `case_sections_missing`) for one
+ * staged scenario write.
+ * @param {{
+ *   path: string,
+ *   existingBlocks: ReadonlyMap<string, RawCaseBlock>,
+ *   existingRanges: ReadonlyMap<string, { start: number, end: number }>,
+ *   nextBlocks: ReadonlyMap<string, RawCaseBlock>,
+ *   nextRanges: ReadonlyMap<string, { start: number, end: number }>,
+ *   extracted: ReadonlyMap<string, ExtractedCaseProse>,
+ *   modifyIds: ReadonlySet<string>,
+ *   deleteIds: ReadonlySet<string>,
+ * }} input
+ * @returns {DesignWriteDiagnostic[]}
+ */
+function collectWriteCaseDiagnostics({
+  path,
+  existingBlocks,
+  existingRanges,
+  nextBlocks,
+  nextRanges,
+  extracted,
+  modifyIds,
+  deleteIds,
+}) {
+  /** @type {DesignWriteDiagnostic[]} */
+  const diagnostics = [];
 
-  const normalized = normalizeDesignPayload(ctx.root, payload);
-  if (!normalized.ok) return refuse(normalized.refusal);
-
-  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
-  if ("refusal" in working) return refuse(working.refusal);
-
-  const writeVer = requireWriteSchemaVersion(working.project);
-  if (!writeVer.ok) return refuse(writeVer.refusal);
-
-  for (const feature of normalized.features) {
-    const statusRefusal = featureStatusRefusal(working, feature);
-    if (statusRefusal) return refuse(statusRefusal);
-    const hasRules = working.graph.nodes.some((n) => n.kind === "rule" && n.feature === feature);
-    if (!hasRules) {
-      return refuse({
-        code: "zero_rules",
-        feature,
-        hint: `Feature \`${feature}\` has zero Rules (\`rule_<8>\`); run \`/qa-deep-dive ${feature}\` first before writing Test Cases.`,
+  for (const id of existingBlocks.keys()) {
+    if (!nextBlocks.has(id) && !deleteIds.has(id)) {
+      diagnostics.push({
+        code: "case_delete_undeclared",
+        severity: "error",
+        path,
+        line: (existingRanges.get(id)?.start ?? 0) + 1,
+        ids: [id],
+        related: [],
       });
     }
   }
 
-  /** @type {Fragment[]} */
-  const nextFragments = [];
-  /** @type {Set<string>} */
-  const caseIds = new Set();
+  for (const [id, nextBlock] of nextBlocks) {
+    const line = (nextRanges.get(id)?.start ?? 0) + 1;
+    const existingBlock = existingBlocks.get(id);
+    const isUnchangedExisting = existingBlock !== undefined && nextBlock.rawBlock === existingBlock.rawBlock;
 
-  for (const w of normalized.writes) {
-    const fragment = parseFile(w.path, w.content);
-    const extracted = extractCaseProseMap(w.path, w.content);
-    if (fragment.diagnostics.length === 0 && extracted.size === 0) {
-      return refuse({
-        code: "design_invalid_payload",
-        path: w.path,
-        hint: `Scenario file \`${w.path}\` must contain at least one \`### tc_<8>\` Test Case block.`,
+    if (existingBlock !== undefined && !isUnchangedExisting && !modifyIds.has(id)) {
+      diagnostics.push({
+        code: "case_modify_undeclared",
+        severity: "error",
+        path,
+        line,
+        ids: [id],
+        related: [],
       });
     }
-    nextFragments.push(fragment);
-    for (const id of extracted.keys()) caseIds.add(id);
+
+    if (!isUnchangedExisting) {
+      const prose = extracted.get(id);
+      if (!prose || !CASE_LEAD_RE.test(prose.lead)) {
+        diagnostics.push({
+          code: "case_lead_invalid",
+          severity: "error",
+          path,
+          line,
+          ids: [id],
+          related: [],
+        });
+      }
+      const presentKinds = new Set(prose?.sections.map((s) => s.kind) ?? []);
+      const missingSections = REQUIRED_CASE_SECTIONS.filter((s) => !presentKinds.has(s.kind)).map((s) => s.label);
+      if (missingSections.length > 0) {
+        diagnostics.push({
+          code: "case_sections_missing",
+          severity: "error",
+          path,
+          line,
+          ids: [id],
+          related: [],
+          missing_sections: missingSections,
+          hint: `Test Case \`${id}\` is missing required non-empty section(s): ${missingSections.join(", ")}.`,
+        });
+      }
+    }
   }
 
-  const existingCases = new Map(
-    working.graph.nodes
-      .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case")
-      .map((n) => [n.id, n]),
-  );
+  return diagnostics;
+}
+
+/**
+ * Prose and section diagnostics for the new cases `ids` in one staged scenario file.
+ * @param {string} path
+ * @param {string} content
+ * @param {ReadonlySet<string>} ids
+ * @returns {DesignWriteDiagnostic[]}
+ */
+export function collectNewCaseDiagnostics(path, content, ids) {
+  return collectWriteCaseDiagnostics({
+    path,
+    existingBlocks: new Map(),
+    existingRanges: new Map(),
+    nextBlocks: new Map([...extractRawCaseBlocks(path, content)].filter(([id]) => ids.has(id))),
+    nextRanges: findCaseBlockRanges(normalizeText(content)),
+    extracted: extractCaseProseMap(path, content),
+    modifyIds: new Set(),
+    deleteIds: new Set(),
+  });
+}
+
+/**
+ * The errors that block a staged write, each with its hint: graph lint and Automation-key checks on
+ * the graph as it would become, cases without a `priority` (one that never had one may stay so),
+ * and the caller's `extra` diagnostics, kept to what `touchedPaths` hold or are named by.
+ * @param {{
+ *   nextFragments: readonly Fragment[],
+ *   untouchedFragments: readonly Fragment[],
+ *   project: Project,
+ *   existingCases: ReadonlyMap<string, CaseNode>,
+ *   touchedPaths: ReadonlySet<string>,
+ *   extra: readonly DesignWriteDiagnostic[],
+ * }} input
+ * @returns {Array<DesignWriteDiagnostic & { hint: string }>}
+ */
+export function blockingWriteDiagnostics({ nextFragments, untouchedFragments, project, existingCases, touchedPaths, extra }) {
   /** @type {Diagnostic[]} */
   const priorityErrors = [];
   for (const fragment of nextFragments) {
@@ -601,48 +1095,509 @@ function runWrite(deps, ctx) {
     }
   }
 
-  const modifiedPaths = new Set(normalized.writes.map((w) => w.path));
-  const untouched = collectUntouchedFragments(ctx.root, deps.fs, modifiedPaths);
-  if (!untouched.ok) return refuse(untouched.refusal);
-  const nextGraph = buildGraph([...untouched.fragments, ...nextFragments]);
+  const nextGraph = buildGraph([...untouchedFragments, ...nextFragments]);
+  /** @type {DesignWriteDiagnostic[]} */
   const allDiagnostics = [
-    ...lintGraph(nextGraph, working.project),
-    ...checkAutomationKeys(nextFragments.flatMap((f) => f.nodes), working.project),
+    ...lintGraph(nextGraph, project),
+    ...checkAutomationKeys(nextFragments.flatMap((f) => f.nodes), project),
     ...priorityErrors,
+    ...extra,
   ];
-
   const hasStagedAutomates = nextFragments.some((f) =>
     f.nodes.some((n) => n.kind === "case" && n.automates.length > 0),
   );
 
   /** @type {Set<string>} */
   const seenDiag = new Set();
-  const blocking = allDiagnostics
+  return allDiagnostics
     .filter((d) => {
       if (d.severity !== "error") return false;
       if (d.code === "automation_key_pattern_invalid") return hasStagedAutomates;
-      return touchesModified(d, modifiedPaths);
+      return touchesModified(d, touchedPaths);
     })
     .sort(byDiagnostic)
     .filter((d) => {
       const key = JSON.stringify([d.code, d.path, d.line, d.ids, d.related]);
       return seenDiag.has(key) ? false : (seenDiag.add(key), true);
-    });
+    })
+    .map((d) => ({ ...d, hint: resolveDesignWriteHint(d) }));
+}
 
-  if (blocking.length > 0) {
-    return refuse({
-      code: "design_lint_failed",
-      diagnostics: blocking.map((d) => ({
-        ...d,
-        hint: LINT_CODES[d.code]?.hint ?? "Fix design lint errors before writing.",
-      })),
-      hint: LINT_CODES[blocking[0].code]?.hint ?? "Fix design lint errors before writing.",
+/**
+ * Formats a descriptive hint for `case_delete_active`.
+ * @param {string} caseId
+ * @param {readonly string[]} automates
+ * @param {readonly string[]} plans
+ * @returns {string}
+ */
+function buildActiveDeleteHint(caseId, automates, plans) {
+  const parts = [];
+  if (automates.length > 0) parts.push(`active \`automates:\` binding(s) (${automates.join(", ")})`);
+  if (plans.length > 0) parts.push(`open release plan reference(s) (${plans.join(", ")})`);
+  return `Test Case \`${caseId}\` has ${parts.join(" and ")}; pass \`confirm_delete_active: true\` or \`--confirm-delete-active\` to delete it.`;
+}
+
+/**
+ * Loads all valid open `.qa/plans/<release-id>.md` manifests for active-deletion guarding,
+ * ignoring missing directories, unreadable files, and malformed or archived plans.
+ * @param {string} root
+ * @param {DesignFsDeps} fs
+ * @returns {OpenPlanDoc[]}
+ */
+function loadOpenPlansSafe(root, fs) {
+  /** @type {Array<{ name: string, isFile(): boolean, isSymbolicLink?(): boolean }>} */
+  let entries = [];
+  try {
+    entries = fs.readdir(join(root, "plans"), { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  /** @type {OpenPlanDoc[]} */
+  const openPlans = [];
+  for (const entry of entries) {
+    if (!entry.isFile() || entry.isSymbolicLink?.() === true) continue;
+    if (!isOpenPlanPath(`plans/${entry.name}`)) continue;
+    /** @type {string} */
+    let text;
+    try {
+      text = fs.readFile(join(root, "plans", entry.name), "utf8");
+    } catch {
+      continue;
+    }
+    const parsed = parsePlan(text, { expectedStatus: "open" });
+    if (!parsed.ok || parsed.doc.status !== "open") continue;
+    openPlans.push(parsed.doc);
+  }
+  return openPlans.sort((a, b) => byCodeUnit(a.release_id, b.release_id));
+}
+
+/**
+ * Builds `case_delete_active` diagnostics for net-deleted Test Cases that still have active
+ * `automates:` bindings or references from open release plans. Implicit `baseline` `P0` selection
+ * is intentionally excluded so routine cleanup is not blocked by baseline-only releases.
+ * @param {{
+ *   root: string,
+ *   fs: DesignFsDeps,
+ *   graph: Graph,
+ *   existingCases: ReadonlyMap<string, CaseNode>,
+ *   touchedExistingFiles: ReadonlyArray<{ path: string, content: string, existingBlocks: ReadonlyMap<string, RawCaseBlock>, existingRanges: ReadonlyMap<string, { start: number, end: number }> }>,
+ *   stagedCaseIds: ReadonlySet<string>,
+ * }} input
+ * @returns {DesignWriteDiagnostic[]}
+ */
+function collectActiveDeleteDiagnostics({
+  root,
+  fs,
+  graph,
+  existingCases,
+  touchedExistingFiles,
+  stagedCaseIds,
+}) {
+  /** @type {Array<{ id: string, path: string, line: number, feature: string, automates: string[], ruleIds: Set<string> }>} */
+  const netDeletedCases = [];
+
+  for (const file of touchedExistingFiles) {
+    /** @type {Map<string, CaseNode> | null} */
+    let parsedFileCases = null;
+    const feature = fileKind(file.path)?.feature ?? "";
+    for (const id of file.existingBlocks.keys()) {
+      if (stagedCaseIds.has(id)) continue;
+      let node = existingCases.get(id);
+      if (!node || node.path !== file.path) {
+        if (parsedFileCases === null) {
+          parsedFileCases = new Map(
+            parseFile(file.path, file.content).nodes
+              .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case")
+              .map((n) => [n.id, n]),
+          );
+        }
+        node = parsedFileCases.get(id);
+      }
+      const automates = [...(node?.automates ?? [])].sort(byCodeUnit);
+      const { ruleIds } = collectCaseNeighborhood(graph, id);
+      netDeletedCases.push({
+        id,
+        path: file.path,
+        line: (file.existingRanges.get(id)?.start ?? 0) + 1,
+        feature: node?.feature ?? feature,
+        automates,
+        ruleIds,
+      });
+    }
+  }
+
+  if (netDeletedCases.length === 0) return [];
+
+  const openPlans = loadOpenPlansSafe(root, fs);
+  /** @type {Map<string, AuditDoc | null>} */
+  const auditCache = new Map();
+  /** @param {string} taskId */
+  const loadAuditSafe = (taskId) => {
+    if (auditCache.has(taskId)) return auditCache.get(taskId) ?? null;
+    if (!isAuditPath(`audits/${taskId}.md`)) {
+      auditCache.set(taskId, null);
+      return null;
+    }
+    /** @type {string} */
+    let text;
+    try {
+      text = fs.readFile(join(root, "audits", `${taskId}.md`), "utf8");
+    } catch {
+      auditCache.set(taskId, null);
+      return null;
+    }
+    const parsed = parseAudit(text);
+    const doc = parsed.ok ? parsed.doc : null;
+    auditCache.set(taskId, doc);
+    return doc;
+  };
+
+  /** @type {Map<string, Set<string>>} */
+  const plansByCaseKey = new Map();
+  const caseKey = (/** @type {{ path: string, id: string }} */ item) => `${item.path}\u0000${item.id}`;
+
+  for (const plan of openPlans) {
+    /** @type {Set<string>} */
+    const referencedCaseIds = new Set(plan.include_cases);
+    /** @type {Set<string>} */
+    const includedFeatures = new Set(plan.include_features);
+    /** @type {Array<{ rulesTouched: Set<string>, scopedRuleFeatures: Set<string>, featuresTouched: Set<string> }>} */
+    const auditScopes = [];
+
+    for (const taskId of plan.tasks) {
+      const audit = loadAuditSafe(taskId);
+      if (!audit) continue;
+      const impact = resolveImpactTargets(graph, audit, {
+        tiers: ["direct_change", "cross_feature_regression"],
+      });
+      for (const hit of impact.hits) referencedCaseIds.add(hit.tcId);
+
+      const rulesTouched = new Set(audit.rules_touched);
+      /** @type {Set<string>} */
+      const scopedRuleFeatures = new Set();
+      for (const ruleId of rulesTouched) {
+        const ruleNode = lookup(graph, ruleId);
+        if (ruleNode?.kind === "rule") scopedRuleFeatures.add(ruleNode.feature);
+      }
+      auditScopes.push({
+        rulesTouched,
+        scopedRuleFeatures,
+        featuresTouched: new Set(audit.features_touched),
+      });
+    }
+
+    for (const deleted of netDeletedCases) {
+      let referenced = referencedCaseIds.has(deleted.id) || includedFeatures.has(deleted.feature);
+      if (!referenced) {
+        for (const scope of auditScopes) {
+          for (const ruleId of deleted.ruleIds) {
+            if (scope.rulesTouched.has(ruleId)) {
+              referenced = true;
+              break;
+            }
+          }
+          if (referenced) break;
+          if (!scope.scopedRuleFeatures.has(deleted.feature) && scope.featuresTouched.has(deleted.feature)) {
+            referenced = true;
+            break;
+          }
+        }
+      }
+      if (referenced) {
+        const key = caseKey(deleted);
+        let set = plansByCaseKey.get(key);
+        if (!set) {
+          set = new Set();
+          plansByCaseKey.set(key, set);
+        }
+        set.add(plan.release_id);
+      }
+    }
+  }
+
+  /** @type {DesignWriteDiagnostic[]} */
+  const diagnostics = [];
+  for (const deleted of netDeletedCases) {
+    const plans = [...(plansByCaseKey.get(caseKey(deleted)) ?? [])].sort(byCodeUnit);
+    if (deleted.automates.length === 0 && plans.length === 0) continue;
+    diagnostics.push({
+      code: "case_delete_active",
+      severity: "error",
+      path: deleted.path,
+      line: deleted.line,
+      ids: [deleted.id],
+      related: [],
+      automates: deleted.automates,
+      plans,
+      hint: buildActiveDeleteHint(deleted.id, deleted.automates, plans),
     });
+  }
+  return diagnostics;
+}
+
+/**
+ * Executes `qa.mjs design write --input <file> [--confirm-delete-active]`.
+ * @param {DesignDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runWrite(deps, ctx) {
+  const inputOption = ctx.options.input;
+  if (typeof inputOption !== "string" || inputOption.trim() === "") {
+    throw usageError("`--input <file>` is required and must be a non-empty file path.", {
+      mode: "design",
+      action: "write",
+    });
+  }
+
+  /** @type {unknown} */
+  let payload;
+  try {
+    payload = JSON.parse(ctx.readInput());
+  } catch (error) {
+    if (isUsageError(error)) throw error;
+    return refuse({
+      code: "design_invalid_payload",
+      hint: "`--input` file must contain valid JSON `{ writes?: [{ path, content }], deletes?: [path] }`.",
+    });
+  }
+
+  const normalized = normalizeDesignPayload(ctx.root, payload);
+  if (!normalized.ok) return refuse(normalized.refusal);
+
+  const working = deps.loadWorkingGraph(ctx.root, deps.fs);
+  if ("refusal" in working) return refuse(working.refusal);
+
+  const writeVer = requireWriteSchemaVersion(working.project);
+  if (!writeVer.ok) return refuse(writeVer.refusal);
+
+  // Delete-only features intentionally skip `featureStatusRefusal`/`zero_rules` so orphaned
+  // scenario files in features lacking `rules.md` can still be deleted via CLI.
+  for (const feature of normalized.writeFeatures) {
+    const statusRefusal = featureStatusRefusal(working, feature);
+    if (statusRefusal) return refuse(statusRefusal);
+    const hasRules = working.graph.nodes.some((n) => n.kind === "rule" && n.feature === feature);
+    if (!hasRules) {
+      return refuse({
+        code: "zero_rules",
+        feature,
+        hint: `Feature \`${feature}\` has zero Rules (\`rule_<8>\`); run \`/qa-deep-dive ${feature}\` first before writing Test Cases.`,
+      });
+    }
+  }
+
+  const scan = scanWorkingFeatureFiles(ctx.root, deps.fs);
+  if (!scan.ok) return refuse(scan.refusal);
+  const onDiskFiles = new Set(scan.files);
+
+  // When `writes` is non-empty, unknown `delete` IDs must fall through to `unusedDeleteIds`
+  // (`design_invalid_payload`, `field: "delete"`) to preserve backwards compatibility.
+  const patchDeleteIds =
+    normalized.writes.length > 0
+      ? [...normalized.deleteIds].filter((id) => lookup(working.graph, id)?.kind === "case")
+      : [...normalized.deleteIds];
+
+  /** @type {Extract<CompileCasePatchesResult, { ok: true }> | null} */
+  let compiled = null;
+  if (normalized.upsertCases.length > 0 || patchDeleteIds.length > 0) {
+    /** @type {CompileCasePatchesResult} */
+    let compiledRes;
+    try {
+      compiledRes = compileCasePatches({
+        upsertCases: normalized.upsertCases,
+        deleteIds: patchDeleteIds,
+        graph: working.graph,
+        readText: makeReadQaText(ctx.root, deps.fs),
+        wholeFileWritePaths: normalized.writes.map((w) => w.path),
+        wholeFileDeletePaths: normalized.deletes,
+      });
+    } catch (error) {
+      if (error instanceof Error && "code" in error) {
+        return refuse({
+          code: "write_failed",
+          hint: `Could not read existing scenario file while compiling patch operations: ${error.message}`,
+        });
+      }
+      throw error;
+    }
+    if (!compiledRes.ok) return refuse(mapDesignPatchError(compiledRes.error));
+    compiled = compiledRes;
+  }
+
+  const stagedWrites = [
+    ...normalized.writes.map((w) => ({ entry: w, isWholeFile: true })),
+    ...(compiled?.writes ?? []).map((w) => ({ entry: w, isWholeFile: false })),
+  ];
+  const allWrites = stagedWrites.map((s) => s.entry);
+
+  /** @type {Fragment[]} */
+  const nextFragments = [];
+  /** @type {Set<string>} */
+  const caseIds = new Set();
+  /** @type {DesignWriteDiagnostic[]} */
+  const writeCaseDiagnostics = [];
+  /** @type {Array<{ path: string, content: string, existingBlocks: ReadonlyMap<string, RawCaseBlock>, existingRanges: ReadonlyMap<string, { start: number, end: number }> }>} */
+  const touchedExistingFiles = [];
+  /** @type {Set<string>} */
+  const droppedExistingIds = new Set();
+  /** @type {Set<string>} */
+  const wholeFileModifiedExistingIds = new Set();
+
+  for (const { entry: w, isWholeFile } of stagedWrites) {
+    const fragment = parseFile(w.path, w.content);
+    const extracted = extractCaseProseMap(w.path, w.content);
+    if (fragment.diagnostics.length === 0 && extracted.size === 0) {
+      return refuse({
+        code: "design_invalid_payload",
+        path: w.path,
+        hint: `Scenario file \`${w.path}\` must contain at least one \`### tc_<8>\` Test Case block.`,
+      });
+    }
+
+    /** @type {Map<string, RawCaseBlock>} */
+    let existingBlocks = new Map();
+    /** @type {Map<string, { start: number, end: number }>} */
+    let existingRanges = new Map();
+    if (onDiskFiles.has(w.path)) {
+      /** @type {string} */
+      let existingContent;
+      try {
+        existingContent = deps.fs.readFile(join(ctx.root, ...w.path.split("/")), "utf8");
+      } catch {
+        return refuse({
+          code: "write_failed",
+          path: w.path,
+          hint: `Could not read existing scenario file \`${w.path}\`.`,
+        });
+      }
+      existingBlocks = extractRawCaseBlocks(w.path, existingContent);
+      existingRanges = findCaseBlockRanges(normalizeText(existingContent));
+      touchedExistingFiles.push({ path: w.path, content: existingContent, existingBlocks, existingRanges });
+    }
+
+    const nextBlocks = extractRawCaseBlocks(w.path, w.content);
+    const nextRanges = findCaseBlockRanges(normalizeText(w.content));
+    for (const [id, existingBlock] of existingBlocks) {
+      const nextBlock = nextBlocks.get(id);
+      if (!nextBlock) droppedExistingIds.add(id);
+      else if (nextBlock.rawBlock !== existingBlock.rawBlock && isWholeFile) {
+        wholeFileModifiedExistingIds.add(id);
+      }
+    }
+    const upsertedIdsForFile = compiled?.upsertedIdsByPath.get(w.path) ?? [];
+    const effectiveModifyIds = isWholeFile
+      ? normalized.modifyIds
+      : new Set([...normalized.modifyIds, ...upsertedIdsForFile]);
+
+    writeCaseDiagnostics.push(
+      ...collectWriteCaseDiagnostics({
+        path: w.path,
+        existingBlocks,
+        existingRanges,
+        nextBlocks,
+        nextRanges,
+        extracted,
+        modifyIds: effectiveModifyIds,
+        deleteIds: normalized.deleteIds,
+      }),
+    );
+
+    nextFragments.push(fragment);
+    for (const id of extracted.keys()) caseIds.add(id);
+  }
+
+  const unusedDeleteIds = [...normalized.deleteIds].filter((id) => !droppedExistingIds.has(id)).sort(byCodeUnit);
+  if (unusedDeleteIds.length > 0) {
+    return refuse({
+      code: "design_invalid_payload",
+      field: "delete",
+      case_ids: unusedDeleteIds,
+      hint: `Declared \`delete\` ID(s) did not remove any existing Test Case from \`writes\`: ${unusedDeleteIds.join(", ")}.`,
+    });
+  }
+  const unusedModifyIds = [...normalized.modifyIds].filter((id) => !wholeFileModifiedExistingIds.has(id)).sort(byCodeUnit);
+  if (unusedModifyIds.length > 0) {
+    return refuse({
+      code: "design_invalid_payload",
+      field: "modify",
+      case_ids: unusedModifyIds,
+      hint: `Declared \`modify\` ID(s) did not alter any existing Test Case in \`writes\`: ${unusedModifyIds.join(", ")}.`,
+    });
+  }
+
+  for (const relPath of normalized.deletes) {
+    if (!onDiskFiles.has(relPath)) {
+      return refuse({
+        code: "design_invalid_payload",
+        path: relPath,
+        hint: `Scenario file \`${relPath}\` does not exist.`,
+      });
+    }
+    /** @type {string} */
+    let existingContent;
+    try {
+      existingContent = deps.fs.readFile(join(ctx.root, ...relPath.split("/")), "utf8");
+    } catch {
+      return refuse({
+        code: "write_failed",
+        path: relPath,
+        hint: `Could not read existing scenario file \`${relPath}\`.`,
+      });
+    }
+    touchedExistingFiles.push({
+      path: relPath,
+      content: existingContent,
+      existingBlocks: extractRawCaseBlocks(relPath, existingContent),
+      existingRanges: findCaseBlockRanges(normalizeText(existingContent)),
+    });
+  }
+
+  const existingCases = new Map(
+    working.graph.nodes
+      .filter(/** @returns {n is CaseNode} */ (n) => n.kind === "case")
+      .map((n) => [n.id, n]),
+  );
+  /** @type {Set<string>} */
+  const stagedCaseIds = new Set();
+  for (const fragment of nextFragments) {
+    for (const node of fragment.nodes) {
+      if (node.kind === "case") stagedCaseIds.add(node.id);
+    }
+  }
+  const confirmDeleteActive = Boolean(
+    normalized.confirmDeleteActive || ctx.options["confirm-delete-active"] === true,
+  );
+  const activeDeleteDiagnostics = confirmDeleteActive
+    ? []
+    : collectActiveDeleteDiagnostics({
+        root: ctx.root,
+        fs: deps.fs,
+        graph: working.graph,
+        existingCases,
+        touchedExistingFiles,
+        stagedCaseIds,
+      });
+
+  const touchedPaths = new Set([...allWrites.map((w) => w.path), ...normalized.deletes]);
+  const untouched = collectUntouchedFragments(ctx.root, deps.fs, touchedPaths);
+  if (!untouched.ok) return refuse(untouched.refusal);
+  const blocking = blockingWriteDiagnostics({
+    nextFragments,
+    untouchedFragments: untouched.fragments,
+    project: working.project,
+    existingCases,
+    touchedPaths,
+    extra: [...writeCaseDiagnostics, ...activeDeleteDiagnostics],
+  });
+  if (blocking.length > 0) {
+    return refuse({ code: "design_lint_failed", diagnostics: blocking, hint: blocking[0].hint });
   }
 
   const writeRes = deps.fs.writeQa({
     root: ctx.root,
-    writes: normalized.writes,
+    writes: allWrites,
+    deletes: normalized.deletes,
+    ...(normalized.expectHashes !== undefined && { expect_hashes: normalized.expectHashes }),
   });
   if (!writeRes.ok) return refuse(mapWriteRefusal(writeRes.refusal));
 
@@ -653,61 +1608,10 @@ function runWrite(deps, ctx) {
       action: "write",
       ok: true,
       written: writeRes.written,
+      ...(writeRes.deleted.length > 0 && { deleted: writeRes.deleted }),
       case_ids: [...caseIds].sort(byCodeUnit),
     },
   };
-}
-
-/**
- * Parses `--limit <n>` for `design classify-brief` (positive integer, default 50, max 200).
- * @param {unknown} raw
- * @returns {number}
- */
-function parseClassifyLimit(raw) {
-  if (raw === undefined) return DEFAULT_CLASSIFY_LIMIT;
-  const str = String(raw).trim();
-  if (!/^[1-9]\d*$/.test(str)) {
-    throw usageError(`\`--limit\` must be a whole number from 1 to ${MAX_CLASSIFY_LIMIT}.`, {
-      mode: "design",
-      action: "classify-brief",
-      limit: raw,
-    });
-  }
-  const n = Number(str);
-  if (!Number.isSafeInteger(n) || n < 1 || n > MAX_CLASSIFY_LIMIT) {
-    throw usageError(`\`--limit\` must be a whole number from 1 to ${MAX_CLASSIFY_LIMIT}.`, {
-      mode: "design",
-      action: "classify-brief",
-      limit: raw,
-    });
-  }
-  return n;
-}
-
-/**
- * Parses `--offset <m>` for `design classify-brief` (non-negative integer, default 0).
- * @param {unknown} raw
- * @returns {number}
- */
-function parseClassifyOffset(raw) {
-  if (raw === undefined) return 0;
-  const str = String(raw).trim();
-  if (!/^\d+$/.test(str)) {
-    throw usageError("`--offset` must be a non-negative whole number.", {
-      mode: "design",
-      action: "classify-brief",
-      offset: raw,
-    });
-  }
-  const n = Number(str);
-  if (!Number.isSafeInteger(n) || n < 0) {
-    throw usageError("`--offset` must be a non-negative whole number.", {
-      mode: "design",
-      action: "classify-brief",
-      offset: raw,
-    });
-  }
-  return n;
 }
 
 /**
@@ -729,8 +1633,19 @@ function runClassifyBrief(deps, args, ctx) {
 
   const all = ctx.options.all === true;
   const summaryOnly = ctx.options["summary-only"] === true;
-  const limit = parseClassifyLimit(ctx.options.limit);
-  const offset = parseClassifyOffset(ctx.options.offset);
+  const limit = parsePositiveIntOption(ctx.options.limit, {
+    mode: "design",
+    action: "classify-brief",
+    option: "limit",
+    defaultValue: DEFAULT_CLASSIFY_LIMIT,
+    max: MAX_CLASSIFY_LIMIT,
+  });
+  const offset = parseNonNegativeIntOption(ctx.options.offset, {
+    mode: "design",
+    action: "classify-brief",
+    option: "offset",
+    defaultValue: 0,
+  });
 
   const working = deps.loadWorkingGraph(ctx.root, deps.fs);
   if ("refusal" in working) return refuse(working.refusal);
@@ -981,72 +1896,19 @@ function normalizeClassifyPayload(payload) {
 
 /**
  * Finds line index ranges `[start, end)` for every valid `### tc_<8>` block in normalized scenario
- * lines, matching `parseFile` / `extractRawCaseBlocks` fence and heading boundaries.
+ * lines via `scanBlocks`.
  * @param {string} normalized
  * @returns {Map<string, { start: number, end: number }>}
  */
 function findCaseBlockRanges(normalized) {
-  const lines = normalized.split("\n");
-  const split = splitFile(normalized);
-  const fences = split.elements.filter((el) => el.kind === "fence");
-  const bodyFrom = split.frontmatter ? split.frontmatter.endLine : 0;
-  const isFenced = (/** @type {number} */ idx) => fences.some((f) => idx >= f.line - 1 && idx <= f.endLine - 1);
-  const starts = split.elements
-    .filter((el) => el.kind === "heading" && el.level === 3 && CASE_HEADING.test(lines[el.line - 1]))
-    .map((el) => el.line - 1);
-  /** @type {number[]} */
-  const stops = [];
-  if (!(lines[0] === "---" && split.frontmatter === null)) {
-    for (let i = bodyFrom; i < lines.length; i++) {
-      if (!isFenced(i) && CASE_SECTION_BOUNDARY.test(lines[i])) stops.push(i);
-    }
-  }
+  const { blocks } = scanBlocks(normalized, { alreadyNormalized: true });
   /** @type {Map<string, { start: number, end: number }>} */
   const ranges = new Map();
-  for (let n = 0; n < starts.length; n++) {
-    const start = starts[n];
-    const nextStart = n + 1 < starts.length ? starts[n + 1] : lines.length;
-    const nextStop = stops.find((s) => s > start) ?? lines.length;
-    const end = Math.min(nextStart, nextStop);
-    const heading = (/** @type {RegExpMatchArray} */ (lines[start].match(CASE_HEADING)))[1].trim();
-    const id = heading.split(/\s+/)[0] ?? "";
-    if (!CASE_ID.test(id) || ranges.has(id)) continue;
-    ranges.set(id, { start, end });
+  for (const block of blocks) {
+    if (block.kind !== "case" || !block.isValidId || ranges.has(block.id)) continue;
+    ranges.set(block.id, { start: block.start, end: block.end });
   }
   return ranges;
-}
-
-/**
- * Applies a priority update in-place at line 1 inside the leading `yaml` fence of a `### tc_<8>`
- * raw block after stripping any pre-existing `priority:` lines.
- * @param {string} beforeBlock
- * @param {CasePriority} priority
- * @returns {string | null}
- */
-function rewriteCaseBlockPriority(beforeBlock, priority) {
-  const stripped = stripCaseYamlKeys(beforeBlock, ["priority"]);
-  const blockLines = stripped.split("\n");
-  let idx = 1;
-  while (idx < blockLines.length && blockLines[idx].trim() === "") idx++;
-  if (idx >= blockLines.length || !/^```yaml\s*$/.test(blockLines[idx])) {
-    return null;
-  }
-  const open = idx;
-  let close = open + 1;
-  while (close < blockLines.length && !/^```\s*$/.test(blockLines[close])) close++;
-  if (close >= blockLines.length) {
-    return null;
-  }
-  const afterLines = [
-    ...blockLines.slice(0, open + 1),
-    `priority: ${priority}`,
-    ...blockLines.slice(open + 1),
-  ];
-  const afterBlock = afterLines.join("\n");
-  if (stripCaseYamlKeys(beforeBlock, ["priority"]) !== stripCaseYamlKeys(afterBlock, ["priority"])) {
-    return null;
-  }
-  return afterBlock;
 }
 
 /**
@@ -1145,17 +2007,25 @@ function runClassifyWrite(deps, ctx) {
       });
     }
 
+    const hasBom = rawContent.startsWith("\uFEFF");
     const eol = rawContent.includes("\r\n") ? "\r\n" : "\n";
     const normalizedText = normalizeText(rawContent);
-    const lines = normalizedText.split("\n");
-    const ranges = findCaseBlockRanges(normalizedText);
+    const scanned = scanBlocks(normalizedText, { alreadyNormalized: true });
+    const lines = [...scanned.lines];
+    /** @type {Map<string, ScannedBlock>} */
+    const blockById = new Map();
+    for (const block of scanned.blocks) {
+      if (block.kind === "case" && block.isValidId && !blockById.has(block.id)) {
+        blockById.set(block.id, block);
+      }
+    }
     const fileUpdates = /** @type {Array<{ id: string, priority: CasePriority }>} */ (updatesByPath.get(relPath));
 
-    /** @type {Array<{ id: string, priority: CasePriority, start: number, end: number }>} */
+    /** @type {Array<{ id: string, priority: CasePriority, block: ScannedBlock }>} */
     const resolved = [];
     for (const u of fileUpdates) {
-      const range = ranges.get(u.id);
-      if (!range) {
+      const block = blockById.get(u.id);
+      if (!block) {
         return refuse({
           code: "case_not_found",
           case_ids: [u.id],
@@ -1163,15 +2033,14 @@ function runClassifyWrite(deps, ctx) {
           hint: `Could not locate \`### ${u.id}\` block in \`${relPath}\`.`,
         });
       }
-      resolved.push({ ...u, ...range });
+      resolved.push({ ...u, block });
     }
-    resolved.sort((a, b) => b.start - a.start);
+    resolved.sort((a, b) => b.block.start - a.block.start);
 
     for (const item of resolved) {
-      const rawSlice = lines.slice(item.start, item.end).join("\n");
-      const beforeBlock = rawSlice.replace(/\n+$/, "");
-      const trailingNewlines = rawSlice.slice(beforeBlock.length);
-      const afterBlock = rewriteCaseBlockPriority(beforeBlock, item.priority);
+      const strippedBlock = rewriteBlockYamlKeys(item.block.rawBlock, { priority: null });
+      const afterBlock =
+        strippedBlock === null ? null : rewriteBlockYamlKeys(strippedBlock, { priority: item.priority });
       if (afterBlock === null) {
         return refuse({
           code: "design_invalid_payload",
@@ -1180,13 +2049,14 @@ function runClassifyWrite(deps, ctx) {
           hint: `Test Case \`${item.id}\` in \`${relPath}\` is missing a closed leading \`yaml\` metadata fence.`,
         });
       }
-      const replacementLines = (afterBlock + trailingNewlines).split("\n");
-      lines.splice(item.start, item.end - item.start, ...replacementLines);
+      const replacementLines = (afterBlock + item.block.trailingNewlines).split("\n");
+      lines.splice(item.block.start, item.block.end - item.block.start, ...replacementLines);
       updatedIds.push(item.id);
     }
 
     const nextNormalized = lines.join("\n");
-    const nextContent = eol === "\r\n" ? nextNormalized.replace(/\n/g, "\r\n") : nextNormalized;
+    const withEol = eol === "\r\n" ? nextNormalized.replace(/\n/g, "\r\n") : nextNormalized;
+    const nextContent = hasBom ? `\uFEFF${withEol}` : withEol;
     writes.push({ path: relPath, content: nextContent });
     nextFragments.push(parseFile(relPath, nextContent));
   }
@@ -1229,17 +2099,17 @@ function runClassifyWrite(deps, ctx) {
  */
 export function designMode(deps = DESIGN_DEFAULT_DEPS) {
   return {
-    usage: "design <brief <feature> | write --input <file> | classify-brief [<feature>] [--all] [--summary-only] [--limit <n>] [--offset <m>] | classify-write --input <file>>",
+    usage: "design <brief <feature> [--summary-only] [--limit <n>] [--offset <m>] | write --input <file> [--confirm-delete-active] | classify-brief [<feature>] [--all] [--summary-only] [--limit <n>] [--offset <m>] | classify-write --input <file>>",
     actions: {
       brief: {
-        usage: "design brief <feature>",
-        options: {},
+        usage: "design brief <feature> [--summary-only] [--limit <n>] [--offset <m>]",
+        options: { "summary-only": "flag", limit: "value", offset: "value" },
         positionals: { min: 1, max: 1 },
         run: (args, ctx) => runBrief(deps, args, ctx),
       },
       write: {
-        usage: "design write --input <file>",
-        options: { input: "value" },
+        usage: "design write --input <file> [--confirm-delete-active]",
+        options: { input: "value", "confirm-delete-active": "flag" },
         positionals: { min: 0, max: 0 },
         run: (_args, ctx) => runWrite(deps, ctx),
       },

@@ -1,10 +1,12 @@
 // @ts-check
 // CLI-only credential reads. Values stay inside the caller; never put a resolved value in output.
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { isRepoRelativePath } from "./access-note.mjs";
 import { isMap } from "./dialect.mjs";
 import { runGit } from "./git.mjs";
+import { GITIGNORE, withIgnoreLines } from "./gitignore-line.mjs";
 import { isContained, resolvesInside } from "./paths.mjs";
 
 /** @import { KnownSecretInput } from "./credentials.mjs" */
@@ -225,6 +227,43 @@ export function fileStanding(dir, rel, codes, { skipOutsideRepo = false, checkou
 }
 
 /**
+ * Whether git would ignore the untracked `rel` once `lines` are appended to the root `.gitignore` of
+ * `top`, without changing it. Git itself decides, on a temporary copy of the `.gitignore` files that
+ * apply to `rel`, so a deeper one that brings the file back still counts, and so does the
+ * repository's `.git/info/exclude`. `false` when git can't tell; throws when the copy can't be made.
+ * @param {string} top The repository's top directory.
+ * @param {string} rel
+ * @param {readonly string[]} lines
+ * @returns {boolean}
+ */
+export function ignoredAfterAppend(top, rel, lines) {
+  const posixRel = rel.split("\\").join("/");
+  const gitDir = runGit(top, ["rev-parse", "--absolute-git-dir"]);
+  if (gitDir.status !== 0) return false;
+  const copy = mkdtempSync(join(tmpdir(), "qa-ignore-"));
+  try {
+    const folders = posixRel.split("/").slice(0, -1);
+    for (let depth = 0; depth <= folders.length; depth += 1) {
+      const folder = folders.slice(0, depth);
+      mkdirSync(join(copy, ...folder), { recursive: true });
+      const source = join(top, ...folder, GITIGNORE);
+      const stat = lstatSync(source, { throwIfNoEntry: false });
+      // Git reads no `.gitignore` that is a link.
+      if (stat !== undefined && !stat.isFile()) continue;
+      const current = stat === undefined ? "" : readFileSync(source, "utf8");
+      const text = depth === 0 ? withIgnoreLines(current, lines) : current;
+      // A sparse checkout leaves out files git still reads from its index; an empty copy would hide them.
+      if (stat === undefined && text === "") continue;
+      writeFileSync(join(copy, ...folder, GITIGNORE), text);
+    }
+    const args = [`--git-dir=${gitDir.stdout.trim()}`, `--work-tree=${copy}`, "check-ignore", "--quiet", "--", posixRel];
+    return runGit(copy, args).status === 0;
+  } finally {
+    rmSync(copy, { recursive: true, force: true });
+  }
+}
+
+/**
  * Check the existing repo-root .env without reading it. Git errors fail closed.
  * Tracked files are refused even when an ignore pattern also matches them.
  * @param {string} root The .qa directory.
@@ -406,6 +445,19 @@ export function resolveAuthKey(root, key, { verifyIgnored = true, roots } = {}) 
     if (hits[0]?.[1]) return { value: hits[0][1] };
   }
   return { value: null };
+}
+
+/**
+ * Why an Auth file that exists can't be read, or null. Its git standing is not checked.
+ * @param {string} root The `.qa` directory.
+ * @returns {CredentialSourceRefusal | null}
+ */
+export function authReadRefusal(root) {
+  for (const loc of authFiles(root)) {
+    const read = existsSync(loc.file) ? authEntries(loc, { verifyIgnored: false }) : null;
+    if (read?.refusal) return read.refusal;
+  }
+  return null;
 }
 
 /**

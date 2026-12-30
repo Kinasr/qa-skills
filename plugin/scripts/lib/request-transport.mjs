@@ -1,6 +1,6 @@
 // @ts-check
 // Plan-agnostic HTTP transport seam: Node `fetch` (`useFetch` / header-only sessions) or browser
-// `page.request.fetch`. Secret-bearing browser calls use a transient `<run-dir>/auth/request-<uuid>.js`
+// `page.request.fetch`. Secret-bearing browser calls use a transient `<exec-dir>/auth/request-<uuid>.js`
 // script deleted in `finally`, while all response and error scrubbing runs in Node via `credentials.mjs`.
 /** @import { KnownSecretInput } from "./credentials.mjs" */
 /** @import { ExecutionSession } from "./execution-guard.mjs" */
@@ -9,13 +9,12 @@
 /** @import { TesterRequestSuccess } from "./tester-request.mjs" */
 import { randomUUID } from "node:crypto";
 import { chmodSync, mkdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
-import { scrubJsonValue, scrubText } from "./credentials.mjs";
-import { playwright, sectionsOf, sweepStaleRequestFiles } from "./execution-guard.mjs";
+import { join } from "node:path";
+import { REDACTED, scrubJsonValue, scrubText } from "./credentials.mjs";
+import { playwright, requestScriptDir, sectionsOf, sweepStaleRequestFiles } from "./execution-guard.mjs";
 import { injectHeader } from "./header-credential.mjs";
-import { errorLine, MAX_FETCHED, requestCode, RESPONSE_HEADERS } from "./tester-request.mjs";
+import { errorLine, isSensitiveHeader, MAX_FETCHED, requestCode } from "./tester-request.mjs";
 
-const AUTH_DIR = "auth";
 const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /** @typedef {{ missing?: boolean, refused?: boolean, refusal?: PlatformRefusal, error?: string, result?: string, credential_sent?: boolean }} RequestTransportResult */
@@ -23,7 +22,7 @@ const READ_ONLY_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 
 /**
  * Execute an HTTP request either via Node `fetch` (`useFetch: true` or `header-only` session) or
- * via Playwright `page.request.fetch`. Writes `<run-dir>/auth/request-<uuid>.js` only when a
+ * via Playwright `page.request.fetch`. Writes `<exec-dir>/auth/request-<uuid>.js` only when a
  * browser `page.request.fetch` sends a `header_via` credential, deleting it in `finally`.
  * When `readOnly` is true, rejects mutating HTTP methods and non-undefined request bodies before
  * calling `playwright` or `fetch`.
@@ -70,8 +69,8 @@ export function requestTransport({
   });
   let ran;
   if (credential !== null) {
-    const auth = join(dirname(dirname(execDir)), AUTH_DIR);
-    sweepStaleRequestFiles(execDir, auth);
+    const auth = requestScriptDir(execDir);
+    sweepStaleRequestFiles(execDir);
     const platform = platformContext?.platform ?? process.platform;
     if (platform === "win32") mkdirSync(auth, { recursive: true });
     else { mkdirSync(auth, { recursive: true, mode: 0o700 }); chmodSync(auth, 0o700); }
@@ -120,10 +119,9 @@ async function fetchRequest(request, credential, knownSecrets, headerNames) {
     } catch {
       scrubbed = scrubText(text, knownSecrets, headerNames);
     }
-    const headers = Object.fromEntries(RESPONSE_HEADERS.flatMap((name) => {
-      const value = response.headers.get(name);
-      return value === null ? [] : [[name, scrubText(value, knownSecrets, headerNames)]];
-    }));
+    // `fetch` joins a repeated header into one value; only `set-cookie` comes once per line, and it is redacted.
+    const headers = Object.fromEntries([...response.headers].map(([name, value]) =>
+      [name, isSensitiveHeader(name, headerNames) ? REDACTED : scrubText(value, knownSecrets, headerNames)]));
     /** @type {TransportResponse} */
     const result = { status: response.status, headers, body: scrubbed.slice(0, MAX_FETCHED), cut: scrubbed.length > MAX_FETCHED };
     return { result: JSON.stringify(result), credential_sent: credential !== null };

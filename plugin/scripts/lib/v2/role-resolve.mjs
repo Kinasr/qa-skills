@@ -1,12 +1,17 @@
 // @ts-check
 // Pure 3-tier Role resolution for v2 `/qa-execute` (Wave 4 PR 3):
 // filters `.qa/access.md` notes by `--target` origin, then resolves:
-//   (1) `--role <name>` (`role_unknown` if missing on target)
-//   (2) `As <Role>, ` actor-lead (including canonical `As an unauthenticated user,` /
-//       `As an unauthenticated visitor,`), whole-token Case prose, then `verifies` Rules fallback
-//       only when Case prose has no match (`role_ambiguous` on multi-match)
+//   (1) every `As <Role>, ` actor-lead in the Case, one actor (login) each, signed-out leads
+//       included; a lead whose Role has no login goes to `blocked`, never refusing the Run
+//   (2) for a Case that leads with none: `--role <name>`, else a single Role mentioned in Case
+//       prose, then in the `verifies` Rules (`role_ambiguous` on multi-match)
+// A `--role` with no login on the target refuses the Run (`role_unknown`), taken or not.
+// With `row`, one "Repeat for" row is resolved: its values fill each `<Column>`, and a Case that
+// leads with no Role takes the row's `Role` cell as its lead.
 //   (3) `--default-role <name>`, `--unauthenticated`, or a single role-less default note
 //       (`role_required` if none).
+
+import { fillRow, withoutRepeatSection } from "./repeat-table.mjs";
 
 /**
  * Minimal Access note shape consumed by `resolveCaseRole`.
@@ -59,12 +64,23 @@
  */
 
 /**
- * Resolved Role and Access note binding for one Case against a target origin.
+ * One actor of a Case: a Role, the default account, or a signed-out user, and the Access note its
+ * session uses.
  * @typedef {{
  *   kind: "role" | "default_note" | "unauthenticated",
  *   role: string | null,
  *   note: AccessNoteLike | null,
+ * }} RoleActor
+ */
+
+/**
+ * Resolved actors for one Case against a target origin. `kind`, `role` and `note` are the first
+ * actor's; `blocked` names each lead that has no login.
+ * @typedef {RoleActor & {
  *   tier: RoleResolutionTier,
+ *   actors: RoleActor[],
+ *   blocked: string[],
+ *   role_flag_ignored: boolean,
  * }} RoleResolution
  */
 
@@ -79,6 +95,7 @@
  *   role?: string,
  *   defaultRole?: string,
  *   unauthenticated?: boolean,
+ *   row?: Readonly<Record<string, string>>,
  * }} ResolveCaseRoleInput
  */
 
@@ -96,11 +113,37 @@ export const ROLE_REFUSAL_CODES = Object.freeze([
 
 const URL_HOST_ONLY = /^url:https?:\/\/[^/?#]+$/;
 const CASE_HEADING_PREFIX = /^###\s+tc_[^\s]+\s*/;
-const AS_ACTOR_LEAD = /(?:^|[\r\n]|(?:\*\*|\d+\.|[-*])\s+|[.!?]\s+)\s*As\s+([^,\r\n]{1,80}),/g;
+const AS_ACTOR_LEAD = /(?:^|[\r\n]|(?:\*\*|\d+[.)]|[-*+>])\s+|[.!?:;]["')\]]?\s+)\s*(?:\*\*|__|[*_])?As\s+([^,\r\n]{1,80}),/g;
 const UNAUTHENTICATED_ACTOR = /^(?:an?\s+)?unauthenticated\s+(?:user|visitor)$/i;
-const UNAUTHENTICATED_NOTE_TOKEN = /^(?:unauthenticated(?:\s+(?:user|visitor))?|anonymous(?:\s+(?:user|visitor))?|anon|guest|visitor|public)$/i;
+const UNAUTHENTICATED_NOTE_TOKEN = /^(?:(?:unauthenticated|anonymous|public|(?:signed|logged)[- ]out)(?:\s+(?:user|visitor))?|anon|guest|visitor)$/i;
 const LEADING_ARTICLE = /^(?:a|an|the)\s+/i;
+// Words that say which session or account of a Role, not which Role: "a signed-in Librarian".
+const SAME_ROLE_WORDS = /^(?:(?:same|that|(?:signed|logged)[- ]in|authenticated|registered|authori[sz]ed|existing|valid)\s+)+/i;
+// What follows a person: "an auditor with access", "a Member who owes a fine".
+const PERSON_CLAUSE = /\s+(?:with|who|whose)\s.*$/i;
+// What may follow a known Role: "a member of the library".
+const ROLE_CLAUSE = /\s+(?:of|on|in|from|at)\s.*$/i;
+// What follows the noun of an ordinary phrase: "result of the error", "alternative to email".
+const NOUN_CLAUSE = /\s+(?:of|to|for|on|in|from|at)\s.*$/i;
+const NAME_WORD = /^\p{L}[\p{L}\p{N}_-]*$/u;
+const CLAUSE_VERB = /^(?:can|could|will|would|shall|should|must|may|might|is|are|was|were|be|has|have|had|does|do|did)$/i;
+// The first and last words of ordinary "As …," phrases: "As soon as …,", "As a result,".
+const PHRASE_OPENERS = new Set(
+  ("of in on at per for to from with by if though we you they it he she i this that these those there same one "
+    + "soon long far much many more each every all both no part such well before after when while "
+    + "expected shown described noted stated required mentioned listed specified documented opposed compared seen written given done")
+    .split(" "),
+);
+const PHRASE_ENDINGS = new Set(
+  ("result consequence outcome effect reminder example aside note exception precondition prerequisite step check rule test "
+    + "case scenario path flow point condition action verification assertion variation "
+    + "precaution control baseline alternative workaround safeguard fallback comparison bonus matter default whole follow-up followup "
+    + "normal proof evidence input output data preparation background context experiment "
+    + "setup cleanup above below before after always usual such well ever follows shown written seen done given next first second last final now here in out on up off")
+    .split(" "),
+);
 const NO_LOGIN_VIA = "none";
+const ROLE_COLUMN = "role";
 
 /**
  * Finds a matching `via: none` Access note for signed-out execution without inventing a login
@@ -333,34 +376,137 @@ function lookupRoleCandidate(candidate, roleNotes, lowerMap) {
 }
 
 /**
- * Extracts `As <Actor>, ` leads from Case prose and resolves them against `roleNotes` or
- * canonical unauthenticated phrasing.
- * @param {string} prose
+ * Whether a phrase that names no known Role still reads as a Role name, so its lead is not dropped:
+ * a few plain words that are neither an ordinary phrase nor a clause ("the page loads").
+ * @param {string} phrase without its article
+ * @param {boolean} qualified whether a word such as "same" or "that" came before it
+ * @returns {boolean}
+ */
+function looksLikeRole(phrase, qualified) {
+  const words = phrase.split(" ");
+  const last = words[words.length - 1];
+  if (words.length > 4 || !words.every((word) => NAME_WORD.test(word))) return false;
+  if (PHRASE_OPENERS.has(words[0].toLowerCase()) || PHRASE_ENDINGS.has(last.toLowerCase())) return false;
+  // "a result of the error" is about its first noun. A capital keeps a name such as "Point of Sale".
+  if (PHRASE_ENDINGS.has(/** @type {string} */ (phrase.replace(NOUN_CLAUSE, "").split(" ").pop()))) return false;
+  if (words.some((word) => CLAUSE_VERB.test(word))) return false;
+  // "As requested," is one participle, "As previously," an adverb; "As time passes," ends on a verb.
+  // "As that happens," is a clause although one word is left of it.
+  return words.length === 1 && !qualified ? !/(?:ed|ly)$/.test(last) : !/^\p{Ll}.*(?:s|ed|ing)$/u.test(last);
+}
+
+/**
+ * What one `As …,` lead names, or `null` for an ordinary phrase. A `role` lead with no `matches`
+ * has no login on the target.
+ * @param {string} raw
  * @param {Map<string, AccessNoteLike>} roleNotes
  * @param {Map<string, string[]>} lowerMap
- * @returns {{ roles: string[], unauthenticated: boolean, unauthenticatedHint?: string }}
+ * @param {ReadonlySet<string>} knownRoles every Role any note names, lower case
+ * @returns {{ type: "unauthenticated", hint: string } | { type: "role", name: string, matches: string[] } | { type: "user", name: string } | null}
  */
-function matchActorLeads(prose, roleNotes, lowerMap) {
-  /** @type {Set<string>} */
-  const roles = new Set();
-  let unauthenticated = false;
-  /** @type {string | undefined} */
-  let unauthenticatedHint;
-  for (const match of prose.matchAll(AS_ACTOR_LEAD)) {
-    const rawActor = match[1].replace(/\s+/g, " ").trim();
-    if (!rawActor) continue;
-    if (UNAUTHENTICATED_ACTOR.test(rawActor)) {
-      unauthenticated = true;
-      unauthenticatedHint ??= rawActor.split(/\s+/).pop();
-      continue;
-    }
-    let matched = lookupRoleCandidate(rawActor, roleNotes, lowerMap);
-    if (matched.length === 0 && LEADING_ARTICLE.test(rawActor)) {
-      matched = lookupRoleCandidate(rawActor.replace(LEADING_ARTICLE, ""), roleNotes, lowerMap);
-    }
-    for (const r of matched) roles.add(r);
+function classifyLead(raw, roleNotes, lowerMap, knownRoles) {
+  const actor = raw.replace(/\([^)]*\)/g, " ").replace(/[*`]/g, "").replace(/\s+/g, " ").trim().replace(/^_+|_+$/g, "");
+  if (!actor) return null;
+  const hint = /** @type {string} */ (actor.split(" ").pop());
+  if (UNAUTHENTICATED_ACTOR.test(actor)) return { type: "unauthenticated", hint };
+  const bare = actor.replace(LEADING_ARTICLE, "");
+  const plain = bare.replace(SAME_ROLE_WORDS, "").replace(/\s+(?:again|too)$/i, "");
+  const who = plain.replace(PERSON_CLAUSE, "");
+  const names = [actor, bare, plain, who, who.replace(ROLE_CLAUSE, "")];
+  for (const name of names) {
+    const matches = lookupRoleCandidate(name, roleNotes, lowerMap);
+    if (matches.length > 0) return { type: "role", name, matches };
   }
-  return { roles: [...roles], unauthenticated, ...(unauthenticatedHint && { unauthenticatedHint }) };
+  const elsewhere = names.find((name) => knownRoles.has(name.toLowerCase()));
+  if (elsewhere !== undefined) return { type: "role", name: elsewhere, matches: [] };
+  if (UNAUTHENTICATED_NOTE_TOKEN.test(who)) return { type: "unauthenticated", hint };
+  // "user" names no particular Role.
+  if (/^user$/i.test(who)) return { type: "user", name: who };
+  return looksLikeRole(who, SAME_ROLE_WORDS.test(bare)) ? { type: "role", name: who, matches: [] } : null;
+}
+
+/** @param {AccessNoteLike | null} note @returns {string | null} */
+const roleOf = (note) => (typeof note?.role === "string" && note.role.trim() ? note.role.trim() : null);
+
+/**
+ * The actors the Case's `As <Actor>, ` leads name, one per login, and the leads with no login.
+ * `null` when no lead names a Role or a signed-out user: a lone "user" leaves the Case unnamed.
+ * @param {string} prose
+ * @param {{
+ *   notes: readonly AccessNoteLike[],
+ *   targetNotes: readonly AccessNoteLike[],
+ *   roleNotes: Map<string, AccessNoteLike>,
+ *   lowerMap: Map<string, string[]>,
+ *   roleLessNotes: readonly AccessNoteLike[],
+ *   row?: Readonly<Record<string, string>>,
+ * }} index
+ * @returns {{ actors: RoleActor[], blocked: string[], first: string | null } | null}
+ */
+function actorsLedBy(prose, { notes, targetNotes, roleNotes, lowerMap, roleLessNotes, row }) {
+  const knownRoles = new Set(notes.map((note) => roleOf(note)?.toLowerCase()).filter((role) => role !== undefined));
+  /** @param {string} raw */
+  const leadOf = (raw) => {
+    const filled = row ? fillRow(raw, row) : raw;
+    if (filled === raw) return classifyLead(raw, roleNotes, lowerMap, knownRoles);
+    // The row names this actor, so a value that reads as no Role is one without a login, never
+    // an ordinary phrase to pass over. A Role's exact name wins over how a lead would read it.
+    const value = filled.replace(/^[\s*_`]+|[\s*_`]+$/g, "");
+    if (!value) return { type: /** @type {const} */ ("unnamed"), name: raw.replace(/[*`]/g, "").trim() };
+    const matches = lookupRoleCandidate(value, roleNotes, lowerMap);
+    if (matches.length > 0) return { type: /** @type {const} */ ("role"), name: value, matches };
+    return classifyLead(value, roleNotes, lowerMap, knownRoles) ?? { type: /** @type {const} */ ("role"), name: value, matches: [] };
+  };
+  const leads = [...prose.matchAll(AS_ACTOR_LEAD)]
+    .map((match) => leadOf(match[1]))
+    .filter((lead) => lead !== null);
+  if (leads.every((lead) => lead.type === "user")) return null;
+  /** @type {Map<string, RoleActor>} */
+  const actors = new Map();
+  /** @type {Map<string, string>} */
+  const blocked = new Map();
+  /** @type {string | null} */
+  let first = null;
+  /** @param {RoleActor} actor */
+  const add = (actor) => {
+    const id = actor.note?.key ?? "signed-out";
+    if (!actors.has(id)) actors.set(id, actor);
+  };
+  /** @param {string} name @param {string} reason */
+  const block = (name, reason) => {
+    first ??= name;
+    if (!blocked.has(name.toLowerCase())) blocked.set(name.toLowerCase(), reason);
+  };
+  for (const lead of leads) {
+    if (lead.type === "unnamed") {
+      block(lead.name, `the row gives no value for ${lead.name}`);
+    } else if (lead.type === "unauthenticated") {
+      const note = findUnauthenticatedNote(targetNotes, lead.hint);
+      add({ kind: "unauthenticated", role: roleOf(note), note });
+    } else if (lead.type === "user") {
+      if (roleLessNotes.length === 1) add({ kind: "default_note", role: null, note: roleLessNotes[0] });
+      else block(lead.name, `no login for ${lead.name}`);
+    } else if (lead.matches.length === 1) {
+      const role = lead.matches[0];
+      add({ kind: "role", role, note: roleNotes.get(role) ?? null });
+    } else if (lead.matches.length > 1) {
+      block(lead.name, `more than one login for ${lead.name} (${lead.matches.join(", ")})`);
+    } else {
+      block(lead.name, `no login for ${lead.name}`);
+    }
+  }
+  return { actors: [...actors.values()], blocked: [...blocked.values()], first };
+}
+
+/**
+ * The resolution of a Case that leads with no Role: one actor.
+ * @param {RoleActor["kind"]} kind
+ * @param {string | null} role
+ * @param {AccessNoteLike | null} note
+ * @param {RoleResolutionTier} tier
+ * @returns {{ ok: true, resolution: RoleResolution }}
+ */
+function oneActor(kind, role, note, tier) {
+  return { ok: true, resolution: { kind, role, note, tier, actors: [{ kind, role, note }], blocked: [], role_flag_ignored: false } };
 }
 
 /**
@@ -396,22 +542,12 @@ export function resolveCaseRole(input) {
     normalizedOrigin ?? "",
   );
 
-  // Tier 1: explicit `--role <name>` override.
+  // `--role` must name a Role with a login here, whether or not this Case takes it.
+  /** @type {string | undefined} */
+  let flagRole;
   if (input.role !== undefined) {
     const requested = input.role.trim();
     const matched = lookupRoleCandidate(requested, roleNotes, lowerMap);
-    if (matched.length === 1) {
-      const role = matched[0];
-      return {
-        ok: true,
-        resolution: {
-          kind: "role",
-          role,
-          note: roleNotes.get(role) ?? null,
-          tier: "flag_role",
-        },
-      };
-    }
     if (matched.length > 1) {
       return {
         ok: false,
@@ -423,83 +559,59 @@ export function resolveCaseRole(input) {
         },
       };
     }
+    if (matched.length === 0) {
+      return {
+        ok: false,
+        refusal: {
+          code: "role_unknown",
+          role: requested,
+          target_origin: normalizedOrigin ?? input.targetOrigin,
+          available_roles: roleList,
+          hint: `Role \`${requested}\` has no Access note covering ${normalizedOrigin ?? input.targetOrigin}.`,
+        },
+      };
+    }
+    flagRole = matched[0];
+  }
+
+  const { row } = input;
+  const caseText = input.caseText ?? "";
+  const written = [input.caseTitle ?? "", extractCaseProse(row ? withoutRepeatSection(caseText) : caseText)]
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join("\n");
+
+  // Tier 1: the Case's own `As <Role>, ` leads, which `--role` never replaces.
+  const index = { notes: input.notes, targetNotes, roleNotes, lowerMap, roleLessNotes, row };
+  const roleColumn = row && Object.keys(row).find((column) => column.toLowerCase() === ROLE_COLUMN);
+  const led = actorsLedBy(written, index) ?? (roleColumn && row?.[roleColumn] ? actorsLedBy(`As <${roleColumn}>,`, index) : null);
+  const prose = row ? fillRow(written, row) : written;
+  if (led) {
+    const { actors, blocked } = led;
+    const primary = actors[0] ?? { kind: /** @type {const} */ ("role"), role: led.first, note: null };
+    const signedOut = blocked.length === 0 && actors.every((actor) => actor.kind === "unauthenticated");
+    const taken = blocked.length === 0 && actors.length === 1 && actors[0].role === flagRole;
     return {
-      ok: false,
-      refusal: {
-        code: "role_unknown",
-        role: requested,
-        target_origin: normalizedOrigin ?? input.targetOrigin,
-        available_roles: roleList,
-        hint: `Role \`${requested}\` has no Access note covering ${normalizedOrigin ?? input.targetOrigin}.`,
+      ok: true,
+      resolution: {
+        ...primary,
+        tier: signedOut ? "case_unauthenticated" : "case_actor_lead",
+        actors,
+        blocked,
+        role_flag_ignored: flagRole !== undefined && !taken,
       },
     };
   }
 
-  // Tier 2: Case prose (`As <Role>, ` actor-lead, then whole-token Case prose), then `verifies` Rules fallback.
-  const proseParts = [input.caseTitle ?? "", extractCaseProse(input.caseText ?? "")]
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const prose = proseParts.join("\n");
+  // Tier 2: `--role <name>`, for a Case that names no Role itself.
+  if (flagRole !== undefined) return oneActor("role", flagRole, roleNotes.get(flagRole) ?? null, "flag_role");
 
+  // A Role the Case only mentions: then its `verifies` Rules.
   if (prose) {
-    const leads = matchActorLeads(prose, roleNotes, lowerMap);
-    if (leads.unauthenticated && leads.roles.length === 0) {
-      const unauthNote = findUnauthenticatedNote(targetNotes, leads.unauthenticatedHint);
-      return {
-        ok: true,
-        resolution: {
-          kind: "unauthenticated",
-          role: typeof unauthNote?.role === "string" && unauthNote.role.trim() ? unauthNote.role.trim() : null,
-          note: unauthNote,
-          tier: "case_unauthenticated",
-        },
-      };
-    }
-    if (leads.unauthenticated && leads.roles.length > 0) {
-      return {
-        ok: false,
-        refusal: {
-          code: "role_ambiguous",
-          candidates: ["unauthenticated", ...leads.roles],
-          hint: `Case prose mixes unauthenticated phrasing with named Role(s): ${leads.roles.join(", ")}.`,
-        },
-      };
-    }
-    if (leads.roles.length === 1) {
-      const role = leads.roles[0];
-      return {
-        ok: true,
-        resolution: {
-          kind: "role",
-          role,
-          note: roleNotes.get(role) ?? null,
-          tier: "case_actor_lead",
-        },
-      };
-    }
-    if (leads.roles.length > 1) {
-      return {
-        ok: false,
-        refusal: {
-          code: "role_ambiguous",
-          candidates: leads.roles,
-          hint: `Case prose names multiple actor Roles: ${leads.roles.join(", ")}. Pass \`--role <name>\` to disambiguate.`,
-        },
-      };
-    }
-
     const proseMatches = matchWholeTokenRoles(prose, roleList);
     if (proseMatches.length === 1) {
       const role = proseMatches[0];
-      return {
-        ok: true,
-        resolution: {
-          kind: "role",
-          role,
-          note: roleNotes.get(role) ?? null,
-          tier: "case_prose",
-        },
-      };
+      return oneActor("role", role, roleNotes.get(role) ?? null, "case_prose");
     }
     if (proseMatches.length > 1) {
       return {
@@ -513,7 +625,7 @@ export function resolveCaseRole(input) {
     }
   }
 
-  // Tier 2 fallback: `verifies` Rules only when Case prose had no match.
+  // `verifies` Rules only when Case prose had no match.
   const ruleCorpus = (input.verifiesRules ?? [])
     .flatMap((rule) => [rule.title ?? "", rule.statement ?? "", rule.elaboration ?? ""])
     .map((s) => s.trim())
@@ -523,15 +635,7 @@ export function resolveCaseRole(input) {
     const ruleMatches = matchWholeTokenRoles(ruleCorpus, roleList);
     if (ruleMatches.length === 1) {
       const role = ruleMatches[0];
-      return {
-        ok: true,
-        resolution: {
-          kind: "role",
-          role,
-          note: roleNotes.get(role) ?? null,
-          tier: "rule_prose",
-        },
-      };
+      return oneActor("role", role, roleNotes.get(role) ?? null, "rule_prose");
     }
     if (ruleMatches.length > 1) {
       return {
@@ -551,15 +655,7 @@ export function resolveCaseRole(input) {
     const matched = lookupRoleCandidate(requested, roleNotes, lowerMap);
     if (matched.length === 1) {
       const role = matched[0];
-      return {
-        ok: true,
-        resolution: {
-          kind: "role",
-          role,
-          note: roleNotes.get(role) ?? null,
-          tier: "flag_default_role",
-        },
-      };
+      return oneActor("role", role, roleNotes.get(role) ?? null, "flag_default_role");
     }
     if (matched.length > 1) {
       return {
@@ -586,27 +682,11 @@ export function resolveCaseRole(input) {
 
   if (input.unauthenticated === true) {
     const unauthNote = findUnauthenticatedNote(targetNotes);
-    return {
-      ok: true,
-      resolution: {
-        kind: "unauthenticated",
-        role: typeof unauthNote?.role === "string" && unauthNote.role.trim() ? unauthNote.role.trim() : null,
-        note: unauthNote,
-        tier: "flag_unauthenticated",
-      },
-    };
+    return oneActor("unauthenticated", roleOf(unauthNote), unauthNote, "flag_unauthenticated");
   }
 
   if (roleLessNotes.length === 1) {
-    return {
-      ok: true,
-      resolution: {
-        kind: "default_note",
-        role: null,
-        note: roleLessNotes[0],
-        tier: "default_note",
-      },
-    };
+    return oneActor("default_note", null, roleLessNotes[0], "default_note");
   }
 
   return {

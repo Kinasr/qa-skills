@@ -3,9 +3,13 @@
 // merges parsed `.qa/executions/<run-id>.md` records into a `validateProofPayload`-compliant
 // `ProofPayload`, refusing dirty trees (`execution_dirty_tree`), commit mismatches
 // (`proof_commit_mismatch`), unparseable timestamps (`proof_invalid`), and empty merged
-// payloads (`proof_empty`), while filtering manual `incomplete` / `skipped` statuses before
-// `Date.parse(finished_at)` + worst-status deduplication. Pure: no I/O.
+// payloads (`proof_empty`), while leaving out what has no result (`incomplete`, and a manual `skipped`) before
+// `Date.parse(finished_at)` + worst-status deduplication. A case that repeats for a table keeps the
+// newest result of each row, so re-running some rows keeps the others. Each result keeps the digest of
+// the text it was run with and the mocks nothing named, which `proof-verify.mjs` judges. Pure: no I/O.
 import { byCodeUnit } from "./graph.mjs";
+import { unnamedMocks } from "./mocked-routes.mjs";
+import { worstStatus } from "./row-results.mjs";
 import {
   AUTOMATION_PROOF_STATUSES,
   CASE_PROOF_STATUSES,
@@ -13,11 +17,12 @@ import {
 } from "./plan-schema.mjs";
 import {
   isFullCommitSha,
+  isValidAutomationExecutionStatus,
   isValidCaseExecutionStatus,
   isValidExecutionCaseId,
 } from "./execution-schema.mjs";
 
-/** @import { ExecutionDoc, ExecutionRefusal } from "./execution-schema.mjs" */
+/** @import { ExecutionAutomationRow, ExecutionCaseEntry, ExecutionDoc, ExecutionRefusal } from "./execution-schema.mjs" */
 /** @import { AutomationProofEntry, CaseProofEntry, ProofPayload } from "./plan-schema.mjs" */
 
 /**
@@ -35,6 +40,127 @@ const STATUS_SEVERITY = Object.freeze({
 });
 
 /**
+ * How a result came about: the digest of the text that was run, and the mocks that nothing named.
+ * A record gives all its rows the same, since nothing says which row a mock was for.
+ * @typedef {{ digest: string | undefined, unnamed: string[] }} CaseRunFacts
+ */
+
+/**
+ * One record's result for a case, with its rows.
+ * @typedef {CaseRunFacts & { status: string, time: number, rows: ReadonlyArray<{ name: string, status: string }> }} CaseResult
+ */
+
+/** @param {ExecutionCaseEntry} entry @param {number} time @returns {CaseResult} */
+const caseResult = ({ status, case_digest, routes, rows }, time) =>
+  ({ status, time, digest: case_digest, unnamed: unnamedMocks(routes), rows: rows ?? [] });
+
+/** @param {string} status @returns {status is AutomationProofEntry["status"]} */
+const isAutomationProof = (status) => /** @type {readonly string[]} */ (AUTOMATION_PROOF_STATUSES).includes(status);
+
+/** @param {string} status */
+const isCaseProof = (status) => /** @type {readonly string[]} */ (CASE_PROOF_STATUSES).includes(status);
+
+/**
+ * What a case's results say, oldest first: the newest result of each row, every row name seen, and
+ * the newest result of the case. A result without rows replaces the rows before it. A row or case
+ * with no result yet (`incomplete`, `skipped`) never replaces one.
+ * @param {readonly CaseResult[]} results
+ * @returns {{ rows: Map<string, CaseRunFacts & { status: string, time: number }>, names: Set<string>, newest: CaseResult | null }}
+ */
+function rowHistory(results) {
+  /** @type {Map<string, CaseRunFacts & { status: string, time: number }>} */
+  const rows = new Map();
+  /** @type {Set<string>} */
+  const names = new Set();
+  /** @type {CaseResult | null} */
+  let newest = null;
+  const oldestFirst = [...results].sort((a, b) => a.time - b.time || (STATUS_SEVERITY[a.status] ?? 0) - (STATUS_SEVERITY[b.status] ?? 0));
+  for (const result of oldestFirst) {
+    if (result.rows.length === 0 && isCaseProof(result.status)) {
+      rows.clear();
+      names.clear();
+    }
+    for (const { name, status } of result.rows) {
+      names.add(name);
+      const candidate = { status, time: result.time, digest: result.digest, unnamed: result.unnamed };
+      const current = rows.get(name);
+      if (isCaseProof(status) && (!current || isPreferred(candidate, current))) rows.set(name, candidate);
+    }
+    if (isCaseProof(result.status)) newest = result;
+  }
+  return { rows, names, newest };
+}
+
+/**
+ * The proof entry of one case, or `null` when it has no result to prove: nothing finished, or a row
+ * seen in the records has none while every other row passed. `case_digest`, and `unnamed_mocks` for a
+ * pass, stand beside each result they belong to: the rows, or a case without rows. `replaced_status` is the worst failed or blocked
+ * result that newer passes replaced.
+ * @param {string} id
+ * @param {readonly CaseResult[]} results
+ * @returns {CaseProofEntry | null}
+ */
+function caseProofEntry(id, results) {
+  const { rows: latest, names, newest } = rowHistory(results);
+  const factsOf = (/** @type {CaseRunFacts & { status: string }} */ { status, digest, unnamed }) => ({
+    ...(digest !== undefined && { case_digest: digest }),
+    ...(status === "passed" && unnamed.length > 0 && { unnamed_mocks: unnamed }),
+  });
+  const rows = [...latest].map(([name, row]) => ({ name, status: /** @type {CaseProofEntry["status"]} */ (row.status), ...factsOf(row) }));
+  const failing = worstStatus(results.map((result) => result.status).filter((status) => status === "failed" || status === "blocked"));
+  const replaced = (/** @type {string} */ status) => (status !== "passed" || failing === "passed" ? {} : { replaced_status: /** @type {"failed" | "blocked"} */ (failing) });
+  if (rows.length === 0) return newest && { id, status: /** @type {CaseProofEntry["status"]} */ (newest.status), ...factsOf(newest), ...replaced(newest.status) };
+  const worst = (/** @type {readonly string[]} */ statuses) => /** @type {CaseProofEntry["status"]} */ (worstStatus(statuses));
+  let status = worst(rows.map((row) => row.status));
+  // A newest result worse than its own rows says something failed outside them.
+  if (newest && newest.rows.length > 0) {
+    const own = worst(newest.rows.map((row) => row.status).filter(isCaseProof));
+    if (worst([own, newest.status]) !== own) status = worst([status, newest.status]);
+  }
+  if (status === "passed" && [...names].some((name) => !latest.has(name))) return null;
+  return { id, status, rows, ...replaced(status) };
+}
+
+/**
+ * What records of one commit say last: each case's status with the newest result of each of its
+ * rows, and each Automation's status. A case or an Automation nothing finished has the status null.
+ * @typedef {{ cases: Map<string, { status: string | null, rows: Map<string, string> }>, automations: Map<string, string | null> }} NewestResults
+ */
+
+/**
+ * The newest result of everything the records hold.
+ * @param {readonly ExecutionDoc[]} executions Records of one commit.
+ * @returns {NewestResults}
+ */
+export function newestResults(executions) {
+  /** @type {Map<string, CaseResult[]>} */
+  const byCase = new Map();
+  /** @type {Map<string, { status: string, time: number } | null>} */
+  const byKey = new Map();
+  for (const exec of executions) {
+    for (const entry of exec.cases) {
+      const results = byCase.get(entry.id) ?? [];
+      results.push(caseResult(entry, parseTimestamp(entry.finished_at) ?? 0));
+      byCase.set(entry.id, results);
+    }
+    for (const { key, status, finished_at } of exec.automations) {
+      const candidate = { status, time: parseTimestamp(finished_at) ?? 0 };
+      const current = byKey.get(key) ?? null;
+      // One that never ran (`incomplete`) replaces no result, however new its record is.
+      if (!isAutomationProof(status)) byKey.set(key, current);
+      else if (!current || isPreferred(candidate, current)) byKey.set(key, candidate);
+    }
+  }
+  return {
+    cases: new Map([...byCase].map(([id, results]) => [id, {
+      status: caseProofEntry(id, results)?.status ?? null,
+      rows: new Map([...rowHistory(results).rows].map(([name, row]) => [name, row.status])),
+    }])),
+    automations: new Map([...byKey].map(([key, result]) => [key, result?.status ?? null])),
+  };
+}
+
+/**
  * Merges one or more parsed `.qa/executions/<run-id>.md` documents into a single commit-pinned
  * `ProofPayload` validated via `plan-schema.mjs:validateProofPayload`.
  * @param {readonly ExecutionDoc[]} executions
@@ -45,11 +171,16 @@ export function mergeExecutionProofs(executions) {
     return fail("proof_empty", "At least one execution record is required to build a proof payload.");
   }
 
-  // Step 1: Refuse any dirty execution record first.
+  // Step 1: Refuse records of another Target instance and dirty ones first.
   for (let i = 0; i < executions.length; i++) {
     const exec = executions[i];
     if (!exec || typeof exec !== "object") {
       return fail("proof_invalid", `Execution record at index ${i} must be an object.`);
+    }
+    if (exec.instance) {
+      return fail("execution_other_instance", `Execution record \`${String(exec.run_id ?? i)}\` was made on another Target instance, so it can't prove the commit. Run the tests at the Target's normal origin.`, {
+        run_id: exec.run_id,
+      });
     }
     if (exec.dirty !== false) {
       if (exec.dirty === true) {
@@ -86,12 +217,12 @@ export function mergeExecutionProofs(executions) {
     }
   }
 
-  // Step 3 & 4: Filter manual `incomplete` / `skipped` before deduplicating by latest
+  // Step 3 & 4: Leave out what has no result (`incomplete`, a manual `skipped`), then deduplicate by latest
   // `Date.parse(finished_at)`, breaking ties by worst status (`failed > blocked > flaky > skipped > passed`).
-  /** @type {Map<string, { key: string, status: AutomationProofEntry["status"], time: number }>} */
+  /** @type {Map<string, { key: string, status: AutomationProofEntry["status"], rows?: AutomationProofEntry["rows"], time: number }>} */
   const automationBest = new Map();
-  /** @type {Map<string, { id: string, status: CaseProofEntry["status"], time: number }>} */
-  const caseBest = new Map();
+  /** @type {Map<string, CaseResult[]>} */
+  const caseResults = new Map();
 
   for (const exec of executions) {
     if (!Array.isArray(exec.automations) || !Array.isArray(exec.cases)) {
@@ -106,7 +237,7 @@ export function mergeExecutionProofs(executions) {
           run_id: exec.run_id,
         });
       }
-      if (!/** @type {readonly string[]} */ (AUTOMATION_PROOF_STATUSES).includes(entry.status)) {
+      if (!isValidAutomationExecutionStatus(entry.status)) {
         return fail("proof_invalid", `Invalid automation status \`${String(entry.status)}\` for \`${entry.key}\`.`, {
           run_id: exec.run_id,
           key: entry.key,
@@ -121,7 +252,9 @@ export function mergeExecutionProofs(executions) {
           finished_at: entry.finished_at,
         });
       }
-      const candidate = { key: entry.key, status: entry.status, time };
+      if (!isAutomationProof(entry.status)) continue;
+      const ran = /** @type {ExecutionAutomationRow[] | undefined} */ (entry.rows);
+      const candidate = { key: entry.key, status: entry.status, rows: ran?.map(({ name, status }) => ({ name, status })), time };
       const current = automationBest.get(entry.key);
       if (!current || isPreferred(candidate, current)) {
         automationBest.set(entry.key, candidate);
@@ -149,28 +282,22 @@ export function mergeExecutionProofs(executions) {
           finished_at: entry.finished_at,
         });
       }
-      // Omit non-proof statuses (`incomplete`, `skipped`) BEFORE deduplication so a later
-      // `incomplete` never overwrites an earlier `failed` result.
-      if (!/** @type {readonly string[]} */ (CASE_PROOF_STATUSES).includes(entry.status)) {
-        continue;
-      }
-      const status = /** @type {CaseProofEntry["status"]} */ (entry.status);
-      const candidate = { id: entry.id, status, time };
-      const current = caseBest.get(entry.id);
-      if (!current || isPreferred(candidate, current)) {
-        caseBest.set(entry.id, candidate);
-      }
+      // A result without a proof status is kept for its rows; on its own it never overwrites an
+      // earlier `failed` result.
+      const results = caseResults.get(entry.id) ?? [];
+      results.push(caseResult(entry, time));
+      caseResults.set(entry.id, results);
     }
   }
 
   /** @type {AutomationProofEntry[]} */
   const automations = [...automationBest.values()]
-    .map(({ key, status }) => ({ key, status }))
+    .map(({ key, status, rows }) => ({ key, status, ...(rows && { rows }) }))
     .sort((a, b) => byCodeUnit(a.key, b.key));
 
   /** @type {CaseProofEntry[]} */
-  const cases = [...caseBest.values()]
-    .map(({ id, status }) => ({ id, status }))
+  const cases = [...caseResults]
+    .flatMap(([id, results]) => caseProofEntry(id, results) ?? [])
     .sort((a, b) => byCodeUnit(a.id, b.id));
 
   // Step 5: Refuse empty merged payloads and validate via `validateProofPayload`.

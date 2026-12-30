@@ -16,6 +16,8 @@ _Avoid_: group, suite, module, epic
 **Rule**:
 One addressable statement of required behaviour within a Feature. What a Test Case covers. Its
 statement carries the whole claim; any elaboration beneath it explains, and never adds a claim.
+A new Rule enters through `/qa-deep-dive`, or through Adopt from an existing test or manual case; only
+`/qa-deep-dive` changes or retires one.
 _Avoid_: requirement, behaviour, acceptance criterion
 
 **Draft Rule**:
@@ -47,21 +49,19 @@ code starts, and it is never an Execution.
 _Avoid_: test run, test pass, automated execution
 
 **Automation result**:
-The outcome of one Automation run: Passed, Failed, Flaky, or Blocked with its reason. It is neither an
-Execution result nor a Verdict.
+The outcome of one Automation run: Passed, Failed, Flaky, or Blocked with its reason. An Automation
+that was planned and gave no result is Incomplete, which proves nothing and replaces no earlier result.
+It is neither an Execution result nor a Verdict.
 _Avoid_: test status, execution result, verdict
 
 **Automation gap**:
-A Test Case that can be automated but has no Automation, or, for a case bound to several Test
-levels, lacks one at a level its stack can automate. A case that cannot be automated is never a
-gap.
+A Test Case with no Automation that is not marked `automation: never`: it still waits for a test. A
+case marked `never` is not a gap.
 _Avoid_: missing test, uncovered case
 
 **Manual case**:
-A Test Case a Tester can perform: one session per Role, no token shown, the Application target's
-origin only, and no system outside it. A case needing more carries `manual: false`, and then only its
-Automations check it; a Test Case with no `manual` is one a Tester can run. Distinct from
-`automatable`, which says whether test code can check the case at all.
+A Test Case a Tester performs by hand: one marked `automation: never`, which stays manual and takes
+no Automation. A case with no Automation and no mark is run by hand too, but it is an Automation gap.
 _Avoid_: automation-only case, unexecutable case, non-manual case
 
 **Test Scenario**:
@@ -107,8 +107,8 @@ _Avoid_: test type, technique, checklist item
 
 **Mirrored value**:
 A value copied into the knowledge layer from an external tracker, kept so disagreements can be
-seen. Recorded, never authoritative. A copy of a Tag or Custom field is a label copy: a difference
-in it is overwritten by the next publish, never a Divergence.
+seen. Recorded, never authoritative. In v1, a copy of a Tag or Custom field was a label copy: a
+difference in it was overwritten by the next publish, never a Divergence.
 _Avoid_: synced field, source of truth
 
 **Mirror refresh**:
@@ -118,21 +118,24 @@ what the knowledge layer owns, so a disagreement survives it as a Divergence.
 _Avoid_: sync, pull, import
 
 **Tag**:
-A label from the project's own list that marks a Test Case for selection, such as smoke,
-regression or end to end. A case carries none, one or several. A label, never part of the case's
-claim.
+A label `/qa-publish` puts on a Test Case's tracker item when it publishes it, chosen by the team's
+rules in `.qa/conventions.md`. Publishing only adds Tags, never removing one the item has, and a
+changed rule reaches a published case the next time it is published. A Test Case holds no Tag of its
+own, and no run or plan selects by Tag.
 _Avoid_: label, marker, suite, Test level
 
 **Untagged case**:
-A Test Case that carries no Tag. Selecting by Tag never picks it; selecting by Test level alone
-still can. Not the same as an unclassified case, which is missing a required Custom field.
+_v1 only (retired in v2, where no Test Case holds a Tag)._ A Test Case that carries no Tag.
+Selecting by Tag never picks it; selecting by Test level alone still can. Not the same as an
+unclassified case, which is missing a required Custom field.
 _Avoid_: unclassified, unlabelled
 
 **Custom field**:
-A kind of label a project declares for its Test Cases, with a description of what it means, a
-list of allowed values that may grow and retire but never rename, and whether a case holds one or
-several. Never part of a case's claim, so changing one never needs a Review. A case missing a
-required one is unclassified, never invalid.
+_v1 only (retired in v2, whose Test Case keys are a closed list)._ A kind of label a project
+declares for its Test Cases, with a description of what it means, a list of allowed values that may
+grow and retire but never rename, and whether a case holds one or several. Never part of a case's
+claim, so changing one never needs a Review. A case missing a required one is unclassified, never
+invalid.
 _Avoid_: metadata, annotation, attribute, Coverage category
 
 **Role**:
@@ -140,7 +143,8 @@ A named kind of user of the system under test, carried on a Test Case as part of
 the tracker's copy kept beside it as a Mirrored value. Optional: a project whose users do not
 differ declares none. The knowledge layer keeps only the list of legal role names and what the list
 means; what a role may or may not do is behaviour, and lives as Rules in a Feature like any other
-behaviour.
+behaviour. A Test Case acts as each Role its `As <Role>,` leads name, with one login for each; where it
+has such leads, a Role it only mentions is not logged in.
 _Avoid_: persona, permission, user type
 
 **Reference**:
@@ -254,7 +258,7 @@ For the application under test, a saved login state or a user and password the C
 (ADR-0019), a Header credential (ADR-0058), a login together with a Header credential, or, tagged
 with a Role, `via: none` to log in as nobody: a Test Case carrying that Role opens with no login
 (ADR-0063). A note may name the Role it logs in as; one with no Role is the default for its prefix,
-and serves only Test Cases that carry no Role. One note with a login is one test account; a no-login
+and serves only Test Cases and `As a user,` steps that carry no Role. One note with a login is one test account; a no-login
 note is no account at all.
 _Avoid_: credentials, secrets, connection, environment, auto-login
 
@@ -462,7 +466,7 @@ These terms belong to the v2 `.qa/` layout. v1 terms marked "v1 only" keep their
 trees.
 
 **Priority**:
-In `schema_version: 10`, a Test Case's closed uppercase scalar criticality (`P0 | P1 | P2 | P3`),
+From `schema_version: 10`, a Test Case's closed uppercase scalar criticality (`P0 | P1 | P2 | P3`),
 distinct from dynamic release planning fields. `P0` is kept scarce for release-blocking
 critical-path journeys; `P1` covers major functionality, security/permissions, data integrity, or
 major failure modes; `P2` covers normal edge cases and validations; and `P3` covers minor or
@@ -470,6 +474,17 @@ cosmetic checks. Teams may override the built-in rubric in `.qa/conventions.md` 
 `## Test Design` (`### Priority` or `### Priority Rubric`). Also called **Test Case Priority** where it
 could be confused with **Finding Priority**.
 _Avoid_: Risk Tier, Disposition, smoke tag, Finding Priority
+
+**Repeated row**:
+One row of a Test Case's "Repeat for" table, from `schema_version: 11`: the case's steps run once
+for it and it gets its own result. Its first column is its name and stable key; renaming it starts
+its history again. It checks the Rules its `Rule` cell names, or every Rule the case `verifies`.
+_Avoid_: variant, parameter set, sub-case, iteration
+
+**Row outcome**:
+The named expected result a Repeated row holds in the `Expected` column, defined once under the
+case's Expected result. Not the result of running the row.
+_Avoid_: expected value, status, verdict
 
 **Verifies**:
 A v2 Test Case's edge to a Rule whose behaviour the case checks. Every v2 case verifies at least one
@@ -532,6 +547,24 @@ The v2 command (`qa.mjs check`) that runs the local checks on one file's propose
 skill writes it, and refuses on any error. The avoid list of Scan applies to v1 prose; this is the v2
 command's name.
 _Avoid_: validate, lint
+
+**Drift check**:
+The v2 command (`qa.mjs drift`) a pull request runs to learn whether `.qa/` still matches itself, the
+test code and the application code. It uses no model, changes nothing, and tells what fails from what
+only warns and from what could not be checked.
+_Avoid_: PR gate, drift report, sync check
+
+**Possibly affected**:
+What a Drift check calls a Rule, and its cases, that an audit connects to a changed code file. It is
+weaker than an affected case, which a changed Rule reaches, because an audit does not say which file
+belongs to which Rule.
+_Avoid_: impacted, at risk, suspect
+
+**Companion branch**:
+The branch of a separate `.qa/` repository whose name carries the same ticket key as an application
+branch. A Drift check of the application branch reads it; with none, it reads the default `.qa/`
+branch.
+_Avoid_: matching branch, paired branch, sibling branch
 
 ### v2 modular audits and security
 
@@ -621,8 +654,9 @@ An optional triage tag `[P0]`-`[P3]` on a `C-xx`/`G-xx`/`W-xx`/`Q-xx` finding, w
 status token (`P0` is the most severe; omitted means unprioritized). Assigned from the team rubric in
 `.qa/conventions.md` `## Audit` or the built-in rubric in the audit format contract. It only orders
 triage output (`audit check` `priority_order`, `audit view`, `audit deferred`, `plan view`) and never
-changes status, settlement, or any `/qa-plan` gate. Distinct from **Priority** (Test Case Priority).
-_Avoid_: severity gate, Test Case Priority, Risk Tier
+changes status, settlement, or any `/qa-plan` gate. Distinct from **Priority** (Test Case Priority), so
+tracker comments label it `Finding Priority P0` while audit headings keep `[P0]`.
+_Avoid_: Severity, severity gate, Test Case Priority, Risk Tier
 
 **Audit Authority Ladder**:
 The 4-tier evidence precedence used by `/qa-audit` and `/qa-audit-spec` when resolving conflicts
@@ -683,7 +717,9 @@ QA/automation repository (`.qa/` graph and test automation suite, distinct from 
 plus passing `automations` and/or `cases` results, verified fail-closed against a clean non-`.qa/`
 working tree (relative to that target commit and head), unchanged raw case blocks, unchanged
 transitive `depends_on` Rule neighborhoods, zero open audit regressions, and passing sibling cases
-before granting `verified_skip`.
+before granting `verified_skip`. A manual pass counts only when its `case_digest`, the digest of the
+case text that was run, matches the case at `commit_sha`. A **Mocked pass** also needs every mocked
+endpoint to be named.
 _Avoid_: Execution record, test report, coverage proof
 
 **Graph Collision**:
@@ -710,8 +746,9 @@ _Avoid_: archive folder, historical log, closed sprint
 The per-feature JSON file `.qa/tracker/<feature>.json` (`schema_version: 1`, `feature`, `suite_key`,
 `cases`, `retired_keys`, with keys sorted canonically via `byCodeUnit`) that stores external tracker
 mappings (`tracker_key`, `former_keys`, `published_digest`) outside `.qa/features/` and `inGraph()`.
-Updated only by `/qa-publish` (`qa.mjs publish apply`) and `/qa-sync` (`qa.mjs sync apply`), so
-parallel feature branches avoid single-file merge conflicts.
+Updated only by `/qa-publish` (`qa.mjs publish apply`), `/qa-sync` (`qa.mjs sync apply`) and
+`/qa-adopt` (`qa.mjs adopt write`, which only adds the keys of adopted manual cases), so parallel
+feature branches avoid single-file merge conflicts.
 _Avoid_: feature mirror, inline tracker metadata, tracker-state.json
 
 **Published digest**:
@@ -791,16 +828,41 @@ The place in a test's own source that holds its Automation key, named per stack:
 Kotlin, a tag in Playwright (ADR-0005, ADR-0022).
 _Avoid_: annotation (as the general term), marker
 
+**Agent-assisted stack**:
+A test stack that `project.md` names, with its `module_paths`, and that no adapter reads. The agent
+does the test work, and the tool finds Automation keys by searching the test files as text
+(ADR-0089). A stack whose adapter can't load, such as one missing its parser, is not one.
+_Avoid_: unsupported stack, generic stack, fallback adapter
+
+**Results file**:
+Where a reporter in the test project writes each Automation key's result, for a test run through the
+project's own command (ADR-0089). It decides the Automation result, not the command's exit code.
+_Avoid_: report, test output, log
+
 **Unkeyed test**:
 An Automation in the code that carries no Automation key yet, so nothing in the knowledge layer
-can point at it. A normal state, never an error: it is a proposal to mint a key.
+can point at it. A normal state, never an error: it is a proposal to Adopt the test, or to mint a
+key for one that already belongs to a case.
 _Avoid_: untracked test, orphan test
+
+**Adopt**:
+Bringing a Feature's existing Unkeyed tests or manual cases into the knowledge layer with
+`/qa-adopt`: the engineer confirms the Rules and Test Cases they imply. Each test gets a key that
+links it to its case. A manual case comes from an export file or a tracker the agent reads, and keeps
+its source ID. A test shows what the product does, and an old case what someone once expected, so
+confirming its row is what makes that behaviour a Rule.
+_Avoid_: import, migrate, tracker intake, onboarding
+
+**Source line**:
+The line of a Test Case's text, `**Source.** <system>: <ID>`, that names the case Adopt made it from,
+when that ID is not the case's tracker key. It is never used as a tracker key.
+_Avoid_: legacy id, reference
 
 **Tracker intake**:
 Adding a Test Case or Test Scenario that exists in the tracker but not in the knowledge layer,
-transcribed as it stands there and left unreviewed. Never produces a Rule: Rules come only from
-grilling a Feature.
-_Avoid_: import (the name of a Feature), sync, reference intake
+transcribed as it stands there and left unreviewed. Never produces a Rule, unlike
+Adopt, which proposes Rules the engineer confirms.
+_Avoid_: import (the name of a Feature), adopt, sync, reference intake
 
 **Sync**:
 Reconciling the knowledge layer with the tracker and the code on one Card: Mirror refresh, Tracker
@@ -857,7 +919,8 @@ unpicked runs on `inherit`, the session's own model (ADR-0021).
 _Avoid_: lane, level, effort, model class
 
 **Fallback**:
-`inherit`, the session's own model, which runs a unit whenever the harness refuses its Tier's model.
+`inherit`, the session's own model. It runs a unit whose Tier has no model picked, or one the engineer
+chooses to run on it. Nothing moves to it on its own when a model is refused or out of quota (ADR-0021).
 Using it is announced, never written back.
 _Avoid_: default delegate, backup model, Fallback Delegate
 
@@ -900,6 +963,12 @@ shared slug's origin in git-ignored `.qa/project.local.md` (ADR-0083). Commands 
 slug; an origin is never a name.
 _Avoid_: environment, host, base URL
 
+**Target instance**:
+One running copy of the application under test, reached at one port position across the project's
+Targets, so choosing it moves every Target that has several ports together. A Run stays on one
+Target instance, and without a choice it is the one at the Targets' normal origins.
+_Avoid_: environment, port, replica, instance (alone)
+
 **Local override**:
 A git-ignored, checkout-scoped `.qa/project.local.md` Target origin or `.qa/access.local.md` Access
 note layered on top of committed `.qa/project.md` and `.qa/access.md` for runtime commands on the
@@ -940,12 +1009,20 @@ was seen failing. Not a Verdict, which judges whether a case still matches its F
 application meets the case; so it never raises a Finding.
 _Avoid_: verdict, status, pass/fail
 
+**Mocked pass**:
+A Passed Execution result reached while at least one response was mocked, whether or not the page used
+it. The Execution record lists each mock and whether the Test Case or the Conventions named its
+endpoint. It is release proof only when they named every one; a single unnamed mock rejects the whole
+case, with all its rows.
+_Avoid_: fake pass, stubbed pass, partial pass
+
 **Execution record**:
 A dated, committed, write-once record of one `/qa-execute` Run's Automation results and Execution
 results (in v2, `.qa/executions/<run-id>.md` written with `absent: true` by `qa.mjs execute ingest`
 and merged into `ProofPayload` JSON by `qa.mjs execute proof`, pinning the QA/automation
 repository `commit_sha` and carrying optional `plan_id` or `task_id` provenance), never edited
-afterwards. Held beside the knowledge, never in it: no Feature cites it and no question of whether
+afterwards. Each Execution result in it is worked out by the CLI from the Tester's report and the
+guard's log, never typed in, and comes with the Tester's texts, the count of its commands that worked and the responses it mocked. Held beside the knowledge, never in it: no Feature cites it and no question of whether
 the knowledge changed ever sees it. It never carries a secret.
 _Avoid_: report, log, test run
 

@@ -102,6 +102,29 @@ export function computeCaseEdgesDigest(graph, caseId) {
 }
 
 /**
+ * Whether a stored verdict still applies to `targetGraph`: `fresh`; `stale` when the case's edges
+ * or a recorded trigger Rule changed since, or a Rule now reaches the case that the verdict never
+ * weighed; `require_base` when there is no base graph to compare with, or `baseCommit` is given and
+ * the verdict was recorded against another commit. The one rule release plans and `drift` share.
+ * @param {ImpactVerdictEntry} entry
+ * @param {{ baseGraph: Graph | null, targetGraph: Graph, baseCommit?: string | null, changedTriggers?: ReadonlySet<string> }} against
+ *   `changedTriggers`: the changed Rules that reach the case today.
+ * @returns {"fresh" | "stale" | "require_base"}
+ */
+export function impactVerdictStatus(entry, { baseGraph, targetGraph, baseCommit = null, changedTriggers = new Set() }) {
+  if (baseGraph === null || (baseCommit !== null && entry.base_commit !== baseCommit)) return "require_base";
+  if (computeCaseEdgesDigest(targetGraph, entry.case) !== entry.case_edges_digest) return "stale";
+  const rulesMatch = entry.trigger_rules.every((tr) => (
+    computeRuleDigest(baseGraph, tr.rule) === tr.base_digest
+    && computeRuleDigest(targetGraph, tr.rule) === tr.target_digest
+    && tr.base_digest !== tr.target_digest
+  ));
+  if (!rulesMatch) return "stale";
+  const recorded = new Set(entry.trigger_rules.map((tr) => tr.rule));
+  return [...changedTriggers].some((rule) => !recorded.has(rule)) ? "stale" : "fresh";
+}
+
+/**
  * @param {string} hint
  * @param {Record<string, unknown>} [facts]
  * @returns {{ ok: false, refusal: ImpactVerdictsRefusal }}

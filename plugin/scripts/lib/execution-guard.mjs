@@ -14,22 +14,28 @@
 //                     `identifiers.user` when it has a password source, the name the brief tells
 //                     the Tester to `fill` (not a secret, ADR-0015). `role` is the Role or
 //                     `-`, `name` the playwright-cli session, `login_url` its note's sign-in page
-//                     (origin + path) when the note names one that is not `/`, else null
+//                     (origin + path) when the note names one that is not `/`, else null; `setup` once
+//                     its browser is open, `blank` while that browser has loaded no page yet
 //   login_sessions    [name] the browser sessions a CLI login opens, registered like `sessions`
-//   uploads           {<name>: <real path>} what `upload <name>` may attach
+//   typed_secret      [role] the Roles whose password `fill-password` typed, never a value or its length:
+//                     the scrubber reads those passwords again to mask them (ADR-0066)
+//   uploads?          {<name>: <path>} what `upload <name>` may attach (`projectUploads`)
 //   log               [{n, role, cmd, args, status, code?, page_url?, modal?, evidence?}] the trace
 //                     ingest reads: `args` with typed text masked, `page_url` cut to its origin when
 //                     off the target, `status` "ok" | "error" | "refused", `evidence` the element
 //                     evidence of an admitted element action (or `target: "none"` for a ref-less one)
 //   modal             true while a dialog blocks the page (the origin check is deferred)
-//   closed            true once `execute close` closed the sessions
+//   closed            true once the Execution has ended: no command of its Tester is accepted any more
 /** @import { KnownSecretInput } from "./credentials.mjs" */
 /** @import { PlatformContext, PlatformRefusal, PlatformRefusalCode, PlatformRunnerOptions } from "./platform.mjs" */
-import { closeSync, existsSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { dropProfile, profileFlag } from "./browser-profile.mjs";
 import { defaultPlatformRunner, mapSpawnRefusal, spawnNodeCli } from "./platform.mjs";
 import { scrubPageText, scrubText } from "./credentials.mjs";
+import { whenDone, withFileLock } from "./file-lock.mjs";
+import { isFixtureName } from "./keys.mjs";
+import { isContained } from "./paths.mjs";
 import { writeJsonAtomic } from "./run-dir.mjs";
 import { scrubSnapshots } from "./typed-secret.mjs";
 
@@ -52,6 +58,17 @@ export const GUARD_STOPS = ["action-cap", "off-target", "no-access", "connection
 export const GUARD_ONLY_STOPS = ["action-cap", "off-target", "connection-lost"];
 
 /**
+ * What each guard stop means, in words.
+ * @type {Readonly<Record<ExecutionGuardStop, string>>}
+ */
+export const STOP_TEXTS = Object.freeze({
+  "action-cap": "The action budget is spent",
+  "off-target": "The browser left the target origin",
+  "no-access": "The app sent the browser to a sign-in page on another origin",
+  "connection-lost": "The browser or the app was lost",
+});
+
+/**
  * Session entry recorded in an Execution guard.
  * @typedef {{
  *   role: string,
@@ -59,6 +76,7 @@ export const GUARD_ONLY_STOPS = ["action-cap", "off-target", "connection-lost"];
  *   name: string,
  *   acc: string | null,
  *   setup: boolean,
+ *   blank?: true,
  *   login_url: string | null,
  *   kind?: "browser" | "header-only",
  *   header?: boolean,
@@ -94,12 +112,14 @@ export const GUARD_ONLY_STOPS = ["action-cap", "off-target", "connection-lost"];
 /**
  * Evidence for one admitted element action: the ref's ARIA path in the snapshot the Tester was
  * shown, the locator playwright-cli emitted, and the DOM excerpt taken before the action. A
- * ref-less action records `target: "none"` instead.
+ * ref-less action records `target: "none"` instead. A drag's is that of the element dragged, and `to`
+ * is that of the element it was dropped on.
  * @typedef {{
  *   aria?: string,
  *   locator?: string,
  *   excerpt?: ExecutionExcerpt | "unavailable",
  *   target?: "none",
+ *   to?: ExecutionEvidence,
  *   truncated?: {
  *     aria?: true,
  *     locator?: true,
@@ -149,6 +169,7 @@ export const GUARD_ONLY_STOPS = ["action-cap", "off-target", "connection-lost"];
  *   stopped: ExecutionGuardStop | null,
  *   sessions: ExecutionSession[],
  *   login_sessions?: string[],
+ *   typed_secret?: string[],
  *   uploads?: Record<string, string>,
  *   log: ExecutionLogEntry[],
  *   modal?: boolean,
@@ -289,7 +310,6 @@ export function guardOutcome(guard, cap = Infinity) {
 }
 
 const LOCK_FILE = "guard.lock";
-const LOCK_SLEEP = new Int32Array(new SharedArrayBuffer(4));
 /** @type {Map<string, number>} */
 const ACTIVE_LOCKS = new Map();
 
@@ -308,113 +328,28 @@ function lockKey(execDir) {
 }
 
 /**
- * Pause synchronously for `ms` milliseconds without busy-spinning while waiting on `guard.lock`.
- * @param {number} ms
- * @returns {void}
- */
-const waitSync = (ms) => {
-  Atomics.wait(LOCK_SLEEP, 0, 0, ms);
-};
-
-/**
- * Whether a held `guard.lock` belongs to a vanished PID or has outlived `staleMs`.
- * @param {string} lockPath
- * @param {number} staleMs
- * @returns {boolean}
- */
-function isStaleLock(lockPath, staleMs) {
-  try {
-    const raw = readFileSync(lockPath, "utf8").trim();
-    const pid = Number.parseInt(raw, 10);
-    if (Number.isInteger(pid) && pid > 0 && pid !== process.pid) {
-      try {
-        process.kill(pid, 0);
-      } catch (e) {
-        if (/** @type {NodeJS.ErrnoException} */ (e).code === "ESRCH") return true;
-      }
-    }
-    return Date.now() - statSync(lockPath).mtimeMs > staleMs;
-  } catch (e) {
-    return /** @type {NodeJS.ErrnoException} */ (e).code === "ENOENT";
-  }
-}
-
-/**
  * Run `fn` (sync or async) while holding an exclusive per-Execution file lock (`guard.lock`) so
- * concurrent `tester` / `probe` calls serialize their guard mutations.
+ * concurrent `tester` / `probe` calls serialize their guard mutations. A lock whose process is alive
+ * is never taken: after `timeoutMs` a `LockBusyError` is thrown.
  * @template T
  * @param {string} execDir
  * @param {() => T} fn
- * @param {{ timeoutMs?: number, staleMs?: number }} [options]
+ * @param {{ timeoutMs?: number }} [options]
  * @returns {T}
  */
-export function withExecutionLock(execDir, fn, { timeoutMs = 70000, staleMs = 120000 } = {}) {
-  const key = lockKey(execDir);
-  const absKey = resolve(execDir);
-  const acquireMem = () => {
-    ACTIVE_LOCKS.set(key, (ACTIVE_LOCKS.get(key) ?? 0) + 1);
-    if (absKey !== key) ACTIVE_LOCKS.set(absKey, (ACTIVE_LOCKS.get(absKey) ?? 0) + 1);
-  };
-  const releaseMem = () => {
-    for (const k of absKey === key ? [key] : [key, absKey]) {
-      const next = (ACTIVE_LOCKS.get(k) ?? 1) - 1;
-      if (next <= 0) ACTIVE_LOCKS.delete(k);
-      else ACTIVE_LOCKS.set(k, next);
-    }
-  };
-  if (!existsSync(execDir)) {
-    acquireMem();
-    let result;
-    try {
-      result = fn();
-    } catch (e) {
-      releaseMem();
-      throw e;
-    }
-    if (result && (result instanceof Promise || (typeof result === "object" && "then" in result && typeof result.then === "function"))) {
-      return /** @type {T} */ (/** @type {unknown} */ (Promise.resolve(result).finally(releaseMem)));
-    }
-    releaseMem();
-    return result;
-  }
-  const lockPath = join(execDir, LOCK_FILE);
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    try {
-      const fd = openSync(lockPath, "wx");
-      try {
-        writeSync(fd, `${process.pid}\n`);
-      } finally {
-        closeSync(fd);
+export function withExecutionLock(execDir, fn, { timeoutMs = 70000 } = {}) {
+  const keys = new Set([lockKey(execDir), resolve(execDir)]);
+  const locked = () => {
+    for (const key of keys) ACTIVE_LOCKS.set(key, (ACTIVE_LOCKS.get(key) ?? 0) + 1);
+    return whenDone(fn, () => {
+      for (const key of keys) {
+        const left = (ACTIVE_LOCKS.get(key) ?? 1) - 1;
+        if (left <= 0) ACTIVE_LOCKS.delete(key);
+        else ACTIVE_LOCKS.set(key, left);
       }
-      break;
-    } catch (e) {
-      if (/** @type {NodeJS.ErrnoException} */ (e).code !== "EEXIST") throw e;
-      if (isStaleLock(lockPath, staleMs)) {
-        try { rmSync(lockPath, { force: true }); } catch {}
-        continue;
-      }
-      if (Date.now() > deadline) throw new Error("execution lock timed out");
-      waitSync(10);
-    }
-  }
-  acquireMem();
-  const release = () => {
-    releaseMem();
-    try { rmSync(lockPath, { force: true }); } catch {}
+    });
   };
-  let result;
-  try {
-    result = fn();
-  } catch (e) {
-    release();
-    throw e;
-  }
-  if (result && (result instanceof Promise || (typeof result === "object" && "then" in result && typeof result.then === "function"))) {
-    return /** @type {T} */ (/** @type {unknown} */ (Promise.resolve(result).finally(release)));
-  }
-  release();
-  return result;
+  return existsSync(execDir) ? withFileLock(join(execDir, LOCK_FILE), locked, { timeoutMs }) : locked();
 }
 
 /**
@@ -449,6 +384,21 @@ export function admitGuardAction(execDir) {
   guard.used += 1;
   writeGuard(execDir, guard);
   return { ok: true, guard, used: guard.used };
+}
+
+/**
+ * Closes an Execution to its Tester for good: `admitGuardAction` and `tester report` refuse from then on.
+ * Must be called from within `withExecutionLock(execDir, ...)` with the guard read there, so no command
+ * is half-way through, and none that started earlier can save its own copy over this one.
+ * @param {string} execDir
+ * @param {ExecutionGuard} guard
+ * @returns {void}
+ */
+export function closeGuard(execDir, guard) {
+  if (!ACTIVE_LOCKS.has(lockKey(execDir))) throw new Error("closeGuard must be called from within withExecutionLock");
+  if (guard.closed) return;
+  guard.closed = true;
+  writeGuard(execDir, guard);
 }
 
 /**
@@ -490,16 +440,68 @@ export function namedSessions(run, id, sessions) {
   });
 }
 
+/**
+ * The files the project gives a Tester to upload, by name: those in `.qa/fixtures/`, and those in
+ * `.qa/fixtures/<feature>/`, which win over one of the same name. A hidden file, a name `upload` can't
+ * take, and a link that leads out of the folder are left out.
+ * @param {string} root the `.qa/` folder
+ * @param {string} feature
+ * @returns {Record<string, string>} each name with the file's path
+ */
+export function projectUploads(root, feature) {
+  /** @type {Map<string, string>} */
+  const found = new Map();
+  /** @type {string} */
+  let fixtures;
+  try {
+    const realRoot = realpathSync(root);
+    fixtures = realpathSync(join(realRoot, "fixtures"));
+    if (!isContained(realRoot, fixtures, { strict: true })) return {};
+  } catch {
+    return {}; // The project gives no files.
+  }
+  for (const folder of [fixtures, join(fixtures, feature)]) {
+    /** @type {string[]} */
+    let names;
+    try {
+      names = readdirSync(folder);
+    } catch {
+      continue; // No files for this Feature alone.
+    }
+    for (const name of names) {
+      if (!isFixtureName(name) || /^[.-]/.test(name)) continue;
+      try {
+        const file = join(folder, name);
+        if (isContained(fixtures, realpathSync(file), { strict: true }) && statSync(file).isFile()) found.set(name, file);
+      } catch {
+        // A link that leads nowhere.
+      }
+    }
+  }
+  return Object.fromEntries([...found].sort(([a], [b]) => (a < b ? -1 : 1)));
+}
+
 const REQUEST_SCRIPT_NAME = /^request-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.js$/i;
 
 /**
- * Remove stale `request-<uuid>.js` temp scripts from `<run-dir>/auth/`, ignoring missing dirs or busy handles.
+ * The folder for the `request-<uuid>.js` scripts of the Execution in `execDir`, which hold a credential
+ * while a request runs. It is the Execution's own, so what clears it never meets another one's request,
+ * and no Tester may read it.
  * @param {string} execDir
- * @param {string} [authDir]
+ * @returns {string}
+ */
+export const requestScriptDir = (execDir) => join(execDir, "auth");
+
+/**
+ * Remove the `request-<uuid>.js` scripts a killed command left in the Execution in `execDir`, ignoring a
+ * missing folder or a busy handle. No command of this Execution may be running: call it under
+ * `withExecutionLock`, or once the Execution is closed.
+ * @param {string} execDir
  * @returns {void}
  */
-export function sweepStaleRequestFiles(execDir, authDir = basename(dirname(execDir)) === "executions" ? join(dirname(dirname(execDir)), "auth") : "") {
-  if (!authDir || !existsSync(authDir)) return;
+export function sweepStaleRequestFiles(execDir) {
+  const authDir = requestScriptDir(execDir);
+  if (!existsSync(authDir)) return;
   try {
     for (const name of readdirSync(authDir)) {
       if (!REQUEST_SCRIPT_NAME.test(name)) continue;
@@ -548,8 +550,22 @@ function scrubErrorSection(text, knownSecrets, headerNames) {
 }
 
 /**
+ * Why a call failed, from the `### Error` block of its output: the line that starts with `Error: `, or
+ * the first line, since 0.1.24 leaves that prefix out. `undefined` when there is no such block.
+ * @param {string} text
+ * @returns {string | undefined}
+ */
+export function errorReason(text) {
+  const section = sectionsOf(text).find((s) => s.name === "Error");
+  if (!section) return undefined;
+  const lines = section.body.split("\n").map((l) => l.trim());
+  return lines.find((l) => l.startsWith("Error: "))?.slice("Error: ".length) ?? (lines.find((l) => l !== "") || "playwright-cli failed");
+}
+
+/**
  * One `playwright-cli` call in session `session`, run from `cwd` (the Execution's dir): `{missing}`
- * when it is not on the PATH, else `{text, error?}`, `error` the first line of a `### Error`.
+ * when it is not on the PATH, else `{text, error?}`, `error` the `errorReason`. It can repeat what the
+ * call typed: mask `text` before you show it.
  * Scrubs `### Error`, `stderr`, and `.playwright-cli/` snapshots unconditionally via `scrubText` / `scrubSnapshots`.
  * @param {string} cwd
  * @param {string} session
@@ -582,11 +598,8 @@ export function playwright(cwd, session, args, env, timeoutMillis = CALL_TIMEOUT
       return { text: scrubText(typeof r.stdout === "string" ? r.stdout : "", knownSecrets, headerNames), error: errorText, ...(stderr && { stderr }) };
     }
     const text = scrubErrorSection(/** @type {string} */ (r.stdout), knownSecrets, headerNames);
-    const section = sectionsOf(text).find((s) => s.name === "Error");
-    if (section) {
-      const rawErr = section.body.split("\n").find((l) => l.startsWith("Error: "))?.slice("Error: ".length) ?? "playwright-cli failed";
-      return { text, error: scrubPageText(rawErr, knownSecrets, headerNames), ...(stderr && { stderr }) };
-    }
+    const reason = errorReason(text);
+    if (reason !== undefined) return { text, error: scrubPageText(reason, knownSecrets, headerNames), ...(stderr && { stderr }) };
     return r.status === 0 ? { text, ...(stderr && { stderr }) } : { text, error: "playwright-cli failed", ...(stderr && { stderr }) };
   } finally {
     scrubSnapshots(cwd, knownSecrets, headerNames);
@@ -594,14 +607,16 @@ export function playwright(cwd, session, args, env, timeoutMillis = CALL_TIMEOUT
 }
 
 /**
- * playwright-cli's output as `[{name, body}]`, one per `### Name` block.
+ * playwright-cli's output as `[{name, body}]`, one per `### Name` block. From 0.1.26 it numbers the
+ * snapshot's (`### Snapshot r12`); that block is named `Snapshot` too.
  * @param {string} text
  * @returns {OutputSection[]}
  */
 export function sectionsOf(text) {
   return text.split(/^### /m).slice(1).map((block) => {
     const at = block.indexOf("\n");
-    return at === -1 ? { name: block.trim(), body: "" } : { name: block.slice(0, at).trim(), body: block.slice(at + 1).trim() };
+    const name = (at === -1 ? block : block.slice(0, at)).trim().replace(/^Snapshot r\d+$/, "Snapshot");
+    return { name, body: at === -1 ? "" : block.slice(at + 1).trim() };
   });
 }
 
@@ -989,19 +1004,49 @@ export function closeBrowserSession(cwd, session, env, platformContext = {}, kno
 }
 
 /**
- * Stateless read-only Playwright route handler installed once at `openBrowserSession({ readOnly: true })`
- * across all origins: allows `GET`/`HEAD`/`OPTIONS` and aborts mutating methods with `blockedbyclient`.
+ * The most requests the read-only guard keeps between two reads of its record.
+ * @type {number}
  */
-const READ_ONLY_ROUTE_CODE = [
-  "async (page) => {",
-  '  await page.context().route("**/*", (route) => {',
-  "    const method = route.request().method().toUpperCase();",
-  '    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return route.continue();',
-  '    return route.abort("blockedbyclient");',
-  "  });",
-  "  return { installed: true };",
-  "}",
-].join("\n");
+export const MAX_BLOCKED = 50;
+
+/**
+ * The read-only guard, installed once at `openBrowserSession({ readOnly: true })`, before any page
+ * loads. A stateless route handler across all origins allows `GET`/`HEAD`/`OPTIONS` and aborts every
+ * other method with `blockedbyclient`. Beside it, a listener records what was blocked on every page,
+ * popup and service worker; a request the page's own content policy stopped, or one that failed for
+ * another reason, is left out. `BLOCKED_REQUESTS_CODE` empties the record; nothing else touches it.
+ */
+const READ_ONLY_ROUTE_CODE = `async (page) => {
+  await page.context().route("**/*", (route) => {
+    const method = route.request().method().toUpperCase();
+    if (method === "GET" || method === "HEAD" || method === "OPTIONS") return route.continue();
+    return route.abort("blockedbyclient");
+  });
+  const record = page.context().__qaProbeBlocked = { requests: [], more: false };
+  page.context().on("requestfailed", (request) => {
+    const method = request.method().toUpperCase();
+    if (["GET", "HEAD", "OPTIONS"].includes(method)) return;
+    if (!request.failure()?.errorText.startsWith("net::ERR_BLOCKED_BY_CLIENT")) return;
+    const url = request.url().replace(/[?#].*$/, "");
+    if (record.requests.some((r) => r.method === method && r.url === url)) return;
+    if (record.requests.length < ${MAX_BLOCKED}) record.requests.push({ method, url });
+    else record.more = true;
+  });
+  return { installed: true };
+}`;
+
+/**
+ * Hands over what the read-only guard blocked since the last run of this code, as
+ * `{requests: [{method, url}], more}`: `more` when some were left out. It fails without the guard.
+ * @type {string}
+ */
+export const BLOCKED_REQUESTS_CODE = `async (page) => {
+  const record = page.context().__qaProbeBlocked;
+  const { requests, more } = record;
+  record.requests = [];
+  record.more = false;
+  return { requests, more };
+}`;
 
 /**
  * Options for opening and landing a browser session.
@@ -1037,104 +1082,92 @@ const READ_ONLY_ROUTE_CODE = [
  */
 
 /**
+ * Why a browser session could not be opened or landed.
+ * @typedef {{ ok: false, reason: OpenBrowserSessionFailureReason, error?: string, refusal?: PlatformRefusal, stage?: "state-load" | "landing", seen?: PageClassification, url?: string | undefined }} OpenBrowserSessionFailure
+ */
+
+/**
  * Result of opening and landing a browser session.
  * @typedef {(
  *   { ok: true, seen: PageClassification, url: string | undefined, reason?: never, error?: never, refusal?: never, stage?: never } |
- *   { ok: false, reason: OpenBrowserSessionFailureReason, error?: string, refusal?: PlatformRefusal, stage?: "state-load" | "landing", seen?: PageClassification, url?: string | undefined }
+ *   OpenBrowserSessionFailure
  * )} OpenBrowserSessionResult
  */
 
 /**
- * Open an isolated browser session, optionally load login state, optionally install a stateless
- * global read-only route blocker, settle initial navigation, and run the one-time loginUrl +
- * passwordShown landing check. Runs `scrubSnapshots` in `finally` and on failure closes the session
- * and removes its isolated profile.
- * @param {OpenBrowserSessionOptions} options
- * @returns {OpenBrowserSessionResult}
+ * Open an isolated browser session on a blank page: load the login state, then install the read-only
+ * guard, so both are there before any page is. On failure the session is closed and its profile removed.
+ * @param {Pick<OpenBrowserSessionOptions, "cwd" | "session" | "loginStatePath" | "readOnly" | "env" | "platformContext" | "knownSecrets" | "headerNames">} options
+ * @returns {{ ok: true } | OpenBrowserSessionFailure}
  */
-export function openBrowserSession({
-  cwd,
-  session,
-  url,
-  loginStatePath = null,
-  origin,
-  loginUrl = null,
-  checkLogin = false,
-  checkPasswordShown = false,
-  allowOffTarget = false,
-  readOnly = false,
-  env,
-  platformContext = {},
-  knownSecrets = [],
-  headerNames = [],
-}) {
+export function openBlankSession({ cwd, session, loginStatePath = null, readOnly = false, env, platformContext = {}, knownSecrets = [], headerNames = [] }) {
+  const call = (/** @type {readonly string[]} */ args) => playwright(cwd, session, args, env, undefined, platformContext, knownSecrets, headerNames);
+  const failed = (/** @type {OpenBrowserSessionFailure} */ failure) => {
+    closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
+    return failure;
+  };
   try {
-    const opened = playwright(cwd, session, ["open", profileFlag(cwd, session)], env, undefined, platformContext, knownSecrets, headerNames);
-    if (opened.missing) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-      return { ok: false, reason: "no_playwright_cli" };
-    }
-    if (opened.refused) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-      return { ok: false, reason: "refused_playwright_cli", refusal: opened.refusal };
-    }
-    if (opened.error) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-      return { ok: false, reason: "unreachable", error: opened.error };
-    }
+    const opened = call(["open", profileFlag(cwd, session)]);
+    if (opened.missing) return failed({ ok: false, reason: "no_playwright_cli" });
+    if (opened.refused) return failed({ ok: false, reason: "refused_playwright_cli", refusal: opened.refusal });
+    if (opened.error) return failed({ ok: false, reason: "unreachable", error: opened.error });
     if (loginStatePath) {
-      const loaded = playwright(cwd, session, ["state-load", loginStatePath], env, undefined, platformContext, knownSecrets, headerNames);
-      if (loaded.refused) {
-        closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-        return { ok: false, reason: "refused_playwright_cli", refusal: loaded.refusal };
-      }
-      if (loaded.error) {
-        closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-        return { ok: false, reason: "login_expired", stage: "state-load", error: loaded.error };
-      }
+      const loaded = call(["state-load", loginStatePath]);
+      if (loaded.refused) return failed({ ok: false, reason: "refused_playwright_cli", refusal: loaded.refusal });
+      if (loaded.error) return failed({ ok: false, reason: "login_expired", stage: "state-load", error: loaded.error });
     }
     if (readOnly) {
-      const routed = playwright(cwd, session, ["run-code", READ_ONLY_ROUTE_CODE], env, undefined, platformContext, knownSecrets, headerNames);
-      if (routed.missing) {
-        closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-        return { ok: false, reason: "route_install_failed", error: "playwright-cli is not on the PATH" };
-      }
-      if (routed.refused) {
-        closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-        return { ok: false, reason: "route_install_failed", error: routed.refusal.message || routed.refusal.code, refusal: routed.refusal };
-      }
-      if (routed.error) {
-        closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-        return { ok: false, reason: "route_install_failed", error: routed.error };
-      }
+      const routed = call(["run-code", READ_ONLY_ROUTE_CODE]);
+      if (routed.missing) return failed({ ok: false, reason: "route_install_failed", error: "playwright-cli is not on the PATH" });
+      if (routed.refused) return failed({ ok: false, reason: "route_install_failed", error: routed.refusal.message || routed.refusal.code, refusal: routed.refusal });
+      if (routed.error) return failed({ ok: false, reason: "route_install_failed", error: routed.error });
     }
+    return { ok: true };
+  } finally {
+    scrubSnapshots(cwd, knownSecrets, headerNames);
+  }
+}
+
+/**
+ * Load the first page of a session `openBlankSession` opened, and check once where it landed: off the
+ * target, or on a sign-in page. It leaves the session open on failure, for the caller to close or keep.
+ * @param {Omit<OpenBrowserSessionOptions, "loginStatePath" | "readOnly">} options
+ * @returns {OpenBrowserSessionResult}
+ */
+export function landSession({ cwd, session, url, origin, loginUrl = null, checkLogin = false, checkPasswordShown = false, allowOffTarget = false, env, platformContext = {}, knownSecrets = [], headerNames = [] }) {
+  try {
     const landed = playwright(cwd, session, ["goto", url], env, undefined, platformContext, knownSecrets, headerNames);
-    if (landed.refused) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-      return { ok: false, reason: "refused_playwright_cli", refusal: landed.refusal };
-    }
-    if (landed.error) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-      return { ok: false, reason: "unreachable", error: landed.error };
-    }
-    const { url: observedUrl } = observe(cwd, session, /** @type {string} */ (landed.text), env, platformContext, knownSecrets, headerNames);
+    if (landed.missing) return { ok: false, reason: "no_playwright_cli" };
+    if (landed.refused) return { ok: false, reason: "refused_playwright_cli", refusal: landed.refusal };
+    if (landed.error) return { ok: false, reason: "unreachable", error: landed.error };
+    const { url: observedUrl } = observe(cwd, session, landed.text, env, platformContext, knownSecrets, headerNames);
     const seen = observedUrl === undefined
       ? /** @type {PageClassification} */ ({ kind: "off" })
       : verdict({ cwd, session, origin, loginUrl, url: observedUrl, tabs: [], env, context: platformContext, knownSecrets, headerNames });
     // `checkLogin` refuses a stale login landing; `checkPasswordShown` only adds the one-time
     // password-field probe at session open.
     if (checkLogin && (seen.kind === "login" || seen.kind === "sso" || (seen.kind === "ok" && checkPasswordShown && passwordShown(cwd, session, env, platformContext, knownSecrets, headerNames)))) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
       return { ok: false, reason: "login_expired", stage: "landing", seen, url: observedUrl };
     }
-    if (!allowOffTarget && (seen.kind === "off" || seen.kind === "sso")) {
-      closeBrowserSession(cwd, session, env, platformContext, knownSecrets, headerNames);
-      return { ok: false, reason: "off_target_landing", seen, url: observedUrl };
-    }
+    if (!allowOffTarget && (seen.kind === "off" || seen.kind === "sso")) return { ok: false, reason: "off_target_landing", seen, url: observedUrl };
     return { ok: true, seen, url: observedUrl };
   } finally {
     scrubSnapshots(cwd, knownSecrets, headerNames);
   }
+}
+
+/**
+ * Open a browser session and load its first page: `openBlankSession`, then `landSession`. On failure
+ * the session is closed and its profile removed.
+ * @param {OpenBrowserSessionOptions} options
+ * @returns {OpenBrowserSessionResult}
+ */
+export function openBrowserSession(options) {
+  const opened = openBlankSession(options);
+  if (!opened.ok) return opened;
+  const landed = landSession(options);
+  if (!landed.ok) closeBrowserSession(options.cwd, options.session, options.env, options.platformContext, options.knownSecrets, options.headerNames);
+  return landed;
 }
 
 /**
@@ -1149,7 +1182,8 @@ export function openBrowserSession({
 
 /**
  * The page check after a command: positive off-origin/SSO evidence first, then a fresh probe when a
- * structured command or probe error was seen, then the ordinary fail-closed path. A defined URL with
+ * structured command or probe error was seen, then the ordinary fail-closed path. A session that has
+ * loaded no page yet (`blank`) is lost only when it can't be read. A defined URL with
  * no candidate error is always classified, `about:blank` included; only no URL at all fails closed.
  * @param {{
  *   cwd: string,
@@ -1159,6 +1193,7 @@ export function openBrowserSession({
  *   seen: SessionObservation,
  *   tabs: readonly SessionTab[],
  *   errorSeen: boolean,
+ *   blank?: boolean,
  *   env?: NodeJS.ProcessEnv,
  *   platformContext?: PlatformContext,
  *   tabsUnparseable?: boolean,
@@ -1167,7 +1202,7 @@ export function openBrowserSession({
  * }} options
  * @returns {PageCheck}
  */
-export function pageCheck({ cwd, session, origin, loginUrl, seen, tabs, errorSeen, env, platformContext = {}, tabsUnparseable = false, knownSecrets = [], headerNames = [] }) {
+export function pageCheck({ cwd, session, origin, loginUrl, seen, tabs, errorSeen, blank = false, env, platformContext = {}, tabsUnparseable = false, knownSecrets = [], headerNames = [] }) {
   /**
    * @param {string | undefined} url
    * @param {readonly SessionTab[]} listed
@@ -1181,7 +1216,7 @@ export function pageCheck({ cwd, session, origin, loginUrl, seen, tabs, errorSee
   if (urlOffOrSso) return { check: judge(seen.url, []), lost: false, currentUrl: seen.url };
   if (errorSeen) {
     const probe = observe(cwd, session, "", env, platformContext, knownSecrets, headerNames);
-    if (pageGone(probe)) return { check: { kind: "ok" }, lost: true, currentUrl: seen.url };
+    if (blank ? probe.url === undefined : pageGone(probe)) return { check: { kind: "ok" }, lost: true, currentUrl: seen.url };
     return { check: judge(probe.url, tabs), lost: false, currentUrl: probe.url };
   }
   if (tabs.length) return { check: judge(seen.url, tabs), lost: false, currentUrl: seen.url };
@@ -1217,6 +1252,7 @@ export function pageCheck({ cwd, session, origin, loginUrl, seen, tabs, errorSee
  *   checkTabs: boolean,
  *   wasModal: boolean,
  *   ranError?: boolean,
+ *   blank?: boolean,
  *   env?: NodeJS.ProcessEnv,
  *   platformContext?: PlatformContext,
  *   knownSecrets?: readonly KnownSecretInput[],
@@ -1233,6 +1269,7 @@ export function inspectAfterCommand({
   checkTabs,
   wasModal,
   ranError = false,
+  blank = false,
   env,
   platformContext = {},
   knownSecrets = [],
@@ -1255,6 +1292,7 @@ export function inspectAfterCommand({
         seen,
         tabs: tabsSeen.tabs,
         errorSeen,
+        blank,
         env,
         platformContext,
         tabsUnparseable: Boolean(tabsSeen.unparseable),

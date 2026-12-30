@@ -4,7 +4,7 @@
 // content of every path it touched; the guards answer with refusal facts, never with a repaired
 // tree.
 //
-// Two guards:
+// Three guards:
 //   scope      every path is under `module_paths` (minus `.qa/`) and outside the deny list
 //              (universal VCS/knowledge/env/auth/snapshot/image rules and non-adapter build
 //              files, plus stack- and runner-owned protected files from `stacks/descriptors.mjs`
@@ -12,13 +12,19 @@
 //              through a symlink;
 //   identity   every test function a file held still holds its `(file, class, name)`, its
 //              `automationKeys`, `trackerKeys`, `keyPrefixes` and `parameterised` flag, read
-//              through the code index (lib/code-index.mjs).
+//              through the code index (lib/code-index.mjs). One allowance: `firstKeys`, the first
+//              Automation key of a test that has none, which only `adopt write` asks for. Nor may an
+//              edit disable a test the file already held, itself or through a class around it;
+//   keys       in place of identity on an agent-assisted stack (ADR-0089), where no adapter reads a
+//              test: every Automation key an edited file held is still in it, and none is now in one
+//              place more. What else an edit did to a test is not seen.
 //
 // The guard module never names a supported stack's or runner's files or declaration syntax:
 // those live in `stacks/descriptors.mjs` and `runners/descriptors.mjs`, while universal and
 // cross-ecosystem repository policy lives here.
-import { realpathSync } from "node:fs";
-import { posix, relative, sep } from "node:path";
+import { isUtf8 } from "node:buffer";
+import { readFileSync, realpathSync } from "node:fs";
+import { join, posix, relative, sep } from "node:path";
 import { indexSource } from "./code-index.mjs";
 import { isContained, isSafeRelativePath, resolveRealPath, within } from "./paths.mjs";
 import { RUNNER_PROTECTED_FILES } from "./runners/descriptors.mjs";
@@ -26,6 +32,7 @@ import { STACK_PROTECTED_FILES } from "./stacks/descriptors.mjs";
 
 /**
  * @import { KeyPatterns } from "./code-index.mjs"
+ * @import { FoundKey, KeyReader } from "./key-search.mjs"
  * @import { StackAdapter } from "./stack.mjs"
  * @import { RefusalFact } from "./refusal.mjs"
  */
@@ -41,8 +48,20 @@ import { STACK_PROTECTED_FILES } from "./stacks/descriptors.mjs";
  */
 
 /**
+ * The one identity change a caller may ask for: the first Automation key of an existing test that
+ * has none, added to exactly this test.
+ * @typedef {{ path: string, class: string, name: string, key: string }} FirstKey
+ */
+
+/**
+ * The test code's Automation keys as text, for a stack no adapter reads: how to read a text's keys,
+ * and every key the test files hold now.
+ * @typedef {{ read: KeyReader, found: readonly FoundKey[] }} TextKeys
+ */
+
+/**
  * What a guard call is given: the repository, the project's module paths and code-index pattern,
- * the stack adapter, and the touched paths.
+ * the stack adapter (or, on an agent-assisted stack, `textKeys`), and the touched paths.
  * @typedef {{
  *   repo: string,
  *   modulePaths: readonly string[],
@@ -50,6 +69,8 @@ import { STACK_PROTECTED_FILES } from "./stacks/descriptors.mjs";
  *   adapter: StackAdapter | null,
  *   patterns: KeyPatterns,
  *   edits: readonly GuardEdit[],
+ *   firstKeys?: readonly FirstKey[],
+ *   textKeys?: TextKeys | null,
  * }} GuardInput
  */
 
@@ -63,7 +84,9 @@ import { STACK_PROTECTED_FILES } from "./stacks/descriptors.mjs";
  *   kind?: string,
  *   denied?: string,
  *   fn?: string,
+ *   class?: string,
  *   what?: string,
+ *   key?: string,
  * }} GuardRefusal
  */
 
@@ -143,16 +166,21 @@ export function scopeRefusals({ repo, modulePaths, edits }) {
 /**
  * The identity guard: each test function that existed still exists with the same keys, Key
  * prefixes, enclosing package and class tracker keys, with no duplicate `(class,
- * name)` collisions. New functions are allowed (code gen adds them).
+ * name)` collisions. New functions are allowed (code gen adds them). A test named in `firstKeys`
+ * must have had no Automation key and must now carry exactly the key named there. A test that ran and
+ * is now disabled is `test_disabled`, keyed or not; one that was already disabled may stay so. The same
+ * holds for one that now hides a failure in another way (`test_expects_failure`, `test_focused`), which
+ * a new test may not do either.
  * @param {{
  *   annotationMap?: Record<string, readonly string[]> | null,
  *   adapter: StackAdapter | null,
  *   patterns: KeyPatterns,
  *   edits: readonly GuardEdit[],
+ *   firstKeys?: readonly FirstKey[],
  * }} input
  * @returns {GuardRefusal[]}
  */
-export function identityRefusals({ annotationMap, adapter, patterns, edits }) {
+export function identityRefusals({ annotationMap, adapter, patterns, edits, firstKeys = [] }) {
   if (!adapter) return [];
   /** @type {GuardRefusal[]} */
   const refusals = [];
@@ -201,8 +229,14 @@ export function identityRefusals({ annotationMap, adapter, patterns, edits }) {
         continue;
       }
       const is = isList[0];
-      for (const field of /** @type {const} */ (["automationKeys", "trackerKeys"])) {
-        if (!sameKeys(was[field], is[field])) refusals.push({ code: "identity_changed", path: edit.path, fn: was.name, what: field });
+      if (is.disabled && !was.disabled) refusals.push({ code: "test_disabled", path: edit.path, fn: was.name, ...(was.class && { class: was.class }) });
+      refusals.push(...hiding(edit.path, is, was.hides));
+      const first = firstKeys.find((k) => k.path === edit.path && k.class === was.class && k.name === was.name);
+      const allowed = first !== undefined && was.automationKeys.length === 0 ? [{ key: first.key }] : [];
+      // Where one carrier holds both kinds of key, the new Automation key is read as a tracker key too.
+      const trackerAllowed = allowed.filter((k) => is.trackerKeys.some((t) => t.key === k.key));
+      for (const [field, added] of /** @type {const} */ ([["automationKeys", allowed], ["trackerKeys", trackerAllowed]])) {
+        if (!sameKeys([...was[field], ...added], is[field])) refusals.push({ code: "identity_changed", path: edit.path, fn: was.name, what: field });
       }
       if (was.parameterised !== is.parameterised) refusals.push({ code: "identity_changed", path: edit.path, fn: was.name, what: "parameterised" });
       if (!sameList(prefixesOf(before, was), prefixesOf(after, is))) refusals.push({ code: "identity_changed", path: edit.path, fn: was.name, what: "keyPrefixes" });
@@ -212,13 +246,85 @@ export function identityRefusals({ annotationMap, adapter, patterns, edits }) {
         seenDuplicates.add(key);
         refusals.push({ code: "identity_changed", path: edit.path, fn: isList[0].name, what: "duplicate" });
       }
+      if (!beforeGroups.has(key)) for (const added of isList) refusals.push(...hiding(edit.path, added));
     }
   }
   return refusals;
 }
 
 /**
- * Every guard, over the touched paths: scope and identity.
+ * A refusal for each way a test hides a failure that it didn't have `before`.
+ * @param {string} path
+ * @param {import("./code-index.mjs").IndexedFunction} fn
+ * @param {readonly import("./code-index.mjs").Hiding[]} [before]
+ * @returns {GuardRefusal[]}
+ */
+const hiding = (path, fn, before = []) => fn.hides.filter((how) => !before.includes(how))
+  .map((how) => ({ code: `test_${how}`, path, fn: fn.name, ...(fn.class && { class: fn.class }) }));
+
+/**
+ * How many lines hold each key.
+ * @param {readonly { key: string }[]} keys
+ * @returns {Map<string, number>}
+ */
+function countKeys(keys) {
+  /** @type {Map<string, number>} */
+  const counts = new Map();
+  for (const { key } of keys) counts.set(key, (counts.get(key) ?? 0) + 1);
+  return counts;
+}
+
+/**
+ * The key guard: each Automation key an edited file held is still in that file, and no key ends up
+ * in more places than before unless it is new and in one place only. A file that isn't UTF-8 text is
+ * refused, because it could be neither edited nor restored without changing other bytes in it.
+ * @param {{ repo: string, edits: readonly GuardEdit[], textKeys: TextKeys }} input
+ * @returns {GuardRefusal[]}
+ */
+export function keyRefusals({ repo, edits: given, textKeys }) {
+  const edits = given.map((edit) => ({ ...edit, path: normalizePath(edit.path) ?? edit.path }));
+  const edited = new Set(edits.map((edit) => edit.path));
+  const before = countKeys(textKeys.found.filter((f) => !edited.has(f.file)));
+  const after = new Map(before);
+  /** @type {GuardRefusal[]} */
+  const refusals = [];
+  /** @type {Map<string, string>} */
+  const gainedIn = new Map();
+  for (const edit of edits) {
+    if (!isUtf8File(join(repo, edit.path))) refusals.push({ code: "not_utf8", path: edit.path });
+    const was = countKeys(textKeys.read(edit.before ?? ""));
+    const is = countKeys(textKeys.read(edit.after ?? ""));
+    for (const [key, count] of was) {
+      before.set(key, (before.get(key) ?? 0) + count);
+      if (!is.has(key)) refusals.push({ code: "key_removed", path: edit.path, key });
+    }
+    for (const [key, count] of is) {
+      after.set(key, (after.get(key) ?? 0) + count);
+      if (count > (was.get(key) ?? 0)) gainedIn.set(key, edit.path);
+    }
+  }
+  for (const [key, path] of gainedIn) {
+    const places = after.get(key) ?? 0;
+    if (places > 1 && places > (before.get(key) ?? 0)) refusals.push({ code: "key_duplicated", path, key });
+  }
+  return refusals;
+}
+
+/**
+ * Whether the file at `path` holds valid UTF-8. A file that isn't there yet does.
+ * @param {string} path
+ * @returns {boolean}
+ */
+function isUtf8File(path) {
+  try {
+    return isUtf8(readFileSync(path));
+  } catch (error) {
+    return /** @type {NodeJS.ErrnoException} */ (error).code === "ENOENT";
+  }
+}
+
+/**
+ * Every guard, over the touched paths: scope, then identity, or keys where no adapter reads the stack.
  * @param {GuardInput} input
  * @returns {GuardResult}
  */
@@ -229,10 +335,9 @@ export function checkEdits(input) {
   const usable = input.edits.filter((edit) => !refusedAt.has(edit.path));
   /** @type {GuardRefusal[]} */
   const refusals = [...scope];
-  if (usable.length && !input.adapter) refusals.push({ code: "no_adapter" });
-  if (input.adapter) {
-    refusals.push(...identityRefusals({ ...input, edits: usable }));
-  }
+  if (input.adapter) refusals.push(...identityRefusals({ ...input, edits: usable }));
+  else if (input.textKeys) refusals.push(...keyRefusals({ repo: input.repo, edits: usable, textKeys: input.textKeys }));
+  else if (usable.length) refusals.push({ code: "no_adapter" });
   return { ok: refusals.length === 0, refusals, files: usable.map((edit) => edit.path) };
 }
 

@@ -1,7 +1,7 @@
 // @ts-check
 // Read-only `ask` mode engine for `qa.mjs` (Wave 4 PR 1): queries `loadWorkingGraph` via
-// `graph-search.mjs` (`search`, `tokenize`) and `graph-lint.mjs` (`lintGraph`) with optional
-// `--feature <slug>` scoping and `--limit <n>` truncation (default 25).
+// BM25F-ranked `graph-search.mjs` (`search`, `tokenize`) and `graph-lint.mjs` (`lintGraph`) with
+// optional `--feature <slug>` scoping and `--limit <n>` truncation (default 25).
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { isUsageError, usageError } from "./args.mjs";
 import { lookup } from "./graph.mjs";

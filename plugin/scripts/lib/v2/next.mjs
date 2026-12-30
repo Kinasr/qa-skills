@@ -1,15 +1,18 @@
 // @ts-check
 // Ecosystem summary `next` mode engine for `qa.mjs`:
 // `next summary [--html]` aggregates `lintGraph` uncovered Rules, open `.qa/audits/`, open
-// `.qa/plans/`, latest `.qa/executions/`, unpublished `.qa/bugs/`, and unautomated Case counts
-// (informational only). When `--html` is set, pre-scrubs via `loadKnownSecrets` + `scrubText` and
+// `.qa/plans/`, latest `.qa/executions/`, unpublished `.qa/bugs/`, and counts of unautomated Cases
+// and of tests without an Automation key (informational only), and says whether the project has no
+// Rules yet (`no_rules`). When `--html` is set, pre-scrubs via `loadKnownSecrets` + `scrubText` and
 // writes a zero-JS strict-CSP ADR-0032 `"next"` snapshot (`key: null`) under `$TMPDIR/qa-skills/`.
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { join } from "node:path";
 import { scrubText } from "../credentials.mjs";
+import { parseYaml } from "../dialect.mjs";
 import { resolveCommit, runGit } from "../git.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
+import { normalizeText } from "../markdown.mjs";
 import { usageError } from "./args.mjs";
 import { computeFeatureRuleDigests, isLegacySameRepoAudit, parseDigestEntries } from "./audit-digest.mjs";
 import { parseAudit } from "./audit-parse.mjs";
@@ -17,6 +20,7 @@ import { derivePendingSettlements, isAuditPath } from "./audit-schema.mjs";
 import { parseBug } from "./bug-parse.mjs";
 import { isBugPath } from "./bug-schema.mjs";
 import { createConventionsScrubber, readConventionsTopics } from "./conventions.mjs";
+import { testedBuild } from "./execution-instance.mjs";
 import { parseExecution } from "./execution-parse.mjs";
 import { isExecutionPath } from "./execution-schema.mjs";
 import { byCodeUnit, lookup } from "./graph.mjs";
@@ -24,10 +28,13 @@ import { loadWorkingGraph } from "./graph-index.mjs";
 import { lintGraph } from "./graph-lint.mjs";
 import { writeHtmlSnapshot } from "./html-snapshot.mjs";
 import { isValidFeatureSlug } from "./id-rules.mjs";
+import { mocksInWords } from "./mocked-routes.mjs";
 import { parsePlan } from "./plan-parse.mjs";
 import { isOpenPlanPath } from "./plan-schema.mjs";
 import { featureStatusRefusal, safeReaddirEntries } from "./publish.mjs";
+import { resultLines } from "./row-results.mjs";
 import { makeScrubber, readProvenanceMeta } from "./show.mjs";
+import { SYNC_DEFAULT_DEPS, countUnkeyedTests } from "./sync.mjs";
 import { renderNextHtml } from "./view-html.mjs";
 
 /** @import { ConventionsTopic } from "../conventions-parse.mjs" */
@@ -100,6 +107,7 @@ export const NEXT_REFUSAL_CODES = Object.freeze([
  *   scrub: NextScrubDeps,
  *   snapshot: NextSnapshotFn,
  *   loadWorkingGraph: typeof loadWorkingGraph,
+ *   countUnkeyedTests: (qaRoot: string) => number | null,
  * }} NextDeps
  */
 
@@ -125,6 +133,7 @@ export const NEXT_DEFAULT_DEPS = {
   },
   snapshot: writeHtmlSnapshot,
   loadWorkingGraph,
+  countUnkeyedTests: (qaRoot) => countUnkeyedTests(SYNC_DEFAULT_DEPS, qaRoot),
 };
 
 /**
@@ -170,6 +179,7 @@ function scrubOpenAudit(scrub, audit) {
  */
 function scrubNextModel(scrub, model) {
   return {
+    no_rules: model.no_rules === true,
     uncovered_rules: (model.uncovered_rules ?? []).map((r) =>
       typeof r === "string"
         ? scrub(r)
@@ -207,6 +217,8 @@ function scrubNextModel(scrub, model) {
       ...(e.skipped !== undefined && { skipped: e.skipped }),
       ...(e.flaky !== undefined && { flaky: e.flaky }),
       ...(e.total !== undefined && { total: e.total }),
+      ...(e.results !== undefined && { results: e.results.map(scrub) }),
+      ...(e.tested_build !== undefined && { tested_build: scrub(e.tested_build) }),
       ...(e.path !== undefined && { path: scrub(e.path) }),
     })),
     unpublished_bugs: (model.unpublished_bugs ?? []).map((b) => ({
@@ -218,6 +230,8 @@ function scrubNextModel(scrub, model) {
       ...(b.path !== undefined && { path: scrub(b.path) }),
     })),
     unautomated_cases: model.unautomated_cases ?? 0,
+    never_automated_cases: model.never_automated_cases ?? 0,
+    unkeyed_tests: model.unkeyed_tests ?? null,
     ...(model.by_priority !== undefined && { by_priority: { ...model.by_priority } }),
     unclassified_cases: model.unclassified_cases ?? 0,
   };
@@ -235,6 +249,70 @@ function readFileSafe(deps, absPath) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Extracts raw YAML frontmatter text from a Markdown string (without BOM / CRLF), or returns
+ * `null` when the document does not start with a closed `---` frontmatter block.
+ * @param {string} rawText
+ * @returns {{ text: string | null, atLastLine: boolean }}
+ */
+function extractFrontmatterText(rawText) {
+  const lines = normalizeText(rawText).split("\n");
+  if (lines[0] !== "---") return { text: null, atLastLine: false };
+  const end = lines.indexOf("---", 1);
+  if (end === -1) return { text: null, atLastLine: false };
+  return { text: lines.slice(1, end).join("\n"), atLastLine: end === lines.length - 1 };
+}
+
+/**
+ * Reads only the YAML frontmatter header of `absPath` using a bounded `maxBytes` head read when
+ * running against the real filesystem, falling back to a full read if the closing `---` lies
+ * beyond `maxBytes` (or when `deps.fs.readFile` is injected).
+ * @param {NextDeps} deps
+ * @param {string} absPath
+ * @param {number} [maxBytes]
+ * @returns {string | null}
+ */
+function readFrontmatterHead(deps, absPath, maxBytes = 1024) {
+  if (deps.fs.readFile !== readFileSync) {
+    const fullText = readFileSafe(deps, absPath);
+    return fullText === null ? null : extractFrontmatterText(fullText).text;
+  }
+  /** @type {string | null} */
+  let headText = null;
+  let truncated = false;
+  /** @type {number | undefined} */
+  let fd;
+  try {
+    fd = openSync(absPath, "r");
+    const buf = Buffer.alloc(maxBytes);
+    let total = 0;
+    while (total < maxBytes) {
+      const n = readSync(fd, buf, total, maxBytes - total, total);
+      if (n <= 0) break;
+      total += n;
+    }
+    headText = buf.subarray(0, total).toString("utf8");
+    truncated = total === maxBytes;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== undefined) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors on a descriptor that is already unwinding.
+      }
+    }
+  }
+  const head = extractFrontmatterText(headText);
+  if (head.text !== null && !(truncated && head.atLastLine)) {
+    return head.text;
+  }
+  if (!truncated) return null;
+  const fullText = readFileSafe(deps, absPath);
+  return fullText === null ? null : extractFrontmatterText(fullText).text;
 }
 
 /**
@@ -337,21 +415,41 @@ function collectOpenPlans(deps, qaRoot) {
 }
 
 /**
- * Collects latest execution records from `.qa/executions/`, newest first.
+ * Collects latest execution records from `.qa/executions/`, newest first. `results` holds the
+ * lines a count can't say, such as the rows that failed and the responses that were mocked, and `tested_build` what a run on another
+ * Target instance tested.
  * @param {NextDeps} deps
  * @param {string} qaRoot
+ * @param {import("./graph.mjs").Graph} graph
+ * @param {number} version
  * @returns {NextViewExecution[]}
  */
-function collectLatestExecutions(deps, qaRoot) {
+function collectLatestExecutions(deps, qaRoot, graph, version) {
   const execDir = join(qaRoot, "executions");
   const entries = safeReaddirEntries(deps.fs, execDir)
     .filter((e) => e.isFile() && isExecutionPath(`executions/${e.name}`))
     .sort((a, b) => byCodeUnit(a.name, b.name));
 
+  /** @type {Array<{ name: string, _ts: number }>} */
+  const candidates = [];
+  for (const entry of entries) {
+    const absPath = join(execDir, entry.name);
+    const head = readFrontmatterHead(deps, absPath);
+    let ts = 0;
+    if (head !== null) {
+      const fm = parseYaml(head, 2).data;
+      const parsedTs = Date.parse(String(fm.finished_at ?? ""));
+      if (Number.isFinite(parsedTs)) ts = parsedTs;
+    }
+    candidates.push({ name: entry.name, _ts: ts });
+  }
+  candidates.sort((a, b) => b._ts - a._ts || byCodeUnit(a.name, b.name));
+
   /** @type {Array<NextViewExecution & { _ts: number }>} */
   const out = [];
-  for (const entry of entries) {
-    const rawText = readFileSafe(deps, join(execDir, entry.name));
+  for (const candidate of candidates) {
+    if (out.length >= LATEST_EXECUTIONS_LIMIT) break;
+    const rawText = readFileSafe(deps, join(execDir, candidate.name));
     if (rawText === null) continue;
     const parsed = parseExecution(rawText);
     if (!parsed.ok) continue;
@@ -368,6 +466,7 @@ function collectLatestExecutions(deps, qaRoot) {
       else if (a.status === "blocked") blocked++;
       else if (a.status === "skipped") skipped++;
       else if (a.status === "flaky") flaky++;
+      else if (a.status === "incomplete") incomplete++;
     }
     for (const c of parsed.doc.cases) {
       if (c.status === "passed") passed++;
@@ -377,6 +476,12 @@ function collectLatestExecutions(deps, qaRoot) {
       else if (c.status === "skipped") skipped++;
     }
     const total = parsed.doc.automations.length + parsed.doc.cases.length;
+    const mocks = parsed.doc.cases.flatMap(({ id, routes }) => {
+      const text = mocksInWords(routes);
+      return text ? [`${id}: ${text}`] : [];
+    });
+    const results = [...resultLines(graph, version, parsed.doc), ...mocks];
+    const tested = testedBuild(parsed.doc.instance, parsed.doc.task_id);
 
     const ts = Date.parse(parsed.doc.finished_at);
     out.push({
@@ -392,7 +497,9 @@ function collectLatestExecutions(deps, qaRoot) {
       skipped,
       flaky,
       total,
-      path: `executions/${entry.name}`,
+      ...(results.length > 0 && { results }),
+      ...(tested !== null && { tested_build: tested }),
+      path: `executions/${candidate.name}`,
       _ts: Number.isFinite(ts) ? ts : 0,
     });
   }
@@ -418,7 +525,14 @@ function collectUnpublishedBugs(deps, qaRoot, graph, featureScope) {
   /** @type {NextViewBug[]} */
   const out = [];
   for (const entry of entries) {
-    const rawText = readFileSafe(deps, join(bugsDir, entry.name));
+    const absPath = join(bugsDir, entry.name);
+    const head = readFrontmatterHead(deps, absPath);
+    if (head !== null) {
+      const fm = parseYaml(head, 2);
+      if (fm.errors.length === 0 && fm.data.status === "published") continue;
+    }
+
+    const rawText = readFileSafe(deps, absPath);
     if (rawText === null) continue;
     const parsed = parseBug(rawText);
     if (!parsed.ok || parsed.doc.status === "published") continue;
@@ -477,6 +591,8 @@ function runSummary(deps, args, ctx) {
     if (statusRefusal) return refuse("summary", statusRefusal);
   }
 
+  // The whole project, even with a Feature scope.
+  const noRules = !working.graph.nodes.some((n) => n.kind === "rule");
   const diagnostics = lintGraph(working.graph, working.project);
   const uncoveredIds = [...new Set(
     diagnostics.filter((d) => d.code === "rule_uncovered").flatMap((d) => d.ids),
@@ -505,14 +621,17 @@ function runSummary(deps, args, ctx) {
     ? ["legacy_same_repo_audit_detected"]
     : [];
   const openPlans = collectOpenPlans(deps, ctx.root);
-  const latestExecutions = collectLatestExecutions(deps, ctx.root);
+  const latestExecutions = collectLatestExecutions(deps, ctx.root, working.graph, ctx.project.version);
   const unpublishedBugs = collectUnpublishedBugs(deps, ctx.root, working.graph, feature);
   const scopedCases = working.graph.nodes
     .filter(
       /** @returns {n is CaseNode} */
       (n) => n.kind === "case" && (feature === null || n.feature === feature),
     );
-  const unautomatedCases = scopedCases.filter((n) => n.automates.length === 0).length;
+  const neverAutomatedCases = scopedCases.filter((n) => n.automation === "never").length;
+  const unautomatedCases = scopedCases.filter((n) => n.automates.length === 0 && n.automation !== "never").length;
+  // Test code names no Feature, so this counts the whole repository even with a Feature scope.
+  const unkeyedTests = deps.countUnkeyedTests(ctx.root);
   const byPriority = { P0: 0, P1: 0, P2: 0, P3: 0, unclassified: 0 };
   for (const c of scopedCases) {
     if (c.priority === null) byPriority.unclassified++;
@@ -527,6 +646,7 @@ function runSummary(deps, args, ctx) {
     const { headSha, qaDirty } = readProvenanceMeta(deps, ctx.root);
     /** @type {NextViewModel} */
     const rawModel = {
+      no_rules: noRules,
       uncovered_rules: uncoveredRules,
       open_audits: openAudits,
       pending_code_audits: pendingCodeAudits,
@@ -536,6 +656,8 @@ function runSummary(deps, args, ctx) {
       latest_executions: latestExecutions,
       unpublished_bugs: unpublishedBugs,
       unautomated_cases: unautomatedCases,
+      never_automated_cases: neverAutomatedCases,
+      unkeyed_tests: unkeyedTests,
       by_priority: byPriority,
       unclassified_cases: unclassifiedCases,
     };
@@ -577,6 +699,7 @@ function runSummary(deps, args, ctx) {
       mode: "next",
       action: "summary",
       ok: true,
+      no_rules: noRules,
       uncovered_rules: uncoveredRules,
       open_audits: openAudits,
       pending_code_audits: pendingCodeAudits,
@@ -585,6 +708,8 @@ function runSummary(deps, args, ctx) {
       latest_executions: latestExecutions,
       unpublished_bugs: unpublishedBugs,
       unautomated_cases: unautomatedCases,
+      never_automated_cases: neverAutomatedCases,
+      unkeyed_tests: unkeyedTests,
       by_priority: byPriority,
       unclassified_cases: unclassifiedCases,
       notices,

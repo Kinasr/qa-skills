@@ -164,7 +164,6 @@ const PRIMARY_STATE_FILES = [
   "execute.json",
   "plan.json",
   "dispatch.spec.json",
-  "dispatch.json",
   "codegen.json",
   "follow-ups.json",
   "run.json",

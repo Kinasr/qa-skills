@@ -103,6 +103,7 @@ import { isKotlinJUnit5Stack } from "./descriptors.mjs";
  *   names: string[],
  *   home: string | null,
  *   prefix: { name: string, home: string | null },
+ *   keyOnly?: boolean,
  * }} KotlinWriteCarrier
 
 /**
@@ -309,7 +310,7 @@ const KOTLIN = {
   keys,
   isTest: (fn) => fn.carriers.some((a) => JUNIT_TESTS.has(last(a.name)) || a.name.split(".")[0] === "Test"),
   parameterised: (fn) => fn.carriers.some((a) => PARAMETERISED(a.name)),
-  disabled: (node) => node.carriers.some((a) => last(a.name) === "Disabled"),
+  disabled: (node) => node.carriers.some((a) => DISABLING.has(last(a.name))),
   sep: ".",
   // Only a class's tracker key scopes a test: one outside any class, or in classes no Scenario key
   // covers, is out of scope by design.
@@ -355,6 +356,10 @@ const KOTLIN = {
 // named `Test`) marks a test too.
 /** @type {Set<string>} */
 const JUNIT_TESTS = new Set(["Test", "ParameterizedTest", "RepeatedTest", "TestFactory", "TestTemplate"]);
+// `kotlin.test.Ignore` is another name of JUnit 5's `Disabled`. An annotation with a condition, such
+// as `@DisabledOnOs`, disables only sometimes, so it is not here.
+/** @type {Set<string>} */
+const DISABLING = new Set(["Disabled", "Ignore"]);
 /**
  * @param {string} name
  * @returns {boolean}
@@ -567,14 +572,15 @@ function codegenShape(text) {
 // copied key swapped for a fresh one on its own annotation line, a Key prefix above its class, and
 // the imports the annotations need. `home` is the package a carrier is declared in (null while
 // nothing declares it, so nothing is imported). Every write is a UTF-16 code-unit splice, verified by
-// re-parsing the result.
+// re-parsing the result. With `keyOnly`, a new key's line is the only change: where its annotation
+// needs an import the file lacks, the annotation is written with its package instead.
 /**
  * @param {string} text
  * @param {KotlinRenderOps} ops
  * @param {KotlinWriteCarrier} carrier
  * @returns {KotlinRenderResult}
  */
-function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: prefixCarrier }) {
+function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: prefixCarrier, keyOnly = false }) {
   /** @type {KotlinWriteError[]} */
   const errors = [];
   // `stale`: the file no longer holds, where the card saw it, the test or class a write is for.
@@ -585,10 +591,13 @@ function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: 
    */
   const fail = (kind, message) => errors.push({ kind, message });
   const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  // A file that has any CRLF is written with CRLF throughout.
-  if (eol === "\r\n") text = text.replace(/\r?\n/g, "\r\n");
+  // A file that has any CRLF is written with CRLF throughout, unless only the keys may change.
+  if (eol === "\r\n" && !keyOnly) text = text.replace(/\r?\n/g, "\r\n");
   const lines = linesOf(text);
   const parsed = parseKotlin(text);
+  const bare = !keyOnly || home === null || resolvesBare(text, name, home);
+  const written = bare ? name : `${home}.${name}`;
+  const unusable = !bare && home === "";
   /**
    * @param {KotlinFnRef} fn
    * @param {"function" | "class"} [kind]
@@ -627,7 +636,7 @@ function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: 
   }
   const edits = [...rekeyed].map(([n, after]) => ({ at: lines[n - 1].start, del: lines[n - 1].text.length, ins: after }));
   const inserts = [
-    ...annotate.map(({ fn, handle }) => ({ kind: /** @type {const} */ ("annotate"), line: fn.line, found: at(fn), missing: `no function \`${fn.name}\` at line ${fn.line}`, text: `@${name}("${handle.key}")` })),
+    ...annotate.map(({ fn, handle }) => ({ kind: /** @type {const} */ ("annotate"), line: fn.line, found: at(fn), missing: `no function \`${fn.name}\` at line ${fn.line}`, text: `@${written}("${handle.key}")` })),
     ...prefix.map(({ cls, prefix: p }) => ({ kind: /** @type {const} */ ("prefix"), line: cls.line, found: hasClass(cls), missing: `no class \`${cls.path}\` at line ${cls.line}`, text: `@${prefixCarrier.name}("${p}")` })),
   ];
   // Bottom-up, as the errors are reported; on one line, the last insert lands on top.
@@ -640,14 +649,21 @@ function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: 
       fail("stale", ins.missing);
       continue;
     }
+    if (ins.kind === "annotate" && unusable) {
+      fail("carrier", `\`@${name}\` is declared in no package, so a file in one cannot use it: give its declaration a package first`);
+      continue;
+    }
     if (ins.kind === "annotate") landedAnnotate++;
     else landedPrefix++;
     const line = lines[ins.line - 1];
-    above.push({ at: line.start, del: 0, ins: `${/** @type {RegExpMatchArray} */ (line.text.match(/^\s*/))[0]}${ins.text}${eol}` });
+    const ending = keyOnly ? /^\r?\n/.exec(text.slice(line.start + line.text.length))?.[0] ?? eol : eol;
+    // A byte order mark stays first in the file.
+    const mark = line.text.startsWith("\uFEFF") ? 1 : 0;
+    above.push({ at: line.start + mark, del: 0, ins: `${/** @type {RegExpMatchArray} */ (line.text.slice(mark).match(/^\s*/))[0]}${ins.text}${ending}` });
   }
   // A new line above a rewritten one lands first: they share the line's offset.
   let out = splice(text, [...above.reverse(), ...edits]);
-  if (home && landedAnnotate > 0) out = addImport(out, `${home}.${name}`, home, eol);
+  if (home && landedAnnotate > 0 && !keyOnly) out = addImport(out, `${home}.${name}`, home, eol);
   if (landedPrefix > 0 && prefixCarrier.home) out = addImport(out, `${prefixCarrier.home}.${prefixCarrier.name}`, prefixCarrier.home, eol);
 
   // A key that did not land on a test or class the file no longer holds is stale like its write.
@@ -657,7 +673,7 @@ function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: 
   const carries = (fn, key, under, kind = "function") => (/** @type {KotlinReparsed[]} */ (kind === "class" ? reparsed.classes : reparsed.functions)).some((f) =>
     (kind === "class" ? f.path === fn.path : f.name === fn.name && f.classPath === (fn.class ?? ""))
     && f.annotations.some((a) => under.some((n) => a.name === n || a.name.endsWith(`.${n}`)) && holds(a, key)));
-  for (const { fn, handle } of annotate) if (!carries(fn, handle.key, [name])) fail(at(fn) ? "unlanded" : "stale", `\`${handle.key}\` did not land on \`${fn.name}\``);
+  for (const { fn, handle } of unusable ? [] : annotate) if (!carries(fn, handle.key, [name])) fail(at(fn) ? "unlanded" : "stale", `\`${handle.key}\` did not land on \`${fn.name}\``);
   for (const op of rekey) if (!carries(op.fn, op.handle.key, op.names ?? names, op.kind)) fail(gone.has(op) ? "stale" : "unlanded", `\`${op.handle.key}\` did not land on \`${op.fn.name}\``);
   for (const { cls, prefix: p } of prefix) {
     const landed = reparsed.classes.some((c) => c.path === cls.path && c.annotations.some((a) => last(a.name) === prefixCarrier.name && a.strings.includes(p)));
@@ -672,6 +688,20 @@ function render(text, { annotate, rekey, prefix }, { name, names, home, prefix: 
  * @returns {string}
  */
 const escapeRegex = (/** @type {string} */ s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Whether the bare `name` in this file means the annotation of package `home`.
+/**
+ * @param {string} text
+ * @param {string} name
+ * @param {string} home
+ * @returns {boolean}
+ */
+function resolvesBare(text, name, home) {
+  const header = parseKotlinHeader(text);
+  const named = header.imports.filter((x) => (x.alias ?? last(x.fqn)) === name);
+  if (named.length) return named.every((x) => x.fqn === `${home}.${name}`);
+  return (header.package?.name ?? "") === home || header.imports.some((x) => x.fqn === `${home}.*`);
+}
 
 // The keys one string argument holds: several may be listed, separated by commas.
 /**

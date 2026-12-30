@@ -38,6 +38,11 @@ import { PATTERN, prefixFits } from "./keys.mjs";
  */
 
 /**
+ * How a test that runs can still hide a failure: its own counts as a pass, or no other test runs.
+ * @typedef {"expects_failure" | "focused"} Hiding
+ */
+
+/**
  * A test function in the code index.
  * @typedef {{
  *   file: string,
@@ -50,6 +55,7 @@ import { PATTERN, prefixFits } from "./keys.mjs";
  *   trackerKeys: CodeKey[],
  *   parameterised: boolean,
  *   disabled: boolean,
+ *   hides: readonly Hiding[],
  *   end?: number,
  * }} IndexedFunction
  */
@@ -101,12 +107,13 @@ import { PATTERN, prefixFits } from "./keys.mjs";
  *   isTest: (fn: unknown) => boolean,
  *   parameterised: (fn: unknown) => boolean,
  *   disabled: (node: unknown) => boolean,
+ *   hides?: (fn: unknown) => readonly Hiding[],
  * }} CodeIndexAdapter
  */
 
 // The code index over every existing module path (a missing one is `scan-integrity`'s error):
 //   files      number of source files read
-//   functions  [{file, line, name, class, package, classes, automationKeys, trackerKeys, parameterised, disabled, end}]
+//   functions  [{file, line, name, class, package, classes, automationKeys, trackerKeys, parameterised, disabled, hides, end}]
 //   classes    [{file, line, name, path, trackerKeys, keyPrefixes, disabled}]
 // `file` is relative to the repository. `package` is the file's package declaration (empty when it
 // has none), so a JVM runner can select `<pkg>.<Class>.<method>`. `automationKeys` and
@@ -213,6 +220,7 @@ export function indexSource(text, file, annotationMap, adapter, patterns) {
       trackerKeys,
       parameterised: (/** @type {CodeIndexAdapter} */ (adapter)).parameterised(f),
       disabled: (/** @type {CodeIndexAdapter} */ (adapter)).disabled(f) || enclosing.some((c) => c.disabled),
+      hides: (/** @type {CodeIndexAdapter} */ (adapter)).hides?.(f) ?? [],
       ...(typeof f.end === "number" && { end: f.end }),
     });
   }

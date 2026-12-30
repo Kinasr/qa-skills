@@ -5,7 +5,7 @@
 import { realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { aliasSourcePaths } from "../credentials.mjs";
-import { defaultBranch, inspectRepository, repositoryOf, resolveCommit, runGit, scrubGitStderr } from "../git.mjs";
+import { defaultBranch, inspectRepository, repositoryOf, resolveCommit, runGit, scrubGitStderr, uncommittedUnder } from "../git.mjs";
 import { byCodeUnit } from "./graph.mjs";
 import {
   RESERVED_SOURCE_REPO_SLUGS,
@@ -16,6 +16,7 @@ import {
 export { SOURCE_REPO_REFUSAL_CODES };
 
 /** @import { SourcePathAlias } from "../credentials.mjs" */
+/** @import { TestedCheckout } from "./execution-instance.mjs" */
 /** @import { LocalOverlayState } from "./local-overlay.mjs" */
 /** @import { InvalidSourceRepo, Project, SourceRepoDecl } from "./schema-guard.mjs" */
 
@@ -401,6 +402,37 @@ export function resolveLocalCheckout(dirPath, slug = null) {
   }
 
   return { ok: true, path: dirPath, realPath, top, headSha };
+}
+
+/**
+ * Reads what the checkouts named with `--source <slug>=<path>` have on disk: the branch (none when
+ * detached), the commit, and whether anything outside `.qa/` is uncommitted. No local path is returned.
+ * @param {readonly string[]} rawSources
+ * @param {Project} project
+ * @param {string} cwd
+ * @returns {{ ok: true, checkouts: TestedCheckout[] } | { ok: false, refusal: SourceRepoRefusal }}
+ */
+export function readTestedCheckouts(rawSources, project, cwd) {
+  const parsed = parseSourceOverrides(rawSources, project, cwd);
+  if (!parsed.ok) return parsed;
+  /** @type {TestedCheckout[]} */
+  const checkouts = [];
+  for (const { slug, resolvedPath } of parsed.overrides) {
+    const checkout = resolveLocalCheckout(resolvedPath, slug);
+    if (!checkout.ok) return { ok: false, refusal: { code: checkout.code, slug, hint: checkout.reason } };
+    const changes = uncommittedUnder(checkout.top);
+    if ("error" in changes) {
+      return { ok: false, refusal: { code: "source_repo_unavailable", slug, hint: `Cannot read the uncommitted changes of \`<source:${slug}>\`.` } };
+    }
+    const head = runGit(checkout.top, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
+    checkouts.push({
+      slug,
+      commit: checkout.headSha.toLowerCase(),
+      branch: head.status === 0 && head.stdout.trim() !== "" ? head.stdout.trim() : null,
+      uncommitted: changes.paths.some((path) => !/(?:^|\/)\.qa\//.test(path)),
+    });
+  }
+  return { ok: true, checkouts };
 }
 
 /**

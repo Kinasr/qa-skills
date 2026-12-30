@@ -2,11 +2,11 @@
 // Plan-agnostic Tester execution core (`do` and `request`) extracted from `lib/tester.mjs` so
 // both v1 `tester.mjs` and v2 `v2/tester.mjs` share the same origin-pinned, secret-scrubbed
 // browser and HTTP execution engine without importing `lib/access.mjs`, `UsageError`, or
-// `execute-state.mjs`.
+// `v2/run-journal.mjs`.
 /**
  * @import { ShownAccessNote } from "./access-read.mjs"
  * @import { KnownSecretInput } from "./credentials.mjs"
- * @import { ExecutionEvidence, ExecutionGuard, ExecutionGuardStop, ExecutionLogEntry, ExecutionRoute, ExecutionSession } from "./execution-guard.mjs"
+ * @import { ExecutionEvidence, ExecutionGuard, ExecutionGuardStop, ExecutionLogEntry, ExecutionRoute, ExecutionSession, OpenBrowserSessionFailure, PlaywrightResult } from "./execution-guard.mjs"
  * @import { HeaderResolution, ResolvedHeaderCredential } from "./header-credential.mjs"
  * @import { PlatformContext } from "./platform.mjs"
  * @import { RequestTransportResult } from "./request-transport.mjs"
@@ -17,11 +17,11 @@ import { randomBytes } from "node:crypto";
 import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { accessFor, accessNoteNamed } from "./access-read.mjs";
-import { headerCredential, isRepoRelativePath } from "./access-note.mjs";
-import { scrubJsonValue, scrubPageText, scrubText, stripUrlQueries } from "./credentials.mjs";
+import { headerCredential, isRepoRelativePath, needsBrowserLogin } from "./access-note.mjs";
+import { MIN_TYPED_LENGTH, maskTypedWords, scrubJsonValue, scrubPageText, scrubText, shownLength, stripUrlQueries } from "./credentials.mjs";
 import { isMap } from "./dialect.mjs";
 import { cacheAfterCommand, elementEvidence, snapshotNodes } from "./element-evidence.mjs";
-import { admitGuardAction, elementExcerpt, executionDir, inspectAfterCommand, keptOutput, observe, openBrowserSession, pageGone, playwright, PROBE_TIMEOUT_MS, sweepStaleRequestFiles, unreadablePage, withExecutionLock, withTrimmedSecrets, writeGuard } from "./execution-guard.mjs";
+import { STOP_TEXTS, admitGuardAction, closeBrowserSession, elementExcerpt, errorReason, executionDir, inspectAfterCommand, keptOutput, landSession, maskTyped, observe, openBlankSession, pageGone, playwright, PROBE_TIMEOUT_MS, sectionsOf, sweepStaleRequestFiles, unreadablePage, withExecutionLock, withTrimmedSecrets, writeGuard } from "./execution-guard.mjs";
 import { headerRefusalFacts, loadKnownSecrets, readExpiredHeaderCredential, readHeaderCredential } from "./header-credential.mjs";
 import { isContained } from "./paths.mjs";
 import { platformRefusalFacts } from "./platform.mjs";
@@ -29,7 +29,7 @@ import { refusalsWithoutLines } from "./refusal.mjs";
 import { requestTransport } from "./request-transport.mjs";
 import { ELEMENT_COMMANDS, REF_LESS_COMMANDS, parseTesterCommand, routePattern } from "./tester-command.mjs";
 import { CREDENTIAL_VARIANTS, METHODS, errorLine, inlineBody, parseTesterRequest, responseOf } from "./tester-request.mjs";
-import { isPasswordField, readPassword } from "./typed-secret.mjs";
+import { isPasswordField, markTyped, noteCoversOrigin, readPassword, typedEntry, typedSecrets, unreadableTypedPassword } from "./typed-secret.mjs";
 
 /**
  * Serialised response stored in `executions/<id>/responses/<n>.json`.
@@ -75,7 +75,7 @@ const MAX_ARGS = 8;
 const MAX_ARG = 200;
 const EXPECT_POLL_PAUSE_MS = 200;
 /**
- * How long `tester do` polls for an `--expect=<text>` message after an action.
+ * How long `tester do` looks for the text of `--expect=<text>` after an action, and of `wait <text>`.
  * @type {number}
  */
 export const EXPECT_WAIT_MS = 5000;
@@ -118,8 +118,10 @@ function expectWaitBound(env, platformContext) {
 }
 
 /**
- * Poll `playwright-cli find -- <expected>` synchronously until a match is reported or the bound passes.
- * `undefined` when no poll got an answer, so a dead session never reads as "not seen".
+ * Poll `playwright-cli find -- <expected>` synchronously until a match is reported, a dialog blocks the
+ * page or the bound passes. `seen` is `undefined` when a dialog cut the search short or no poll got an
+ * answer, so neither reads as "not seen"; `last` is what the last poll printed. The caller holds the Execution's lock
+ * meanwhile. That is safe: another session's command waits far longer for the lock than this lasts.
  * @param {string} execDir
  * @param {string} sessionName
  * @param {string} expected
@@ -127,9 +129,9 @@ function expectWaitBound(env, platformContext) {
  * @param {PlatformContext | undefined} platformContext
  * @param {readonly KnownSecretInput[]} knownSecrets
  * @param {readonly string[]} headerNames
- * @returns {boolean | undefined}
+ * @returns {{ seen: boolean | undefined, last: PlaywrightResult }}
  */
-function waitForExpect(execDir, sessionName, expected, env, platformContext, knownSecrets, headerNames) {
+function lookFor(execDir, sessionName, expected, env, platformContext, knownSecrets, headerNames) {
   const boundMs = expectWaitBound(env, platformContext);
   const pauseMs = Math.min(EXPECT_POLL_PAUSE_MS, boundMs);
   const deadline = Date.now() + boundMs;
@@ -137,12 +139,13 @@ function waitForExpect(execDir, sessionName, expected, env, platformContext, kno
   let answered = false;
   for (;;) {
     const asked = playwright(execDir, sessionName, ["find", "--", expected], env, PROBE_TIMEOUT_MS, platformContext, knownSecrets, headerNames);
-    if (asked.missing || asked.refused) return undefined;
+    if (asked.missing || asked.refused) return { seen: undefined, last: asked };
     const text = asked.error ? "" : asked.text.replace(/\r\n/g, "\n");
-    if (text.includes("### Result\nFound ")) return true;
+    if (text.includes("### Result\nFound ")) return { seen: true, last: asked };
     if (text.includes("### Result\nNo matches found")) answered = true;
     const remaining = deadline - Date.now();
-    if (remaining <= 0) return answered ? false : undefined;
+    if (sectionsOf(asked.text).some((s) => s.name === "Modal state")) return { seen: undefined, last: asked };
+    if (remaining <= 0) return { seen: answered ? false : undefined, last: asked };
     Atomics.wait(lock, 0, 0, Math.min(pauseMs, remaining));
   }
 }
@@ -197,14 +200,6 @@ const trailer = (guard) => ({ used: guard.used, cap: guard.cap, ...(guard.stoppe
 const stop = (guard, code, data) => {
   const { exit, json } = refuse(code, data, 1);
   return { exit, json: { ...json, ...trailer(guard) } };
-};
-
-/** @type {Record<ExecutionGuardStop, string>} */
-const WHY = {
-  "action-cap": "The action budget is spent",
-  "off-target": "The browser left the target origin",
-  "no-access": "The app sent the browser to a sign-in page on another origin",
-  "connection-lost": "The browser or the app was lost",
 };
 
 /**
@@ -292,33 +287,45 @@ function admit(tool, usage, args, { dir }) {
 }
 
 /**
- * Load known secrets from `guard.root` (with `{ verifyIgnored: false }`), or empty lists when `guard.root` is omitted.
+ * Load known secrets from `guard.root` (with `{ verifyIgnored: false }`) and the passwords typed in this
+ * Execution, or empty lists when `guard.root` is omitted. `missing` is the Access note of a typed password
+ * that can't be read any more: the caller must then show and save no text.
  * @param {ExecutionGuard} guard
- * @returns {{ knownSecrets: KnownSecretInput[], headerNames: string[] }}
+ * @returns {{ knownSecrets: KnownSecretInput[], headerNames: string[], missing: string | null }}
  */
 export function guardSecrets(guard) {
-  if (!guard.root) return { knownSecrets: [], headerNames: [] };
+  if (!guard.root) return { knownSecrets: [], headerNames: [], missing: null };
   const loaded = loadKnownSecrets(guard.root, undefined, { verifyIgnored: false });
-  return { knownSecrets: withTrimmedSecrets(loaded.entries), headerNames: loaded.headerNames };
+  const typed = typedSecrets(guard);
+  return { knownSecrets: [...withTrimmedSecrets(loaded.entries), ...typed.entries], headerNames: loaded.headerNames, missing: typed.missing };
 }
 
+// What the wrapper itself writes at the top of an answer or a log entry. None of it comes from the page.
+const OWN_FIELDS = new Set(["action", "command", "cmd", "method", "auth", "role", "roles", "status", "code", "stopped", "session", "screenshot"]);
+
 /**
- * Verify that `note` still covers `guard.origin` via a `url:` match prefix so mid-run deletion
- * of `.qa/access.local.md` cannot fall back to a shared note for a different origin.
- * @param {import("./access-read.mjs").ShownAccessNote} note
- * @param {string} origin
- * @returns {boolean}
+ * Scrub an answer or a log entry the wrapper builds. A short typed password can be an ordinary word, such
+ * as `admin` or `error`, so it is masked in values only, and never in the wrapper's own fields.
+ * @template T
+ * @param {T} value
+ * @param {readonly KnownSecretInput[]} knownSecrets
+ * @param {readonly string[]} headerNames
+ * @returns {T}
  */
-function noteCoversOrigin(note, origin) {
-  if (!Array.isArray(note.match)) return false;
-  return note.match.some((m) => {
-    if (typeof m !== "string" || !m.startsWith("url:")) return false;
-    try {
-      return new URL(m.slice(4)).origin === origin;
-    } catch {
-      return false;
-    }
-  });
+function scrubAnswer(value, knownSecrets, headerNames) {
+  const typed = knownSecrets.filter((entry) => typeof entry !== "string" && entry.typed);
+  if (typed.length === 0) return /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
+  /** @param {unknown} v @returns {unknown} */
+  const mask = (v) => {
+    if (typeof v === "string") return maskTypedWords(v, typed).text;
+    if (Array.isArray(v)) return v.map(mask);
+    return isMap(v) ? Object.fromEntries(Object.entries(v).map(([key, x]) => [key, mask(x)])) : v;
+  };
+  const known = knownSecrets.map((entry) => (typeof entry === "string" ? entry : { ...entry, typed: undefined }));
+  const scrubbed = scrubJsonValue(value, known, headerNames);
+  return /** @type {T} */ (isMap(scrubbed)
+    ? Object.fromEntries(Object.entries(scrubbed).map(([key, x]) => [key, OWN_FIELDS.has(key) ? x : mask(x)]))
+    : mask(scrubbed));
 }
 
 /**
@@ -346,6 +353,102 @@ function resolveSessionAccess(guard, session) {
 }
 
 /**
+ * Bring a browser session to where `command` can run. Its browser opens once, on a blank page, and
+ * stays blank while only `route` and `unroute` come, so mocks are in place before anything loads.
+ * The first other command loads the page and checks the saved login. The guard is saved between the
+ * two, so a command that is cut off leaves a browser the next one goes on with, its mocks included.
+ *
+ * `landed` is the URL when this call loaded the page. `done` is the answer when the session can't be
+ * used: a failure that stops the Execution closes the browser, and every later command says so.
+ * @param {{
+ *   execDir: string,
+ *   guard: ExecutionGuard,
+ *   session: ExecutionSession,
+ *   note: ShownAccessNote | null,
+ *   action: "do" | "request",
+ *   command: string,
+ *   href?: string,
+ *   entry: Pick<ExecutionLogEntry, "n" | "role" | "cmd" | "args">,
+ *   refused: (code: string, data?: Record<string, unknown>) => TesterCommandResult,
+ *   env: Record<string, string | undefined> | undefined,
+ *   platformContext: PlatformContext | undefined,
+ *   knownSecrets: readonly KnownSecretInput[],
+ *   headerNames: readonly string[],
+ * }} input
+ * @returns {{ landed?: string, done?: never } | { done: TesterCommandResult, landed?: never }}
+ */
+function readySession({ execDir, guard, session, note, action, command, href, entry, refused, env, platformContext, knownSecrets, headerNames }) {
+  if (session.setup && !session.blank) return {};
+  const shared = { cwd: execDir, session: session.name, env, platformContext, knownSecrets, headerNames };
+  const safe = /** @template T @param {T} value @returns {T} */ (value) => scrubAnswer(value, knownSecrets, headerNames);
+  /** @param {OpenBrowserSessionFailure} failure @returns {{ done: TesterCommandResult }} */
+  const failed = (failure) => {
+    if (failure.reason === "no_playwright_cli") return { done: refused("no_playwright_cli") };
+    if (failure.reason === "refused_playwright_cli") {
+      return { done: refused("refused_playwright_cli", { check: failure.refusal?.code, ...(failure.refusal && platformRefusalFacts(failure.refusal)) }) };
+    }
+    if (session.setup) closeBrowserSession(execDir, session.name, env, platformContext, knownSecrets, headerNames);
+    session.setup = false;
+    delete session.blank;
+    /** @type {ExecutionGuardStop} */
+    const stopped = failure.reason === "login_expired" ? "no-access" : failure.reason === "off_target_landing" ? "off-target" : "connection-lost";
+    guard.stopped = stopped;
+    const error = failure.error ?? (failure.reason === "login_expired" ? "Login state expired or redirected to sign-in." : failure.reason === "off_target_landing" ? "Browser landed outside allowed target origin." : STOP_TEXTS[stopped]);
+    guard.log.push(safe({ ...entry, status: "error", code: failure.reason }));
+    writeGuard(execDir, guard);
+    return {
+      done: {
+        exit: 0,
+        json: safe({
+          action,
+          ok: false,
+          code: failure.reason,
+          command,
+          error,
+          text: `### Error\nError: ${STOP_TEXTS[stopped]} (${stopped}); the Execution is stopped. End your report.`,
+          used: guard.used,
+          cap: guard.cap,
+          ...(failure.reason === "off_target_landing" && failure.seen?.origin !== undefined && { origin: failure.seen.origin }),
+          stopped,
+        }),
+      },
+    };
+  };
+
+  const loginStatePath = loginStateOf(guard, note);
+  if (!session.setup) {
+    const opened = openBlankSession({ ...shared, loginStatePath });
+    if (!opened.ok) return failed(opened);
+    session.setup = true;
+    session.blank = true;
+    writeGuard(execDir, guard);
+  }
+  if (command === "route" || command === "unroute") return {};
+
+  const url = href ?? (loginStatePath !== null ? guard.origin : (session.login_url ?? guard.origin));
+  const landed = landSession({ ...shared, url, origin: guard.origin, loginUrl: session.login_url ?? null, checkLogin: loginStatePath !== null, checkPasswordShown: loginStatePath !== null });
+  if (!landed.ok) return failed(landed);
+  delete session.blank;
+  writeGuard(execDir, guard);
+  return { landed: landed.url ?? url };
+}
+
+/**
+ * The saved login of a session's Access note, when it names one inside the repository.
+ * @param {ExecutionGuard} guard
+ * @param {ShownAccessNote | null} note
+ * @returns {string | null}
+ */
+function loginStateOf(guard, note) {
+  if (note?.via !== "cli:playwright-cli" || !isMap(note.identifiers) || !guard.root) return null;
+  const { login_state: state } = note.identifiers;
+  if (typeof state !== "string" || state.trim() === "" || !isRepoRelativePath(state)) return null;
+  const repoTop = dirname(resolve(guard.root));
+  const file = resolve(repoTop, state);
+  return isContained(repoTop, file) ? file : null;
+}
+
+/**
  * Execute one `tester do` browser action against `guard.json` under the per-Execution lock.
  * @param {readonly string[]} args
  * @param {TesterCoreContext} ctx
@@ -367,12 +470,13 @@ function doLocked(args, ctx) {
   const admitted = admit("do", "<command> [<arg>…]", args, ctx);
   if (admitted.done) return admitted.done;
   const { execDir, guard, session, role, words } = admitted;
-  const { knownSecrets, headerNames } = guardSecrets(guard);
+  const { knownSecrets, headerNames, missing } = guardSecrets(guard);
   const { note, header, expired } = resolveSessionAccess(guard, session);
-  const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
+  const safe = /** @template T @param {T} value @returns {T} */ (value) => scrubAnswer(value, knownSecrets, headerNames);
   if (header.refusal?.code === "header_note_missing") {
     return admitted.refused("header_note_missing", headerRefusalFacts(header.refusal), admitted.entry("do", []));
   }
+  if (missing !== null) return admitted.refused("password_unavailable", { access: missing, error: unreadableTypedPassword(missing) }, admitted.entry("do", []));
   if (words[0] === "fill-password" && session && (session.kind === "header-only" || session.acc === null)) {
     return admitted.refused("no_password_source", { ...(session.acc !== null && { access: session.acc }), role: session.role }, admitted.entry("fill-password", words.length > 1 ? [words[1], "<typed>"] : []));
   }
@@ -405,110 +509,22 @@ function doLocked(args, ctx) {
     : parsed.expect !== undefined
       ? safe(admitted.entry(command, traceWords.slice(0, -1)))
       : refusalEntry;
-  if (session && session.kind === "browser" && !session.setup) {
-    /** @type {string | null} */
-    let loginStatePath = null;
-    if (note?.via === "cli:playwright-cli" && isMap(note.identifiers) && typeof note.identifiers.login_state === "string" && note.identifiers.login_state.trim() !== "" && guard.root && isRepoRelativePath(note.identifiers.login_state)) {
-      const repoTop = dirname(resolve(guard.root));
-      const candidate = resolve(repoTop, note.identifiers.login_state);
-      if (isContained(repoTop, candidate)) {
-        loginStatePath = candidate;
-      }
+  const ready = readySession({ execDir, guard, session, note, action: "do", command: parsed.command, href: parsed.href, entry, refused, env, platformContext, knownSecrets, headerNames });
+  if (ready.done) return ready.done;
+  // The page a first `goto` loaded is the one it asked for.
+  if (parsed.command === "goto" && ready.landed !== undefined) {
+    const page_url = scrubPageText(ready.landed, knownSecrets, headerNames);
+    try {
+      cacheAfterCommand({ execDir, session: session.name, command: "goto", text: "", url: page_url, knownSecrets, headerNames });
+    } catch {
+      // The cache is best-effort.
     }
-    const initialUrl = parsed.command === "goto" && parsed.href
-      ? parsed.href
-      : loginStatePath !== null
-        ? guard.origin
-        : (session.login_url ?? guard.origin);
-    const opened = openBrowserSession({
-      cwd: execDir,
-      session: session.name,
-      url: initialUrl,
-      loginStatePath,
-      origin: guard.origin,
-      loginUrl: session.login_url ?? null,
-      checkLogin: loginStatePath !== null,
-      checkPasswordShown: loginStatePath !== null,
-      allowOffTarget: false,
-      readOnly: false,
-      env,
-      platformContext,
-      knownSecrets,
-      headerNames,
-    });
-    if (!opened.ok) {
-      if (opened.reason === "no_playwright_cli") return refused("no_playwright_cli");
-      if (opened.reason === "refused_playwright_cli") {
-        return refused("refused_playwright_cli", {
-          check: opened.refusal?.code,
-          ...(opened.refusal && platformRefusalFacts(opened.refusal)),
-        });
-      }
-      const mappedStop = /** @type {ExecutionGuardStop} */ (
-        opened.reason === "login_expired"
-          ? "no-access"
-          : opened.reason === "off_target_landing"
-            ? "off-target"
-            : "connection-lost"
-      );
-      guard.stopped = mappedStop;
-      const errDetail = opened.error ?? (opened.reason === "login_expired" ? "Login state expired or redirected to sign-in." : opened.reason === "off_target_landing" ? "Browser landed outside allowed target origin." : WHY[mappedStop]);
-      guard.log.push(safe({ ...entry, status: "error", code: opened.reason }));
-      writeGuard(execDir, /** @type {ExecutionGuard} */ (guard));
-      const text = `### Error\nError: ${WHY[mappedStop]} (${mappedStop}); the Execution is stopped. End your report.`;
-      return {
-        exit: 0,
-        json: safe({
-          action: "do",
-          ok: false,
-          code: opened.reason,
-          command: parsed.command,
-          error: errDetail,
-          text,
-          used: guard.used,
-          cap: guard.cap,
-          ...(opened.reason === "off_target_landing" && opened.seen?.origin !== undefined && { origin: opened.seen.origin }),
-          stopped: mappedStop,
-        }),
-      };
-    }
-    session.setup = true;
-    if (parsed.command === "goto") {
-      /** @type {{ text: string, seen: boolean } | undefined} */
-      let expectResult;
-      if (parsed.expect !== undefined) {
-        const seenExpect = waitForExpect(execDir, session.name, parsed.expect, env, platformContext, knownSecrets, headerNames);
-        if (seenExpect !== undefined) expectResult = { text: scrubPageText(safe(parsed.expect), knownSecrets, headerNames), seen: seenExpect };
-      }
-      const landedUrl = opened.url ?? initialUrl;
-      const page_url = scrubPageText(landedUrl, knownSecrets, headerNames);
-      try {
-        cacheAfterCommand({ execDir, session: session.name, command: "goto", text: "", url: page_url, knownSecrets, headerNames });
-      } catch {
-        // The cache is best-effort.
-      }
-      guard.log.push(safe({
-        ...entry,
-        status: "ok",
-        ...(expectResult && { expect: expectResult }),
-        page_url,
-      }));
-      writeGuard(execDir, /** @type {ExecutionGuard} */ (guard));
-      return {
-        exit: 0,
-        json: safe({
-          action: "do",
-          ok: true,
-          command: "goto",
-          text: `### Result\ndone\n### Page\n- Page URL: ${page_url}`,
-          ...(expectResult && { expect: expectResult }),
-          used: guard.used,
-          cap: guard.cap,
-          page_url,
-        }),
-      };
-    }
+    guard.log.push(safe({ ...entry, status: "ok", page_url }));
     writeGuard(execDir, /** @type {ExecutionGuard} */ (guard));
+    return {
+      exit: 0,
+      json: safe({ action: "do", ok: true, command: "goto", text: `### Result\ndone\n### Page\n- Page URL: ${page_url}`, used: guard.used, cap: guard.cap, page_url }),
+    };
   }
   /** @type {ExecutionRoute | undefined} */
   const route = parsed.route && { ...parsed.route, ...(parsed.route.pattern && { pattern: stripUrlQueries(parsed.route.pattern) }) };
@@ -518,17 +534,30 @@ function doLocked(args, ctx) {
     const found = readPassword(guard.root ?? "", note);
     if (found.none) return refused("no_password_source", { ...(session.acc !== null && { access: session.acc }), role: session.role });
     if (found.error !== undefined) return refused("password_unavailable", { ...(session.acc !== null && { access: session.acc }), ...found.facts });
+    if (shownLength(found.password) < MIN_TYPED_LENGTH) {
+      return refused("password_too_short", {
+        ...(session.acc !== null && { access: session.acc }),
+        role: session.role,
+        error: `The password of Access note \`${session.acc}\` has fewer than ${MIN_TYPED_LENGTH} characters. It can't be hidden in what the page shows, so it was not typed. Report that you can't sign in, and that an engineer has to give this account a longer password.`,
+      });
+    }
     const onPage = observe(execDir, session.name, "", env, platformContext, knownSecrets, headerNames).url;
     if (onPage === undefined || unreadablePage(onPage) || new URL(onPage).origin !== guard.origin) return refused("password_off_target", { origin: guard.origin });
-    if (!isPasswordField(execDir, session.name, parsed.argv[0], env, platformContext)) return refused("not_password_field", {});
-    knownSecrets.push({ value: found.password, ...(session.user && { user: session.user }) });
+    if (!isPasswordField(execDir, session.name, parsed.argv[0], env, platformContext, knownSecrets, headerNames)) return refused("not_password_field", {});
+    // Saved with the guard below, before the password is typed: a command cut off then still leaves the mark.
+    markTyped(guard, session);
+    knownSecrets.push(...withTrimmedSecrets([typedEntry(found.password, session)]));
     fillArgs = ["fill", parsed.argv[0], "--", found.password];
   }
   writeGuard(execDir, /** @type {ExecutionGuard} */ (guard));
 
   const ref = ELEMENT_COMMANDS.has(/** @type {TesterAllowedCommand} */ (parsed.command)) ? parsed.argv[0] : undefined;
-  const probe = ref === undefined ? null : elementExcerpt(execDir, session.name, ref, env, platformContext, knownSecrets, headerNames);
-  const ran = playwright(execDir, session.name, fillArgs ?? [parsed.command, ...parsed.argv], env, undefined, platformContext, knownSecrets, headerNames);
+  const dropRef = parsed.command === "drag" ? parsed.argv[1] : undefined;
+  const excerptOf = (/** @type {string} */ at) => elementExcerpt(execDir, session.name, at, env, platformContext, knownSecrets, headerNames);
+  const probe = ref === undefined ? null : excerptOf(ref);
+  const dropProbe = dropRef === undefined ? null : excerptOf(dropRef);
+  const waited = parsed.command === "wait" ? lookFor(execDir, session.name, parsed.argv[0], env, platformContext, knownSecrets, headerNames) : null;
+  const ran = waited ? waited.last : playwright(execDir, session.name, fillArgs ?? [parsed.command, ...parsed.argv], env, undefined, platformContext, knownSecrets, headerNames);
   if (ran.missing) return refused("no_playwright_cli");
   if (ran.refused) return refused("refused_playwright_cli", { check: ran.refusal.code, ...platformRefusalFacts(ran.refusal) });
   const wasModal = guard.modal === true;
@@ -541,6 +570,7 @@ function doLocked(args, ctx) {
     checkTabs: parsed.tabs,
     wasModal,
     ranError: Boolean(ran.error || ran.stderr),
+    blank: session.blank === true,
     env,
     platformContext,
     knownSecrets,
@@ -552,15 +582,19 @@ function doLocked(args, ctx) {
   if (stopped) guard.stopped = stopped;
   /** @type {{ text: string, seen: boolean } | undefined} */
   let expectResult;
-  if (parsed.expect !== undefined && !ran.error && !stopped && !lost && !seen.modal) {
-    const seenExpect = waitForExpect(execDir, session.name, parsed.expect, env, platformContext, knownSecrets, headerNames);
-    if (seenExpect !== undefined) expectResult = { text: scrubPageText(safe(parsed.expect), knownSecrets, headerNames), seen: seenExpect };
+  const expected = waited ? parsed.argv[0] : parsed.expect;
+  if (expected !== undefined) {
+    const answer = waited ?? (!ran.error && !stopped && !lost && !seen.modal ? lookFor(execDir, session.name, expected, env, platformContext, knownSecrets, headerNames) : undefined);
+    if (answer?.seen !== undefined && !stopped) expectResult = { text: scrubPageText(safe(expected), knownSecrets, headerNames), seen: answer.seen };
   }
+  const failed = waited ? waited.seen === undefined : Boolean(ran.error);
   const left = check.kind === "off" || check.kind === "sso";
   const page_url = left ? check.origin : lost || currentUrl === undefined ? undefined : scrubPageText(currentUrl, knownSecrets, headerNames);
+  const evidenceOf = (/** @type {string} */ at, /** @type {ReturnType<typeof elementExcerpt> | null} */ read, dropped = false) =>
+    elementEvidence({ nodes: safe(snapshotNodes(execDir, session.name)), ref: at, text: safe(ran.text), typed: parsed.typed, probe: safe(read ?? { ok: false }), dropped, knownSecrets, headerNames });
   /** @type {ExecutionEvidence | undefined} */
   const evidence = ref !== undefined
-    ? elementEvidence({ nodes: safe(snapshotNodes(execDir, session.name)), ref, text: safe(ran.text), typed: parsed.typed, probe: safe(probe ?? { ok: false }), knownSecrets, headerNames })
+    ? { ...evidenceOf(ref, probe), ...(dropRef !== undefined && { to: evidenceOf(dropRef, dropProbe, true) }) }
     : REF_LESS_COMMANDS.has(/** @type {TesterAllowedCommand} */ (parsed.command)) ? { target: "none" } : undefined;
   try {
     cacheAfterCommand({ execDir, session: session.name, command: parsed.command, text: safe(ran.text), url: safe(seen.url), tab: tabs.find((t) => t.current)?.index, knownSecrets, headerNames });
@@ -569,16 +603,20 @@ function doLocked(args, ctx) {
   }
   const shot = parsed.command === "screenshot" && !ran.error && !lost ? screenshotPath(ran.text) : undefined;
   guard.log.push(safe({
-    ...entry, status: ran.error || lost ? "error" : "ok", ...(route && { route }), ...(expectResult && { expect: expectResult }), ...(evidence && { evidence }), ...(page_url !== undefined && { page_url }),
+    ...entry, status: failed || lost ? "error" : "ok", ...(route && { route }), ...(expectResult && { expect: expectResult }), ...(evidence && { evidence }), ...(page_url !== undefined && { page_url }),
     ...(shot && { screenshot: shot }), ...(parsed.command === "screenshot" && session && { session: session.name }),
     ...(seen.modal && { modal: true }),
   }));
   writeGuard(execDir, /** @type {ExecutionGuard} */ (guard));
 
   const text = stopped
-    ? `### Error\nError: ${WHY[stopped]} (${stopped}); the Execution is stopped. End your report.`
-    : keptOutput(ran.text, parsed.typed, knownSecrets, headerNames);
-  return { exit: 0, json: safe({ action: "do", ok: !ran.error && !stopped, command: parsed.command, text, ...(expectResult && { expect: expectResult }), used: guard.used, cap: guard.cap, page_url, ...(seen.modal && { modal: true }), ...(stopped && { stopped }) }) };
+    ? `### Error\nError: ${STOP_TEXTS[stopped]} (${stopped}); the Execution is stopped. End your report.`
+    : waited && !failed
+      ? `### Result\n${waited.seen ? "seen" : `not seen within ${EXPECT_WAIT_MS / 1000} seconds`}`
+      : keptOutput(ran.text, parsed.typed, knownSecrets, headerNames);
+  // Masked before a line is picked: what was typed may be cut there, and would no longer match.
+  const error = failed && !left ? errorReason(maskTyped(ran.text, parsed.typed)) ?? ran.error : undefined;
+  return { exit: 0, json: safe({ action: "do", ok: !failed && !stopped, command: parsed.command, ...(error !== undefined && { error: scrubPageText(error, knownSecrets, headerNames) }), text, ...(expectResult && { expect: expectResult }), used: guard.used, cap: guard.cap, page_url, ...(seen.modal && { modal: true }), ...(stopped && { stopped }) }) };
 }
 
 /**
@@ -623,6 +661,18 @@ function selectRequestCredential({ header, expired, auth, acc, requireReal, know
 }
 
 /**
+ * Why a request with the session's own login can't be sent from an API-only session.
+ * @param {ExecutionSession} session
+ * @param {ShownAccessNote | null} note
+ * @returns {string}
+ */
+function noApiLogin(session, note) {
+  return needsBrowserLogin(note)
+    ? `Role \`${session.role}\` can't sign in here: this session has no browser, and Access note \`${session.acc}\` has no \`header_via\`. Nothing was sent. For a step with no credential use \`--auth absent\`. A step that needs the login is \`blocked\` with \`step\`: report that an engineer has to add \`header_via\` with \`/qa-access\`, or run the Case in browser mode.`
+    : "This session is signed out, so it has no login to send. Nothing was sent. Use `--auth absent`.";
+}
+
+/**
  * Execute one `tester request` HTTP action against `guard.json` under the per-Execution lock.
  * @param {readonly string[]} args
  * @param {TesterCoreContext} ctx
@@ -644,12 +694,12 @@ function requestLocked(args, ctx) {
   const admitted = admit("request", `<METHOD> <url> [--query k=v]… [--header Name:value]… [--json <body>] [--auth ${CREDENTIAL_VARIANTS.join("|")}]`, args, ctx);
   if (admitted.done) return admitted.done;
   const { execDir, guard, n, session, words } = admitted;
-  sweepStaleRequestFiles(execDir, join(dirname(dirname(execDir)), "auth"));
-  const { knownSecrets, headerNames } = guardSecrets(guard);
+  sweepStaleRequestFiles(execDir);
+  const { knownSecrets, headerNames, missing } = guardSecrets(guard);
   const early = typeof words[0] === "string" && METHODS.includes(words[0].toUpperCase()) ? [words[0].toUpperCase()] : [];
   /** @type {CredentialVariant | undefined} */
   let auth;
-  const safe = /** @template T @param {T} value @returns {T} */ (value) => /** @type {T} */ (scrubJsonValue(value, knownSecrets, headerNames));
+  const safe = /** @template T @param {T} value @returns {T} */ (value) => scrubAnswer(value, knownSecrets, headerNames);
   /**
    * @param {string} code
    * @param {Record<string, unknown>} [data]
@@ -663,6 +713,7 @@ function requestLocked(args, ctx) {
   if (header.refusal?.code === "header_note_missing" || (session.kind === "header-only" && !guard.root)) {
     return refused("header_note_missing", header.refusal ? headerRefusalFacts(header.refusal) : { ...(session.acc && { access: session.acc }) });
   }
+  if (missing !== null) return refused("password_unavailable", { access: missing, error: unreadableTypedPassword(missing) });
   const allowedOrigins = guard.allowed_origins ?? [];
   const parsed = parseTesterRequest(words, { origin: guard.origin, allowedOrigins, header: headerCredential(note)?.header });
   if (parsed.ok) auth = parsed.auth;
@@ -679,12 +730,16 @@ function requestLocked(args, ctx) {
   let credential = null;
   let useFetch = false;
   if (isPrimary) {
+    // Without a browser there is no other login to send, so only `--auth absent` can go out.
+    if (session.kind === "header-only" && !auth && header.credential === null) {
+      return refused("api_login_missing", { ...(session.acc && { access: session.acc }), role: session.role, error: noApiLogin(session, note) }, logged);
+    }
     const selected = selectRequestCredential({
       header,
       expired,
       auth,
       acc: session.acc,
-      requireReal: session.kind === "header-only",
+      requireReal: false,
       knownSecrets,
       refuseCall: (code, data) => refused(code, data, logged),
     });
@@ -703,7 +758,6 @@ function requestLocked(args, ctx) {
       if (sibHeaderName && Object.hasOwn(parsed.headers, sibHeaderName.toLowerCase())) {
         return refused("forbidden_header", { error: `the \`${sibHeaderName.toLowerCase()}\` header is the session's, never the Tester's` }, logged);
       }
-      if (sibNote.header_via === undefined) return refused("header_missing", { access: sibNote.key }, logged);
       const sibHeader = readHeaderCredential(/** @type {string} */ (guard.root), sibNote, { verifyIgnored: false });
       const sibExpired = readExpiredHeaderCredential(/** @type {string} */ (guard.root), sibNote, { verifyIgnored: false });
       const selected = selectRequestCredential({
@@ -711,7 +765,8 @@ function requestLocked(args, ctx) {
         expired: sibExpired,
         auth,
         acc: sibNote.key,
-        requireReal: true,
+        // A login works only in the browser, so a note without a header credential sends none here.
+        requireReal: sibNote.header_via !== undefined,
         knownSecrets,
         refuseCall: (code, data) => refused(code, data, logged),
       });
@@ -720,6 +775,13 @@ function requestLocked(args, ctx) {
     } else if (auth === "invalid" || auth === "expired") {
       return refused("header_credential_required", { auth }, logged);
     }
+  }
+  if (!useFetch && session.kind !== "header-only") {
+    const ready = readySession({
+      execDir, guard, session, note, action: "request", command: "request", entry: { ...admitted.entry("request", safe(logged)), ...(auth && { auth }) },
+      refused: (code, data) => refused(code, data, logged), env, platformContext, knownSecrets, headerNames,
+    });
+    if (ready.done) return ready.done;
   }
   writeGuard(execDir, /** @type {ExecutionGuard} */ (guard));
 

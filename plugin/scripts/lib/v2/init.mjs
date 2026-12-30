@@ -2,18 +2,19 @@
 // Bootstrap and configuration `init` mode engine for `qa.mjs`: exports `resolveDefaultQaRoot(cwd)`
 // for `qa.mjs` (`projectPolicy: "optional"`), inspects `.qa/project.md` and the Agent pointer via
 // `init state`, materializes v2 `.qa/` trees via `init apply --input <file>` through `writeQaV2`
-// and `gitignore-line.mjs`, and writes or upgrades the Agent pointer in `AGENTS.md` and
-// `CLAUDE.md` via `init pointer --input <file>` through `changeset.mjs:writeAll`.
+// and `gitignore-line.mjs`, writes or upgrades the Agent pointer in `AGENTS.md` and
+// `CLAUDE.md` via `init pointer --input <file>` through `changeset.mjs:writeAll`, and moves an
+// older project to the current schema_version via `init migrate`.
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
 import { writeAll } from "../changeset.mjs";
 import { readAccessSet } from "../access-read.mjs";
-import { fileStanding, resetFileStandingCache } from "../credential-source.mjs";
+import { fileStanding, ignoredAfterAppend, resetFileStandingCache } from "../credential-source.mjs";
 import { parseYaml } from "../dialect.mjs";
 import { repositoryOf } from "../git-tree-raw.mjs";
-import { appendIgnoreLine, ignoreLineProblem } from "../gitignore-line.mjs";
+import { appendIgnoreLines, ignoreLineProblem } from "../gitignore-line.mjs";
 import { loadKnownSecrets } from "../header-credential.mjs";
 import { splitFile } from "../markdown.mjs";
 import { isContained, resolvesInside } from "../paths.mjs";
@@ -28,16 +29,20 @@ import {
 } from "./agent-pointer.mjs";
 import { isUsageError, usageError } from "./args.mjs";
 import { emptyOverlayState, summarizeLocalState } from "./local-overlay.mjs";
+import { loadWorkingGraph } from "./graph-index.mjs";
+import { lintGraph } from "./graph-lint.mjs";
 import { normalizeText } from "./parse.mjs";
-import { PASSTHROUGH_WRITE_CODES, toPosix } from "./schema.mjs";
-import { overlaySourceRepos, overlayTargets, parseLocalProject, readProject, validateAutomationFrontmatter } from "./schema-guard.mjs";
+import { LINT_CODES, PASSTHROUGH_WRITE_CODES, SCHEMA_VERSION, computeContentHash, toPosix } from "./schema.mjs";
+import { overlayLocalProject, parseLocalProject, readProject, validateAutomationFrontmatter, validateExecutionSettings } from "./schema-guard.mjs";
+import { SYNC_DEFAULT_DEPS, countUnkeyedTests } from "./sync.mjs";
 import { parseTrackerCapabilities } from "./tracker-publish-schema.mjs";
 import { scanTextForSecrets, writeQaV2 } from "./write-qa.mjs";
 
 /** @import { ChangesetWrite } from "../changeset.mjs" */
 /** @import { KnownSecretInput } from "../credentials.mjs" */
 /** @import { PointerDetection, PointerFile, PointerFileName } from "./agent-pointer.mjs" */
-/** @import { V2Mode, V2OptionalProjectContext, V2Result } from "./modes.mjs" */
+/** @import { V2Context, V2Mode, V2OptionalProjectContext, V2Result } from "./modes.mjs" */
+/** @import { WorkingGraph } from "./graph-index.mjs" */
 /** @import { Project } from "./schema-guard.mjs" */
 
 /**
@@ -49,6 +54,7 @@ export const INIT_REFUSAL_CODES = Object.freeze([
   "schema_upgrade_required",
   "schema_malformed",
   "schema_newer",
+  "migration_check_failed",
   "init_invalid_payload",
   "source_repos_invalid",
   "source_repo_local_path_forbidden",
@@ -119,7 +125,7 @@ export const INIT_REFUSAL_CODES = Object.freeze([
  *   mkdir: (path: string, options: { recursive: boolean }) => string | undefined,
  *   lstat: (path: string) => { isSymbolicLink(): boolean, isDirectory(): boolean },
  *   realpath: (path: string) => string,
- *   writeQa: (input: { root: string, writes: readonly { path: string, content: string, absent?: boolean }[], deletes?: readonly string[] }) => InitWriteResult,
+ *   writeQa: (input: { root: string, writes: readonly { path: string, content: string, absent?: boolean }[], deletes?: readonly string[], expect_hashes?: Readonly<Record<string, string | null>>, check_only?: boolean }) => InitWriteResult,
  * }} InitFsDeps
  */
 
@@ -127,7 +133,7 @@ export const INIT_REFUSAL_CODES = Object.freeze([
  * Git and `.gitignore` dependencies for `initMode`.
  * @typedef {{
  *   repositoryOf: (dir: string) => { top: string, prefix: string } | null,
- *   appendIgnoreLine: (top: string, line: string) => { added: boolean },
+ *   appendIgnoreLines: (top: string, lines: readonly string[]) => { added: boolean },
  *   ignoreLineProblem: (line: string) => string | null,
  * }} InitGitDeps
  */
@@ -145,6 +151,7 @@ export const INIT_REFUSAL_CODES = Object.freeze([
  *   fs: InitFsDeps,
  *   git: InitGitDeps,
  *   scrub: InitScrubDeps,
+ *   countUnkeyedTests: (qaRoot: string) => number | null,
  * }} InitDeps
  */
 
@@ -174,6 +181,8 @@ const DEFAULT_CONVENTIONS_MD = [
   "",
   "## General",
   "",
+  "<!-- Example, not a rule: cases in the `pay` Feature get the tag `payments`. /qa-publish applies a tagging rule written here outside a comment. -->",
+  "",
   "## Test Design",
   "",
   "## Test Code",
@@ -202,12 +211,13 @@ export const INIT_DEFAULT_DEPS = {
   },
   git: {
     repositoryOf,
-    appendIgnoreLine,
+    appendIgnoreLines,
     ignoreLineProblem,
   },
   scrub: {
     loadKnownSecrets: (root) => loadKnownSecrets(root, undefined, { verifyIgnored: false }),
   },
+  countUnkeyedTests: (qaRoot) => countUnkeyedTests(SYNC_DEFAULT_DEPS, qaRoot),
 };
 
 /**
@@ -241,6 +251,84 @@ export function resolveRepoQaPrefix(
   const relQa = toPosix(relative(repoTopReal, qaReal)).replace(/\/+$/, "");
   if (!relQa || relQa === ".") return null;
   return { top: repoTopReal, relQa };
+}
+
+/**
+ * Git's standing of each `.qa/` local file in `names`: `null` when git ignores it, or outside Git.
+ * @param {{ top: string, relQa: string } | null} repo
+ * @param {readonly string[]} names
+ */
+function localStandings(repo, names) {
+  if (repo === null) return [];
+  return names.map((name) => {
+    const relPath = `${repo.relQa}/${name}`;
+    const codes = { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" };
+    return { name, relPath, standing: fileStanding(repo.top, relPath, codes, { skipOutsideRepo: true }) };
+  });
+}
+
+/**
+ * The refusal for the first local file git tracks, which no ignore line can fix, or `null`.
+ * @param {{ top: string, relQa: string } | null} repo
+ * @param {readonly string[]} names
+ * @returns {InitRefusal | null}
+ */
+export function trackedLocalRefusal(repo, names) {
+  for (const { name, standing } of localStandings(repo, names)) {
+    if (standing?.code === "local_overlay_tracked") return { ...standing, path: name, hint: standing.message };
+  }
+  return null;
+}
+
+/**
+ * The refusal for the first local file git would still not ignore with `lines` added to the root
+ * `.gitignore`, or `null`. Changes nothing.
+ * @param {{ top: string, relQa: string } | null} repo
+ * @param {readonly string[]} names
+ * @param {readonly string[]} lines
+ * @returns {InitRefusal | null}
+ */
+export function unignoredLocalRefusal(repo, names, lines) {
+  for (const { name, relPath, standing } of localStandings(repo, names)) {
+    if (repo === null || standing === null) continue;
+    try {
+      if (ignoredAfterAppend(repo.top, relPath, lines)) continue;
+    } catch (err) {
+      const reason = /** @type {NodeJS.ErrnoException} */ (err)?.code ?? "unexpected error";
+      return {
+        code: "write_failed",
+        path: name,
+        hint: `Could not check whether git will ignore \`${name}\`: ${reason}.`,
+      };
+    }
+    return { ...standing, path: name, hint: standing.message };
+  }
+  return null;
+}
+
+/**
+ * Adds `lines` to the root `.gitignore`, then asks git about the real files: `unignoredLocalRefusal`
+ * worked on a copy. On a refusal nothing may be written to `.qa/`, and `.gitignore` keeps the lines.
+ * @param {(top: string, lines: readonly string[]) => { added: boolean }} append
+ * @param {{ top: string, relQa: string } | null} repo
+ * @param {readonly string[]} names
+ * @param {readonly string[]} lines
+ * @returns {{ added: boolean, refusal?: never } | { added?: never, refusal: InitRefusal }}
+ */
+export function addIgnoreLines(append, repo, names, lines) {
+  if (repo === null || lines.length === 0) return { added: false };
+  let added = false;
+  try {
+    added = append(repo.top, lines).added;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    return { refusal: { code: "write_failed", path: ".gitignore", hint: `Could not update \`.gitignore\`: ${reason}` } };
+  }
+  resetFileStandingCache(repo.top);
+  for (const { name, standing } of localStandings(repo, names)) {
+    if (standing !== null) return { refusal: { ...standing, path: name, hint: standing.message } };
+  }
+  return { added };
 }
 
 /**
@@ -678,6 +766,7 @@ function runState(deps, ctx) {
   const overlay = ctx.overlay ?? emptyOverlayState(project);
   const accessSet = readAccessSet(ctx.root, { checkStanding: false, validate: false });
   const local = summarizeLocalState(ctx.root, overlay, accessSet);
+  const projectRefusal = validateExecutionSettings(fmData);
 
   return {
     exit: 0,
@@ -689,12 +778,44 @@ function runState(deps, ctx) {
       existing_version: project ? project.version : null,
       qa_root: ctx.root,
       project: project ? buildProjectSummary(project, fmData) : null,
+      unkeyed_tests: project ? deps.countUnkeyedTests(ctx.root) : null,
       agent_pointer: buildAgentPointer(ctx.root),
       local,
+      ...(projectRefusal !== null && { project_refusal: projectRefusal }),
       ...(overlay.project_local_refusal !== null && { project_local_refusal: overlay.project_local_refusal }),
       ...(overlay.access_local_refusal !== null && { access_local_refusal: overlay.access_local_refusal }),
     },
   };
+}
+
+/**
+ * Why a folder `init apply` scaffolds can't be made or used, or `null`.
+ * @param {InitDeps} deps
+ * @param {string} root The `.qa/` folder.
+ * @returns {InitRefusal | null}
+ */
+function scaffoldProblem(deps, root) {
+  if (!deps.fs.exists(root)) return null;
+  for (const dirName of SCAFFOLD_DIRS) {
+    if (!resolvesInside(root, dirName)) {
+      return {
+        code: "write_failed",
+        path: dirName,
+        hint: `Scaffold directory \`${dirName}/\` resolves outside \`.qa/\`.`,
+      };
+    }
+    const absDir = join(root, dirName);
+    if (!deps.fs.exists(absDir)) continue;
+    const stat = deps.fs.lstat(absDir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      return {
+        code: "write_failed",
+        path: dirName,
+        hint: `Scaffold path \`.qa/${dirName}\` exists and is not a real directory.`,
+      };
+    }
+  }
+  return null;
 }
 
 /**
@@ -805,23 +926,10 @@ function runApply(deps, ctx) {
     repositoryOf: deps.git.repositoryOf,
   });
 
-  if (repoInfo !== null && (hasProjectLocalMd || wantsGitignoreLocal)) {
-    const localTargetsToCheck = hasProjectLocalMd
-      ? ["project.local.md"]
-      : ["project.local.md", "access.local.md"];
-    for (const localName of localTargetsToCheck) {
-      const relPath = `${repoInfo.relQa}/${localName}`;
-      const standing = fileStanding(
-        repoInfo.top,
-        relPath,
-        { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
-        { skipOutsideRepo: true },
-      );
-      if (standing?.code === "local_overlay_tracked") {
-        return refuse({ ...standing, path: localName, hint: standing.message });
-      }
-    }
-  }
+  // The local files this call writes, or offers to ignore.
+  const localNames = hasProjectLocalMd ? ["project.local.md"] : wantsGitignoreLocal ? ["project.local.md", "access.local.md"] : [];
+  const trackedRefusal = trackedLocalRefusal(repoInfo, localNames);
+  if (trackedRefusal !== null) return refuse(trackedRefusal);
 
   const knownSecrets = safeKnownSecrets(deps, ctx.root);
   /** @type {Project | null} */
@@ -872,6 +980,10 @@ function runApply(deps, ctx) {
         hint: first.reason,
       });
     }
+    const executionRefusal = validateExecutionSettings(projectFmData);
+    if (executionRefusal !== null) {
+      return refuse(executionRefusal);
+    }
     sharedProject = rawRead.project;
     writes.push({ path: "project.md", content: dropV1KeysFromProjectMd(projectMd) });
   } else if (hasProjectLocalMd) {
@@ -918,64 +1030,44 @@ function runApply(deps, ctx) {
     );
     if (localFmSecret !== null) return refuse(localFmSecret);
 
-    const mergedTargets = overlayTargets(/** @type {Project} */ (sharedProject), parsedLocal.targets);
-    if ("refusal" in mergedTargets) return refuse(mergedTargets.refusal);
-
-    const mergedRepos = overlaySourceRepos(mergedTargets.project, parsedLocal.source_repos);
-    if ("refusal" in mergedRepos) return refuse(mergedRepos.refusal);
+    const merged = overlayLocalProject(/** @type {Project} */ (sharedProject), parsedLocal);
+    if ("refusal" in merged) return refuse(merged.refusal);
 
     writes.push({ path: "project.local.md", content: localMd });
   }
 
-  let gitignoreUpdated = false;
+  // Every refusal that can be known comes before `.gitignore` changes. After that the command stops
+  // only when git turns out not to ignore a local file after all, or when a write fails; `.gitignore`
+  // then keeps the added lines.
+  /** @type {string[]} */
+  const ignoreLines = [];
   if (repoInfo !== null) {
-    /** @type {string[]} */
-    const lines = [];
     if (hasProjectMd) {
-      lines.push(`/${repoInfo.relQa}/auth`, `/${repoInfo.relQa}/.cache/`);
+      ignoreLines.push(`/${repoInfo.relQa}/auth`, `/${repoInfo.relQa}/.cache/`);
     }
     if (extraGitignoreLines !== undefined) {
-      lines.push(...extraGitignoreLines);
+      ignoreLines.push(...extraGitignoreLines);
     }
     if (wantsGitignoreLocal) {
-      lines.push(`/${repoInfo.relQa}/project.local.md`, `/${repoInfo.relQa}/access.local.md`);
-    }
-    const allLines = [...new Set(lines)];
-    for (const line of allLines) {
-      try {
-        const res = deps.git.appendIgnoreLine(repoInfo.top, line);
-        if (res.added) gitignoreUpdated = true;
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        return refuse({
-          code: "write_failed",
-          path: ".gitignore",
-          hint: `Could not update \`.gitignore\`: ${msg}`,
-        });
-      }
-    }
-    if (allLines.length > 0) {
-      resetFileStandingCache(repoInfo.top);
+      ignoreLines.push(`/${repoInfo.relQa}/project.local.md`, `/${repoInfo.relQa}/access.local.md`);
     }
   }
 
-  if (repoInfo !== null && (hasProjectLocalMd || wantsGitignoreLocal)) {
-    const localTargetsToCheck = hasProjectLocalMd
-      ? ["project.local.md"]
-      : ["project.local.md", "access.local.md"];
-    for (const localName of localTargetsToCheck) {
-      const relPath = `${repoInfo.relQa}/${localName}`;
-      const standing = fileStanding(
-        repoInfo.top,
-        relPath,
-        { tracked: "local_overlay_tracked", notIgnored: "local_overlay_not_ignored" },
-        { skipOutsideRepo: true },
-      );
-      if (standing !== null) {
-        return refuse({ ...standing, path: localName, hint: standing.message });
-      }
-    }
+  const unignored = unignoredLocalRefusal(repoInfo, localNames, ignoreLines);
+  if (unignored !== null) return refuse(unignored);
+
+  const scaffolds = hasProjectMd || writes.length > 0;
+  if (writes.length > 0) {
+    const checked = deps.fs.writeQa({ root: ctx.root, writes, check_only: true });
+    if (!checked.ok) return refuse(mapWriteRefusal(checked.refusal));
   }
+  if (scaffolds) {
+    const problem = scaffoldProblem(deps, ctx.root);
+    if (problem !== null) return refuse(problem);
+  }
+
+  const ignored = addIgnoreLines(deps.git.appendIgnoreLines, repoInfo, localNames, ignoreLines);
+  if (ignored.refusal) return refuse(ignored.refusal);
 
   /** @type {string[]} */
   let written = [];
@@ -987,29 +1079,10 @@ function runApply(deps, ctx) {
     written = writeRes.written;
   }
 
-  if (hasProjectMd || writes.length > 0) {
+  if (scaffolds) {
     for (const dirName of SCAFFOLD_DIRS) {
-      const absDir = join(ctx.root, dirName);
-      if (!resolvesInside(ctx.root, dirName)) {
-        return refuse({
-          code: "write_failed",
-          path: dirName,
-          hint: `Scaffold directory \`${dirName}/\` resolves outside \`.qa/\`.`,
-        });
-      }
-      if (deps.fs.exists(absDir)) {
-        const stat = deps.fs.lstat(absDir);
-        if (stat.isSymbolicLink() || !stat.isDirectory()) {
-          return refuse({
-            code: "write_failed",
-            path: dirName,
-            hint: `Scaffold path \`.qa/${dirName}\` exists and is not a real directory.`,
-          });
-        }
-        continue;
-      }
       try {
-        deps.fs.mkdir(absDir, { recursive: true });
+        deps.fs.mkdir(join(ctx.root, dirName), { recursive: true });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         return refuse({
@@ -1029,7 +1102,7 @@ function runApply(deps, ctx) {
       ok: true,
       qa_root: ctx.root,
       written,
-      gitignore_updated: gitignoreUpdated,
+      gitignore_updated: ignored.added,
     },
   };
 }
@@ -1292,7 +1365,7 @@ function runPointer(deps, ctx) {
     };
   }
 
-  const writeRes = writeAll(repoTop, { writes });
+  const writeRes = writeAll(repoTop, { writes }, ctx.root);
   const writeRefusal = refusalForWrite(writeRes);
   if (writeRefusal !== null) return refuse(writeRefusal);
 
@@ -1309,13 +1382,82 @@ function runPointer(deps, ctx) {
 }
 
 /**
- * The `init` mode for `qa.mjs` (`state`, `apply`, `pointer`).
+ * The lint errors that stop a migration when `working` is read as `project`.
+ * @param {WorkingGraph} working
+ * @param {Project} project
+ */
+function migrationErrors(working, project) {
+  return lintGraph(working.graph, project).filter((d) => d.severity === "error");
+}
+
+/**
+ * Refuses a migration with what its check found.
+ * @param {"before" | "after"} stage
+ * @param {ReturnType<typeof lintGraph>} errors
+ * @param {string[]} unreadable
+ * @returns {V2Result}
+ */
+function refuseMigration(stage, errors, unreadable = []) {
+  return refuse({
+    code: "migration_check_failed",
+    stage,
+    diagnostics: errors.map((d) => ({ ...d, hint: LINT_CODES[d.code].hint })),
+    ...(unreadable.length > 0 && { unreadable }),
+    hint: stage === "before"
+      ? "The project has errors, so nothing was changed. Fix them and run the migration again."
+      : `The project would have errors at schema_version ${SCHEMA_VERSION}, so nothing was changed. Fix them and run the migration again.`,
+  });
+}
+
+/**
+ * Executes `qa.mjs init migrate`: moves a schema_version 9 or 10 project to the current version.
+ * The only change is `schema_version` in `project.md`. The project is checked as it stands, then
+ * as it would read after the change, and nothing is written unless both checks pass. Nothing is
+ * staged or committed.
+ * @param {InitDeps} deps
+ * @param {V2Context} ctx
+ * @returns {V2Result}
+ */
+function runMigrate(deps, ctx) {
+  const text = String(deps.fs.readFile(join(ctx.root, "project.md"), "utf8"));
+  const read = readProject(text);
+  if ("refusal" in read) return refuse(read.refusal);
+  const from = read.project.version;
+  const done = (/** @type {string[]} */ written) => ({
+    exit: 0,
+    json: { mode: "init", action: "migrate", ok: true, from, to: SCHEMA_VERSION, changed: written.length > 0, written },
+  });
+  if (from === SCHEMA_VERSION) return done([]);
+
+  const working = loadWorkingGraph(ctx.root);
+  if ("refusal" in working) return refuse(working.refusal);
+  // `automation: never` is an error only until the move, so it does not stop it.
+  const before = migrationErrors(working, read.project).filter((d) => d.code !== "case_automation_unsupported");
+  if (before.length > 0 || working.unreadable.length > 0) return refuseMigration("before", before, working.unreadable);
+
+  const next = text.replace(/^(schema_version:[ \t]*)\d+/m, `$1${SCHEMA_VERSION}`);
+  const reread = readProject(next);
+  if ("refusal" in reread) return refuse(reread.refusal);
+  const after = migrationErrors(working, reread.project);
+  if (reread.project.version !== SCHEMA_VERSION || after.length > 0) return refuseMigration("after", after);
+
+  const result = deps.fs.writeQa({
+    root: ctx.root,
+    writes: [{ path: "project.md", content: next }],
+    expect_hashes: { "project.md": computeContentHash(text) },
+  });
+  if (!result.ok) return refuse(mapWriteRefusal(result.refusal));
+  return done(["project.md"]);
+}
+
+/**
+ * The `init` mode for `qa.mjs` (`state`, `apply`, `pointer`, `migrate`).
  * @param {InitDeps} [deps]
  * @returns {V2Mode}
  */
 export function initMode(deps = INIT_DEFAULT_DEPS) {
   return {
-    usage: "init <state | apply --input <file> | pointer --input <file>>",
+    usage: "init <state | apply --input <file> | pointer --input <file> | migrate>",
     projectPolicy: "optional",
     localOverlayPolicy: "report",
     actions: {
@@ -1342,6 +1484,14 @@ export function initMode(deps = INIT_DEFAULT_DEPS) {
         projectPolicy: "optional",
         localOverlayPolicy: "report",
         run: (_args, ctx) => runPointer(deps, ctx),
+      },
+      migrate: {
+        usage: "init migrate [--root <dir>]",
+        options: {},
+        positionals: { min: 0, max: 0 },
+        projectPolicy: "required",
+        localOverlayPolicy: "report",
+        run: (_args, ctx) => runMigrate(deps, ctx),
       },
     },
   };

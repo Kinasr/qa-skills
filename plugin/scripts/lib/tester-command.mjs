@@ -1,13 +1,13 @@
 // @ts-check
 // The closed command set of `tester do` and each command's fixed grammar. Pure: words in, the argv `playwright-cli` is called with out, or a refusal code. Nothing
 // the Tester types is ever a flag: free text goes after a `--`, which playwright-cli's argument parser
-// reads as "everything after is positional" (checked against 0.1.22), and a `<ref>` starting with `-`
+// reads as "everything after is positional" (checked against 0.1.22 and 0.1.27), and a `<ref>` starting with `-`
 // is refused.
 /** @import { ExecutionRoute } from "./execution-guard.mjs" */
 import { isFixtureName } from "./keys.mjs";
 
 /**
- * @typedef {"goto" | "go-back" | "reload" | "snapshot" | "screenshot" | "click" | "dblclick" | "fill" | "fill-password" | "check" | "uncheck" | "select" | "hover" | "press" | "tab-list" | "tab-select" | "dialog-accept" | "dialog-dismiss" | "upload" | "console" | "route" | "unroute"} TesterAllowedCommand
+ * @typedef {"goto" | "go-back" | "reload" | "snapshot" | "screenshot" | "click" | "dblclick" | "fill" | "fill-password" | "check" | "uncheck" | "select" | "hover" | "press" | "tab-list" | "tab-select" | "dialog-accept" | "dialog-dismiss" | "upload" | "console" | "route" | "unroute" | "resize" | "mousewheel" | "drag" | "wait"} TesterAllowedCommand
  */
 
 /**
@@ -58,7 +58,41 @@ import { isFixtureName } from "./keys.mjs";
  */
 
 /** @type {readonly TesterAllowedCommand[]} */
-export const TESTER_ALLOWED = ["goto", "go-back", "reload", "snapshot", "screenshot", "click", "dblclick", "fill", "fill-password", "check", "uncheck", "select", "hover", "press", "tab-list", "tab-select", "dialog-accept", "dialog-dismiss", "upload", "console", "route", "unroute"];
+export const TESTER_ALLOWED = ["goto", "go-back", "reload", "snapshot", "screenshot", "click", "dblclick", "fill", "fill-password", "check", "uncheck", "select", "hover", "press", "tab-list", "tab-select", "dialog-accept", "dialog-dismiss", "upload", "console", "route", "unroute", "resize", "mousewheel", "drag", "wait"];
+
+/**
+ * How each `tester do` command is written and what it does. The Tester's brief lists these, so a
+ * command added above needs its line here.
+ * @type {Readonly<Record<TesterAllowedCommand, { args?: string, does: string }>>}
+ */
+export const TESTER_COMMAND_LINES = {
+  goto: { args: "'<url>'", does: "opens a path of the target, such as `/loans`, or a full URL on its origin" },
+  "go-back": { does: "goes back one page" },
+  reload: { does: "reloads the page" },
+  snapshot: { does: "shows the page as text, with the `ref` of each element" },
+  screenshot: { does: "saves a picture of the page and shows its path" },
+  click: { args: "<ref> [left|right|middle] ['--expect=<text>']", does: "clicks an element" },
+  dblclick: { args: "<ref> [left|right|middle] ['--expect=<text>']", does: "double-clicks an element" },
+  fill: { args: "<ref> '<text>' [--submit] ['--expect=<text>']", does: "replaces a field's text; `--submit` then presses Enter" },
+  "fill-password": { args: "<ref>", does: "types this session's password into a password field, without showing it to you" },
+  check: { args: "<ref> ['--expect=<text>']", does: "ticks a checkbox or picks a radio button" },
+  uncheck: { args: "<ref> ['--expect=<text>']", does: "unticks a checkbox" },
+  select: { args: "<ref> '<value>' ['--expect=<text>']", does: "chooses an option of a list" },
+  hover: { args: "<ref>", does: "moves the mouse over an element" },
+  press: { args: "'<key>' ['--expect=<text>']", does: "presses a key, such as `Enter` or `Control+a`" },
+  "tab-list": { does: "lists the open tabs with their numbers" },
+  "tab-select": { args: "<n>", does: "goes to that tab" },
+  "dialog-accept": { args: "['<text>']", does: "accepts the open dialog, answering a prompt with the text" },
+  "dialog-dismiss": { does: "dismisses the open dialog" },
+  upload: { args: "'<file>'", does: "gives the open file chooser a file listed under `## Uploads`" },
+  console: { does: "shows the browser's console messages" },
+  route: { args: "'<pattern>' [--status=<status>] ['--body=<text>'] [--content-type=<type>]", does: "mocks the response to matching requests of this session; see `## Mocking`" },
+  unroute: { args: "['<pattern>']", does: "ends that mock, or every mock of this session" },
+  resize: { args: "<width> <height>", does: "sets the page size in pixels" },
+  mousewheel: { args: "<dx> <dy>", does: "scrolls by that many pixels; a positive `<dy>` goes down, a negative one up" },
+  drag: { args: "<ref> <ref>", does: "drags the first element onto the second; take a new snapshot after it" },
+  wait: { args: "'<text>'", does: "looks for the text on the page until it appears or the time is up" },
+};
 
 /** @type {readonly ScoutInteractiveAllowedCommand[]} */
 export const SCOUT_INTERACTIVE_ALLOWED = [
@@ -77,22 +111,23 @@ export const PROBE_READ_ONLY_COMMANDS = [
 
 /**
  * The commands whose first positional word is a snapshot ref, so an admitted one gets element
- * evidence. The wrapper reads this set; it is the one place a newly allowed ref command is named.
+ * evidence. `drag`'s second word is one too. The wrapper reads this set; it is the one place a newly
+ * allowed ref command is named.
  * @type {ReadonlySet<TesterAllowedCommand>}
  */
-export const ELEMENT_COMMANDS = new Set(["click", "dblclick", "fill", "fill-password", "select", "check", "uncheck", "hover"]);
+export const ELEMENT_COMMANDS = new Set(["click", "dblclick", "fill", "fill-password", "select", "check", "uncheck", "hover", "drag"]);
 
 /**
  * Actions with no element target, including route changes. Their evidence says
  * `target: "none"` and nothing more.
  * @type {ReadonlySet<TesterAllowedCommand>}
  */
-export const REF_LESS_COMMANDS = new Set(["press", "upload", "route", "unroute"]);
+export const REF_LESS_COMMANDS = new Set(["press", "upload", "route", "unroute", "resize", "mousewheel"]);
 
 const BUTTON = /^(left|right|middle)$/;
 const KEY = /^(?:[A-Za-z0-9]+(?:\+[A-Za-z0-9]+)*|[^\sA-Za-z0-9])$/;
 // After these, a new tab or a navigation may have taken the browser off the target (point 4).
-const TABS_AFTER = new Set(["click", "dblclick", "press", "dialog-accept", "dialog-dismiss"]);
+const TABS_AFTER = new Set(["click", "dblclick", "drag", "press", "dialog-accept", "dialog-dismiss"]);
 // Action commands that accept one trailing `--expect=<text>` wait target (ADR-0070).
 const EXPECT_COMMANDS = new Set(["click", "dblclick", "press", "fill", "select", "check", "uncheck"]);
 const EXPECT_USAGE = "[--expect=<text>]";
@@ -322,6 +357,26 @@ function validateResize(args) {
   return yes("resize", [args[0], args[1]]);
 }
 
+/**
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateDrag(args) {
+  return countArgs("drag", args, 2, 2, "<ref> <ref>") ?? checkRef("drag", args[0]) ?? checkRef("drag", args[1]) ?? yes("drag", [...args]);
+}
+
+/**
+ * `wait` is the wrapper's own: it has no `playwright-cli` command, so `argv` is the text it looks for,
+ * and `typed` masks that text in what the browser answers.
+ * @param {readonly string[]} args
+ * @returns {TesterCommandResult}
+ */
+function validateWait(args) {
+  const bad = countArgs("wait", args, 1, 1, "<text>");
+  if (bad) return bad;
+  return args[0].trim() === "" ? no("bad_arguments", "`wait` needs the text to look for") : yes("wait", [args[0]], { typed: args[0] });
+}
+
 // `words` is `[<command>, <arg>…]`; `{origin, uploads}` is the Execution's target origin and its
 // `guard.uploads`. `{ok: true, command, argv, tabs, typed?, href?}` or `{ok: false, code, error}`:
 // `argv` follows the command name, `tabs` says every tab is checked afterwards, `typed` is the text
@@ -414,6 +469,14 @@ export function parseTesterCommand(words, { origin, uploads, allowedOrigins = []
       return validateTabSelect(args);
     case "dialog-accept":
       return validateDialogAccept(args);
+    case "resize":
+      return validateResize(args);
+    case "mousewheel":
+      return validateMousewheel(args);
+    case "drag":
+      return validateDrag(args);
+    case "wait":
+      return validateWait(args);
     case "upload": {
       const bad = countArgs(command, args, 1, 1, "<fixture-name>");
       if (bad) return bad;
